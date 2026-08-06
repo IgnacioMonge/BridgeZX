@@ -1,3 +1,38 @@
+# Build artifacts
 server/build/
+server/brzx.bin
+server/brzx
+server/tools/
+
+# Tools (vendored binaries)
+server/tools/zmakebas.exe
+
+# Client build output
 client/dist/
-client/BridgeZX.exe
+client/dist.noindex/
+client/build/
+
+# Editor / OS
+*.lst
+*.sym
+*.bak
+*~
+.DS_Store
+Thumbs.db
+
+# Claude / MEX local state
+.claude/
+.mex/graph.db
+.aider*
+/.worktrees/
+
+# Dropbox conflict copies
+*Copia en conflicto*
+*conflicted copy*
+
+# Python client
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/

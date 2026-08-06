@@ -1,0 +1,27 @@
+"""Shared limits and timeouts (aligned with Windows client v0.5.1)."""
+
+LAIN_PORT = 6144
+CHUNK_SIZE = 14336
+SOCKET_BUFFER_SIZE = 16384
+# TCP_NODELAY=1 (default): low latency, more +IPD frames on ESP UART.
+# Set False / CLI --nagle for Nagle coalescing experiment.
+TCP_NODELAY = True
+
+MAX_SINGLE_FILE_MB = 2.0
+MAX_SINGLE_FILE_BYTES = int(MAX_SINGLE_FILE_MB * 1048576)
+MAX_QUEUE_FILES = 99
+BRZX_PAYLOAD_ADDRESS = 0x8000
+BRZX_PAYLOAD_HEADER_BYTES = 9
+BRZX_PAYLOAD_MAX_BYTES = 0x2FC0
+BRZXN_PAYLOAD_MAX_BYTES = 0x2FC0
+
+# Timeouts (ms)
+CONNECT_TIMEOUT_MS = 30000
+SEND_HANDSHAKE_TIMEOUT_MS = 4000
+PROBE_TIMEOUT_MS = SEND_HANDSHAKE_TIMEOUT_MS
+RECOVERY_PROBE_ATTEMPTS = 30
+RECOVERY_PROBE_RETRY_MS = 250
+UPDATE_RESTART_GRACE_MS = 5000
+# Next emulator buffers TCP before its 8-9 KiB/s SD writer; 2 MiB needs ~4 min.
+WAIT_ACK_TIMEOUT_MS = 300000
+SEND_STALL_TIMEOUT_MS = 30000  # was 10s; larger files need headroom for SD write pauses

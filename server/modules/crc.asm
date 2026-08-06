@@ -1,37 +1,81 @@
     module Wifi
 
 ; =============================================================================
-; CRC-16-CCITT bitwise update (smaller than table lookup)
-; Input: HL = buffer ptr, BC = byte count
-; State: (crc_cur) updated
+; CRC-16-CCITT (poly #1021, init #FFFF)
+; Split byte tables: low bytes at #E000, high bytes at #E100.
+; Built once at boot by CrcInitTable; total remains 512 B.
+; Same wire result as the old bit-wise path / client crc16_ccitt_*.
 ; =============================================================================
-CrcUpdateBuf:
-    ld de, (crc_cur)
-.loop_main:
-    ld a, b : or c : jr z, .save_and_exit
-    ld a, (hl)
-    inc hl
-    dec bc
-    xor d                       ; crc ^= byte << 8
-    ld d, a
-    push hl
-    push bc
+
+; RAM above the 8K receive buffer (#C000-#DFFF), below IM2 work (#FC00).
+crc16_table = #E000
+CRC16_TABLE_SIZE = 512
+
+; -----------------------------------------------------------------------------
+; CrcInitTable — generate 256×16-bit residuals into two page-aligned tables.
+; Safe to call once at boot; clobbers AF,BC,DE,HL.
+; -----------------------------------------------------------------------------
+CrcInitTable:
+    ld hl, crc16_table
+    xor a                       ; A = index 0..255
+.gen_idx:
+    push af
+    ld d, a                     ; seed = index << 8
+    ld e, 0
     ld b, 8
-.bit_loop:
+.gen_bits:
     sla e
     rl d
-    jr nc, .no_xor
-    ld a, d : xor #10 : ld d, a
-    ld a, e : xor #21 : ld e, a
-.no_xor:
-    djnz .bit_loop
-    pop bc
-    pop hl
-    jr .loop_main
-.save_and_exit:
-    ld (crc_cur), de
+    jr nc, .gen_nopoly
+    ld a, d
+    xor #10
+    ld d, a
+    ld a, e
+    xor #21
+    ld e, a
+.gen_nopoly:
+    djnz .gen_bits
+    ld (hl), e                  ; low[index] at #E000
+    inc h
+    ld (hl), d                  ; high[index] at #E100
+    dec h
+    inc l
+    pop af
+    inc a
+    jr nz, .gen_idx
     ret
 
+; -----------------------------------------------------------------------------
+; CrcUpdateBuf — table-driven update
+; In:  HL = buffer, BC = byte count
+; Out: (crc_cur) updated; AF,BC,HL,DE clobbered (DE preserved)
+; -----------------------------------------------------------------------------
+CrcUpdateBuf:
+    ld a, b
+    or c
+    ret z
+    push de
+    ld de, (crc_cur)            ; D=high, E=low
+.byte_loop:
+    ld a, (hl)
+    inc hl
+    xor d                       ; A = (crc>>8) ^ data = table index
+    push hl
+    ld l, a
+    ld h, high crc16_table      ; HL -> low[index] at #E000
+    ld a, e                     ; A = old low
+    ld e, (hl)                  ; new low = table low
+    inc h                       ; HL -> high[index] at #E100
+    xor (hl)                    ; new high = old low ^ table high
+    ld d, a
+    pop hl
+    dec bc
+    ld a, b
+    or c
+    jr nz, .byte_loop
+    ld (crc_cur), de
+    pop de
+    ret
 
 ; Verifica si el CRC calculado coincide con el esperado
 ; Salida: Carry Set (C=1) si ERROR. Carry Clear (C=0) si OK.
@@ -44,26 +88,6 @@ CrcVerify:
 
     scf             ; Si no son iguales, fuerza Carry=1
     ret             ; Retorna con C=1 (Error)
-
-
-PrintCrcOverwriteOk:
-    ld a, 4
-    ld de, msg_crc_ok_spc
-    jr PrintCrcOverwrite
-
-PrintCrcOverwriteBad:
-    ld a, 2
-    ld de, msg_crc_bad_spc
-
-PrintCrcOverwrite:
-    call setInk
-    ld hl, (fname_end_pos) : ld (Display.coords), hl
-    ex de, hl
-    call Display.putStrDH
-    jp inkWhite
-
-msg_crc_ok_spc: db "OK", 0
-msg_crc_bad_spc: db "FAIL", 0
 
 ; Variables en RAM no inicializada
 expected_crc = #7F86   ; 2 bytes

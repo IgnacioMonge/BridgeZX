@@ -3,28 +3,23 @@
 ; Ported from NetManZX
 ; ============================================
 
+; Visible title; emulator build identity is carried by the launcher name.
+; Keep <= 27 chars (badge overwrites cells 28-31 on row 0).
 msg_banner:
-    db "BridgeZX v1.1 - File Server", 0
-msg_copyright:
-    db "(C) M. Ignacio Monge Garcia 2026", 0
+    IFDEF NEXT_UART
+        db "BridgeNext "
+    ELSE
+        db "BridgeZX "
+    ENDIF
+    include "version.inc"
 
 start:
     ld sp, stack_top
-
-    ; ========================================
-    ; LIMPIEZA DE HANDLES COLGADOS
-    ; Cierra handles 0-15 para evitar "Wrong file type"
-    ; tras salir con NMI/reset DURANTE una transferencia
-    ; ========================================
-    ld b, 16
-.close_handles:
-    push bc
-    ld a, b
-    dec a               ; Handle 0-15
-    rst #08
-    db #9B              ; ESX_FCLOSE (ignoramos errores)
-    pop bc
-    djnz .close_handles
+    ld iy, #5C3A
+    xor a
+    ld (warm_restart_mode), a
+    ld (update_pending), a
+    call ConfigureServerPort
 
     call Display.clrscr
     call Wifi.setup_im2
@@ -36,33 +31,197 @@ start:
     printMsg msg_banner
     call Display.stretchRows01
     call drawBadge
-    call drawSeparator
+    call Wifi.QueueDrawInitialShell
 
-    call Display.drawStatusSeparator
+.configure_dir:
+    ld hl, (download_arg_ptr)
+    call EsxDOS.configureDownloadDir
+    jr nc, .dir_ready
+    ld hl, msg_dir_error
+    ld c, Wifi.ATTR_STATUS_FAIL
+    call Display.showStatus
+    ld hl, 0
+    ld (download_arg_ptr), hl
+    call EsxDOS.configureDownloadDir
+    jr nc, .dir_ready
+    xor a
+    ld (EsxDOS.dir_buffer), a
+.dir_ready:
 
-    ; Copyright on rows 3-4 in DH (BRIGHT top, no BRIGHT bottom)
-    ld a, 3 : ld c, #47 : call Display.setDhAttrPair
-    call Display.dhOn
-    gotoXY 0, 3
-    printMsg msg_copyright
-    call Display.dhOff
+    ; Copy/use the dot arguments before any esxDOS call can reuse their buffer.
+    ; Then close stale handles left by NMI/reset or the self-reloader.
+    ld b, 16
+.close_handles:
+    push bc
+    ld iy, #5C3A
+    ld a, b
+    dec a
+    rst #08
+    db #9B
+    pop bc
+    djnz .close_handles
 
-    ; Init messages in DH on rows 5-6 (each overwrites the previous)
+    ld a, (warm_restart_mode)
+    or a
+    jr nz, .warm_restart
+
     call showInitMsg
     db "Initializing UART...", 0
     call Uart.init
+    call Wifi.CrcInitTable
 
     call showInitMsg
     db "Initializing Wi-Fi...", 0
     call Wifi.init
+    jr .ready
 
-    ; Record wait_row (one row below the green IP separator line)
-    ld a, (Display.coords+1)
-    inc a
-    ld (Wifi.wait_row), a
+.warm_restart:
+    call showInitMsg
+    db "Applying update...", 0
+    call Wifi.CrcInitTable
+.warm_restore:
+    call Wifi.Wifi_RestoreListen
+    jr nc, .warm_ready
+    ld a, (warm_restart_mode)
+    dec a
+    ld (warm_restart_mode), a
+    jr z, .warm_fallback
+    ld b, 50                     ; ~1 s quiet window before retry
+.warm_retry_wait:
+    halt
+    djnz .warm_retry_wait
+    jr .warm_restore
+.warm_fallback:
+    call Wifi.init
+    jr .ready
+.warm_ready:
+    call Wifi.showListeningInfo
 
+.ready:
+    IFDEF NEXT_UART
+    call Wifi.Enable230400
+    jr nc, .recv
+    call Wifi.init
+    jr .ready
+    ENDIF
+.recv:
     ei
     jp Wifi.recv
+
+; HL = esxDOS/NextZXOS dot-command arguments, or 0.
+; First numeric argument is TCP port; the following token is the download directory.
+; Invalid port values keep the compiled default (6144).
+ConfigureServerPort:
+    xor a
+    ld (download_arg_ptr), a
+    ld (download_arg_ptr + 1), a
+    ld a, h
+    or l
+    ret z
+    ld a, (hl)
+    cp '!'                        ; internal marker from payload self-reload
+    jr z, .warmMarker
+    cp '?'                        ; staged update: commit on first ready probe
+    jr nz, .skipSpaces
+    ld a, 1
+    ld (update_pending), a
+.warmMarker:
+    ld a, 3                       ; warm restore attempts before asking for a key
+    ld (warm_restart_mode), a
+    inc hl
+.skipSpaces:
+    ld a, (hl)
+    cp ' '
+    jr nz, .firstDigit
+    inc hl
+    jr .skipSpaces
+.firstDigit:
+    or a
+    ret z
+    cp 13
+    ret z
+    cp '1'
+    jr c, .path
+    cp '9' + 1
+    jr nc, .path
+    ld (port_arg_start), hl
+    push hl
+    pop ix
+    ld hl, 0
+.parseDigit:
+    ld a, (ix + 0)
+    or a
+    jr z, .valid
+    cp 13
+    jr z, .valid
+    cp ':'
+    jr z, .valid
+    cp ' '
+    jr z, .valid
+    cp '0'
+    ret c
+    cp '9' + 1
+    ret nc
+    sub '0'
+    ld e, a
+    ld d, 0
+    ld b, h
+    ld c, l
+    add hl, hl
+    ret c
+    add hl, hl
+    ret c
+    add hl, bc
+    ret c
+    add hl, hl
+    ret c
+    add hl, de
+    ret c
+    inc ix
+    jr .parseDigit
+.valid:
+    ld hl, (port_arg_start)
+    ld de, Wifi.server_port_text
+.copy:
+    ld a, (hl)
+    cp '0'
+    jr c, .terminate
+    cp '9' + 1
+    jr nc, .terminate
+    ld (de), a
+    inc hl
+    inc de
+    jr .copy
+.terminate:
+    xor a
+    ld (de), a
+    push ix
+    pop hl
+.findPath:
+    ld a, (hl)
+    cp ' '
+    jr z, .advancePath
+    cp ':'
+    jr z, .advancePath
+    or a
+    ret z
+    cp 13
+    ret z
+.path:
+    ld (download_arg_ptr), hl
+    ret
+.advancePath:
+    inc hl
+    jr .findPath
+
+port_arg_start:
+    dw 0
+download_arg_ptr:
+    dw 0
+warm_restart_mode: db 0
+update_pending: db 0
+msg_dir_error:
+    db "DIR ERR", 0
 
 ; ============================================
 ; Badge + separator (ported from NetManZX)
@@ -126,26 +285,8 @@ drawBadge:
     djnz .scanLoop
     ret
 
-; Show init message in DH on rows 6-7, clearing previous
+; Show init message in the fixed top status band.
 ; String follows the CALL inline (null-terminated)
 showInitMsg:
     pop hl                      ; HL = return address = start of string
-    ; Clear rows 6-7
-    push hl
-    ld a, 6 : call Wifi.clearRowA
-    ld a, 7 : call Wifi.clearRowA
-    ; Set attrs for DH
-    ld a, 6 : ld c, #47 : call Display.setDhAttrPair
-    ; Print in DH mode
-    call Display.dhOn
-    gotoXY 0, 6
-    pop hl                      ; HL = string
-    call Display.putStr         ; print DH text, HL advances past null
-    call Display.dhOff
-    jp (hl)                     ; "return" to address after the string
-
-; White 1px separator line below banner (row 2, scanline 0)
-drawSeparator:
-    ld a, 2
-    ld e, 0
-    jp Display.draw_hline_only
+    jp Wifi.QueueShowTopStatusInline

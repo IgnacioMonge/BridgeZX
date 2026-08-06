@@ -1,0 +1,216 @@
+name: Build release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  server:
+    name: Spectrum servers
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Verify release version
+        id: version
+        shell: bash
+        run: |
+          version="$(PYTHONPATH=client python -c 'from bridgezx import __version__; print(__version__)')"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "v${version}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match BridgeZX ${version}" >&2
+            exit 1
+          fi
+          echo "value=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build sjasmplus 1.21.0
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes cmake g++ p7zip-full
+          git clone --depth 1 --branch v1.21.0 https://github.com/z00m128/sjasmplus.git "${RUNNER_TEMP}/sjasmplus"
+          cmake -S "${RUNNER_TEMP}/sjasmplus" -B "${RUNNER_TEMP}/sjasmplus-build" -DCMAKE_BUILD_TYPE=Release -DENABLE_LUA=OFF
+          cmake --build "${RUNNER_TEMP}/sjasmplus-build" --parallel 2
+          sudo cmake --install "${RUNNER_TEMP}/sjasmplus-build"
+          sjasmplus --version
+
+      - name: Test and build both servers
+        shell: bash
+        run: |
+          python -m unittest discover -s server/tests -v
+          make -C server
+          make -C server next-poc
+
+      - name: Package server files
+        shell: bash
+        run: |
+          version="${{ steps.version.outputs.value }}"
+          mkdir -p artifacts/zx artifacts/next
+          cp server/build/brzx artifacts/zx/BRZX
+          cp server/build/brzx.bin artifacts/zx/BRZX.BIN
+          cp server/build/next/brzxn artifacts/next/BRZXN
+          cp server/build/next/brzxn.bin artifacts/next/BRZXN.BIN
+          cp server/build/brzx.bin artifacts/brzx.bin
+          cp server/build/next/brzxn.bin artifacts/brzxn.bin
+          pushd artifacts/zx
+          7z a -tzip "../BridgeZX-${version}-ZX.zip" BRZX BRZX.BIN
+          popd
+          pushd artifacts/next
+          7z a -tzip "../BridgeZX-${version}-Next.zip" BRZXN BRZXN.BIN
+          popd
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-server
+          path: |
+            artifacts/BridgeZX-*.zip
+            artifacts/brzx.bin
+            artifacts/brzxn.bin
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64 client
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+
+      - name: Build and package
+        shell: pwsh
+        working-directory: client
+        run: |
+          $version = python -c "from bridgezx import __version__; print(__version__)"
+          ./scripts/build-win.ps1 -Python (Get-Command python).Source
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Compress-Archive -Path dist/BridgeZX -DestinationPath "artifacts/BridgeZX-$version-Windows-x64.zip" -CompressionLevel Optimal
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-client-windows-x64
+          path: client/artifacts/BridgeZX-*.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64 client
+    runs-on: ubuntu-22.04
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install runtime packaging prerequisites
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libxcb-cursor0 p7zip-full
+
+      - name: Build, test and package
+        shell: bash
+        working-directory: client
+        run: |
+          version="$(python -c 'from bridgezx import __version__; print(__version__)')"
+          bash scripts/build-linux.sh
+          ./.venv/bin/python -m unittest discover -s tests -v
+          mkdir -p artifacts
+          pushd dist
+          7z a -ttar "../artifacts/BridgeZX-${version}-Linux-x86_64.tar" BridgeZX
+          popd
+          7z a -tgzip "artifacts/BridgeZX-${version}-Linux-x86_64.tar.gz" "artifacts/BridgeZX-${version}-Linux-x86_64.tar" -sdel
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-client-linux-x86_64
+          path: client/artifacts/BridgeZX-*.tar.gz
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.arch }} client
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Build, test and package
+        shell: bash
+        working-directory: client
+        env:
+          BRIDGEZX_INSTALL_DIR: ${{ runner.temp }}/bridgezx-install
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          version="$(python -c 'from bridgezx import __version__; print(__version__)')"
+          bash scripts/build-mac-app.sh
+          mkdir -p artifacts
+          ditto -c -k --sequesterRsrc --keepParent dist.noindex/BridgeZX.app "artifacts/BridgeZX-${version}-macOS-${{ matrix.arch }}.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-client-macos-${{ matrix.arch }}
+          path: client/artifacts/BridgeZX-*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - server
+      - windows
+      - linux
+      - macos
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish release and assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --verify-tag \
+            --latest \
+            --title "BridgeZX ${{ needs.server.outputs.version }}" \
+            --notes-file RELEASE_NOTES.md

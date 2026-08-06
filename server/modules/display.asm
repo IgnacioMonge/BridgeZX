@@ -16,7 +16,6 @@ currentAttr: db #47          ; Default: bright white on black
 
 ; Cursor position: low=col(0-41), high=row(0-23)
 coords: dw 0
-dh_mode: db 0               ; 0=normal, 1=double-height rendering
 
 ; ============================================
 ; setAttr - Set attribute for entire row
@@ -24,15 +23,7 @@ dh_mode: db 0               ; 0=normal, 1=double-height rendering
 ; Destroys: AF, BC, DE, HL
 ; ============================================
 setAttr:
-    rrca
-    rrca
-    rrca
-    ld l, a
-    and 31
-    or #58
-    ld h, a
-    ld a, l
-    and 252
+    call attrRowBase
     ld l, a
     ld de, hl
     inc de
@@ -41,31 +32,17 @@ setAttr:
     ldir
     ret
 
-; ============================================
-; setDhAttrPair - Set DH attribute on row A and row A+1
-; Input: A = top row, C = attribute byte (with BRIGHT bit 6 set)
-;        Top row gets attr as-is, bottom row gets bit 6 cleared (no BRIGHT)
-; Destroys: AF, BC, DE, HL
-; ============================================
-setDhAttrPair:
-    push af
-    push bc
-    call setAttr
-    pop bc
-    pop af
-    inc a
-    res 6, c
-    jr setAttr
-
-; ============================================
-; setPos - Set cursor position
-; Input: D = row (0-23), E = col (0-41)
-; ============================================
-setPos:
-    ld a, e
-    ld (coords), a
-    ld a, d
-    ld (coords+1), a
+; A=row (0-23) — returns H=#58|row bits and A=attribute-row base low byte.
+attrRowBase:
+    rrca
+    rrca
+    rrca
+    ld l, a
+    and 31
+    or #58
+    ld h, a
+    ld a, l
+    and #E0
     ret
 
 ; ============================================
@@ -76,9 +53,13 @@ setPos:
 putStr:
     ld a, (hl) : inc hl : and a : ret z
     cp 32 : jr nc, .isChar       ; >= 32 = printable
-    cp 13 : jr z, .isChar
+    cp 13 : jr z, .isCR
     cp 16 : jr z, .handleINK
     jr putStr                    ; unsupported controls: ignore byte
+.isCR:
+    push hl
+    call putC
+    pop hl : jr putStr
 .isChar:
     push hl
     call putC
@@ -100,24 +81,15 @@ putStr:
 putC:
     cp 13 : jr z, .cr
     cp 32 : ret c
-    ld c, a
-    ld a, (dh_mode) : or a : ld a, c
-    jr nz, .dh
-    call drawCharPixelsOnly
+    ld hl, (coords)
+    ld (drawGlyph.coords), hl
+    call drawC
     call setCharAttr
 .advance:
     ld hl, coords
     inc (hl)
     ld a, (hl) : cp 42 : jr nc, .cr
     ret
-.dh:
-    push af
-    call drawCharDH_Top
-    ld hl, coords+1 : inc (hl)
-    pop af
-    call drawCharDH_Bot
-    ld hl, coords+1 : dec (hl)
-    jr .advance
 .cr:
     ld hl, coords
     xor a : ld (hl), a
@@ -134,13 +106,7 @@ setCharAttr:
 .col = $ - 1              ; byte column (set by drawC)
     ld b, a
     ld a, (coords+1)
-    rrca : rrca : rrca
-    ld l, a
-    and 31
-    or #58
-    ld h, a
-    ld a, l
-    and #E0
+    call attrRowBase
     or b
     ld l, a
     ld a, (currentAttr)
@@ -330,7 +296,9 @@ decompressChar:
     ld b, (hl)
     inc hl
     push hl
-    ld l, a : ld h, high glyph_buf
+    ld hl, glyph_buf
+    ld d, 0 : ld e, a
+    add hl, de
     ld (hl), b
     pop hl
     jr .excScan
@@ -344,7 +312,7 @@ glyph_buf = #7F00      ; 8 bytes — uninit RAM
 ; Font data (from NetManZX)
 ; ============================================
 font_lut:
-    ASSERT low font_lut <= #F0, "font_lut crosses page"
+    ASSERT low font_lut <= #F0, "font_lut crosses a 256-byte page"
     db #00, #0C, #10, #18, #1C, #28, #30, #36, #38, #3C, #4C, #54, #60, #6C, #78, #7C
 
 font_packed:
@@ -439,9 +407,9 @@ font_packed:
     db #00, #DD, #8D, #D0  ; 'x'
     db #00, #DD, #D8, #6C  ; 'y'
     db #00, #F3, #6C, #F0  ; 'z'
-    db #36, #6C, #66, #30  ; '{'
+    db #00, #F8, #20, #00  ; '{' repurposed: scroll-down glyph
     db #33, #33, #33, #30  ; '|'
-    db #63, #31, #33, #60  ; '}'
+    db #00, #28, #F0, #00  ; '}' repurposed: scroll-up glyph
     db #0B, #00, #00, #00  ; '~'
     db #FF, #FF, #FF, #FF  ; DEL (127) -> solid block
 
@@ -451,6 +419,24 @@ font_exceptions:
     db 45, 0, #44  ; 'M' scanline 0
     db 46, 6, #64  ; 'N' scanline 6
     db 55, 6, #44  ; 'W' scanline 6
+    ; '[' shifted 2px left: ###..... / ##......
+    db 59, 0, #E0  ; '[' scanline 0
+    db 59, 1, #C0  ; '[' scanline 1
+    db 59, 2, #C0  ; '[' scanline 2
+    db 59, 3, #C0  ; '[' scanline 3
+    db 59, 4, #C0  ; '[' scanline 4
+    db 59, 5, #C0  ; '[' scanline 5
+    db 59, 6, #C0  ; '[' scanline 6
+    db 59, 7, #E0  ; '[' scanline 7
+    ; ']' shifted 3px right: .....### / ......##
+    db 61, 0, #07  ; ']' scanline 0
+    db 61, 1, #03  ; ']' scanline 1
+    db 61, 2, #03  ; ']' scanline 2
+    db 61, 3, #03  ; ']' scanline 3
+    db 61, 4, #03  ; ']' scanline 4
+    db 61, 5, #03  ; ']' scanline 5
+    db 61, 6, #03  ; ']' scanline 6
+    db 61, 7, #07  ; ']' scanline 7
     db 63, 7, #7E  ; '_' scanline 7
     db 74, 7, #70  ; 'j' scanline 7
     db 77, 2, #68  ; 'm' scanline 2
@@ -508,20 +494,25 @@ stretchRows01:
 
 ; stretchFour disables interrupts internally — safe from any caller
 stretchFour:
+    ld a, 32
+; A = number of byte columns to copy; HL/DE already include the column offset.
+stretchFourCols:
     di
     ld b, 4
 .sloop:
     push bc
     push hl
     push de
-    ld bc, 32
+    ld c, a
+    ld b, 0
     ldir
     pop de
     pop hl
     push hl
     dec d
     push de
-    ld bc, 32
+    ld c, a
+    ld b, 0
     ldir
     pop de
     pop hl
@@ -559,124 +550,6 @@ draw_hline_only:
     ret
 
 ; ============================================
-; stretchRow - Stretch row A to double-height across rows A and A+1
-; Input: A = base row (0-22)
-; Destroys: AF, BC, DE, HL
-; ============================================
-stretchRow:
-    push af
-    ld d, a : ld e, 0
-    call findAddr               ; DE = row A, scan 0
-    pop af
-    push de                     ; save rowA base
-    inc a : ld d, a : ld e, 0
-    call findAddr               ; DE = row A+1, scan 0
-    ld a, d : or 7 : ld d, a   ; DE = row A+1, scan 7
-    pop hl                      ; HL = row A, scan 0
-    push hl                     ; save rowA base
-    ld a, h : or 7 : ld h, a   ; HL = row A, scan 7
-    push hl                     ; save rowA scan 7
-    call stretchFour
-    pop de                      ; DE = row A, scan 7
-    pop hl                      ; HL = row A, scan 0
-    ld a, h : or 3 : ld h, a   ; HL = row A, scan 3
-    jr stretchFour
-
-; ============================================
-; drawCharDH_Top - Render upper half of char as double-height, pixels only
-; Input: A = ASCII code, coords set by caller
-; ============================================
-drawCharDH_Top:
-    call decompressChar
-    ld hl, glyph_buf+3
-    jr drawCharDH_Do
-
-; ============================================
-; drawCharDH_Bot - Render lower half of char as double-height, pixels only
-; Input: A = ASCII code, coords set by caller
-; ============================================
-drawCharDH_Bot:
-    call decompressChar
-    ; Copy buf[4-7] to buf[0-3] first to avoid overlap
-    ld hl, glyph_buf+4
-    ld de, glyph_buf
-    ld bc, 4
-    ldir
-    ld hl, glyph_buf+3          ; now expand from buf[0-3]
-
-drawCharDH_Do:
-    ld de, glyph_buf+7
-    ld b, 4
-.loop:
-    ld a, (hl)
-    ld (de), a
-    dec de
-    ld (de), a
-    dec de
-    dec hl
-    djnz .loop
-    ld hl, (coords)
-    ld (drawGlyph.coords), hl
-    ld de, glyph_buf
-    jp drawGlyph
-
-; ============================================
-; drawCharPixelsOnly - Render character pixels without touching attrs
-; Input: A = ASCII code, coords set by caller
-; ============================================
-drawCharPixelsOnly:
-    ld hl, (coords) : ld (drawGlyph.coords), hl
-    jp drawC
-
-; ============================================
-; putStrDH - Print zero-terminated string in double-height
-; Uses current row for TOP and row+1 for BOTTOM, pixels only
-; Input: HL = pointer to zero-terminated string
-; ============================================
-putStrDH:
-    ld a, (hl)
-    inc hl
-    and a
-    ret z
-    cp 13
-    jr z, .cr
-    cp 32
-    jr c, putStrDH
-    push hl
-    push af
-    call drawCharDH_Top
-    ld hl, currentAttr
-    set 6, (hl)                   ; BRIGHT on for top row
-    call setCharAttr              ; top row attr (with BRIGHT)
-    ld hl, currentAttr
-    res 6, (hl)                   ; BRIGHT off for bottom row
-    ld hl, coords+1
-    inc (hl)
-    pop af
-    call drawCharDH_Bot
-    call setCharAttr              ; bottom row attr (no BRIGHT)
-    ld hl, coords
-    inc (hl)
-    ld a, (hl)
-    cp 42
-    jr c, .restoreRow
-    xor a
-    ld (hl), a
-    inc hl
-    inc (hl)
-    pop hl
-    jr putStrDH
-.restoreRow:
-    inc hl
-    dec (hl)
-    pop hl
-    jr putStrDH
-.cr:
-    xor a : ld (coords), a
-    ld a, (coords+1) : add a, 2 : ld (coords+1), a
-    jr putStrDH
-
-; ============================================
 ; showStatus - Display centered double-height status on rows 22-23
 ; Input: HL = pointer to null-terminated string
 ;        C = attribute byte for both rows
@@ -685,13 +558,8 @@ putStrDH:
 last_status_ptr: dw 0
 
 showStatus:
-    ; Skip redraw if same status string
-    ld a, (last_status_ptr) : cp l : jr nz, .ss_changed
-    ld a, (last_status_ptr+1) : cp h : jr nz, .ss_changed
-    ret                             ; same string, don't redraw
-.ss_changed:
     ld (last_status_ptr), hl
-    ; 1. Calculate string length and center (before HALT)
+    ; 1. Calculate string length and center (before any VRAM)
     push bc
     push hl
     ld b, 0
@@ -703,21 +571,33 @@ showStatus:
     ld (.ss_col), a
     pop hl
     pop bc
-    ; 2. Sync to frame, then do ALL VRAM work with interrupts disabled
+    ; 2. Full status changes sync to a frame (cleaner wipe).
     ei : halt : di
-    ; Clear row 22
     push hl : push bc
+    ld a, 21 : ld c, #47
+    call setAttr
+    ld hl, #50A0
+    call clearRow
     ld hl, #50C0
     call clearRow
+    ld hl, #50E0
+    call clearRow
+    ld a, 21 : ld e, 5
+    call draw_hline_only
     pop bc : pop hl
-    ; Print text centered
     push bc
+    ; Hide the single-height source while the slow font renderer builds it.
+    ld a, (currentAttr)
+    push af
+    ld a, #40
+    ld (currentAttr), a
     ld a, 0
 .ss_col = $ - 1
     ld (coords), a
     ld a, 22 : ld (coords+1), a
     call putStr
-    ; Set attributes
+    pop af
+    ld (currentAttr), a
     pop bc
     push bc
     ld a, c : or #40 : ld c, a
@@ -725,44 +605,38 @@ showStatus:
     pop bc
     ld a, c : and #BF : ld c, a
     ld a, 23 : call setAttr
-    ; Stretch
     ld hl, #57C0
     ld de, #57E0
     call stretchFour
     ld hl, #53C0
     ld de, #57C0
-    jp stretchFour
+    call stretchFour
+    ei
+    ret
 
 clearRow:
     ld b, 8
 .crScan:
-    push hl : push bc
-    ld b, 32 : xor a
-.crByte:
-    ld (hl), a : inc l : djnz .crByte
-    pop bc : pop hl
-    inc h : djnz .crScan
+    push hl
+    push bc
+    ld d, h
+    ld e, l
+    inc e
+    ld (hl), 0
+    ld bc, 31
+    ldir
+    pop bc
+    pop hl
+    inc h
+    djnz .crScan
     ret
 
 ; ============================================
-; drawStatusSeparator - 1px white line in row 21
+; drawStatusSeparator - 1px white line between progress bar and status (row 21)
 ; ============================================
 drawStatusSeparator:
-    ld a, 21 : ld e, 3
+    ld a, 21 : ld e, 5
     jp draw_hline_only
-
-; ============================================
-; dhOn / dhOff - toggle Display.dh_mode
-; ============================================
-dhOn:
-    ld a, 1
-    ld (dh_mode), a
-    ret
-
-dhOff:
-    xor a
-    ld (dh_mode), a
-    ret
 
     endmodule
 

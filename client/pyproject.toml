@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bridgezx"
+dynamic = ["version"]
+description = "BridgeZX multiplatform client (CLI + GUI) — LAIN v2 to ZX Spectrum"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "M. Ignacio Monge Garcia" }]
+keywords = ["zx-spectrum", "lain", "divmmc", "wifi"]
+classifiers = [
+  "Environment :: Console",
+  "Environment :: Win32 (MS Windows)",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: System :: Networking",
+]
+dependencies = [
+  "PySide6>=6.5",
+]
+
+[project.optional-dependencies]
+dev = ["pyinstaller>=6.0"]
+
+[project.scripts]
+bridgezx = "bridgezx.cli:main"
+bridgezx-gui = "bridgezx.gui:run_app"
+
+[tool.setuptools.packages.find]
+include = ["bridgezx*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "bridgezx.__version__"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.setuptools.package-data]
+bridgezx = ["gui/resources/*"]

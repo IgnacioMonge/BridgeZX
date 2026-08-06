@@ -1,67 +1,9 @@
     module Wifi
 
 ; =============================================================================
-; IMPRESIÓN DECIMAL / HEX
-; =============================================================================
-PrintU32Dec:
-    ld (dec_val_lo), hl
-    ld (dec_val_hi), de
-    xor a
-    ld (dec_printed), a
-    ld hl, .pow10_table
-    ld b, 6
-.pu_loop:
-    push bc
-    ld e, (hl) : inc hl
-    ld d, (hl) : inc hl
-    ld c, (hl) : inc hl
-    ld b, (hl) : inc hl
-    push hl
-    call DigitSubPrint
-    pop hl
-    pop bc
-    djnz .pu_loop
-    ld de, 1
-    ld b, d : ld c, d
-    jr DigitSubPrintLast
-.pow10_table:
-    dw #4240, #000F    ; 1,000,000
-    dw #86A0, #0001    ; 100,000
-    dw #2710, #0000    ; 10,000
-    dw #03E8, #0000    ; 1,000
-    dw #0064, #0000    ; 100
-    dw #000A, #0000    ; 10
-
-PrintByteDec:
-    ld l, a : ld h, 0 : jr PrintU16Dec
-
-PrintU16Dec:
-    xor a : ld d, a : ld e, a : jr PrintU32Dec
-
-DigitSubPrint:
-    xor a
-.dsp_loop:
-    ld hl, (dec_val_hi) : or a : sbc hl, bc : jr c, .dsp_done : jr nz, .dsp_ge
-    ld hl, (dec_val_lo) : or a : sbc hl, de : jr c, .dsp_done
-.dsp_ge:
-    ld hl, (dec_val_lo) : or a : sbc hl, de : ld (dec_val_lo), hl
-    ld hl, (dec_val_hi) : sbc hl, bc : ld (dec_val_hi), hl
-    inc a : jr .dsp_loop
-.dsp_done:
-    ld d, a : ld a, (dec_printed) : or a : jr nz, .dsp_print
-    ld a, d : or a : ret z
-.dsp_print:
-    ld a, 1 : ld (dec_printed), a : ld a, d : add a, '0' : jp Display.putC
-
-DigitSubPrintLast:
-    call DigitSubPrint
-    ld a, (dec_printed) : or a : ret nz
-    ld a, '0' : jp Display.putC
-
-; =============================================================================
 ; ARITMÉTICA 16/32 BITS
 ; =============================================================================
-; División 16 bits: HL / BC -> HL (Cociente en HL, Resto en DE)
+; División 16 bits: HL / BC -> HL (Cociente en HL, Resto en DE). BC != 0.
 Div16:
     ld de, 0
     ld a, 16
@@ -69,6 +11,7 @@ Div16:
     add hl, hl
     ex de, hl
     adc hl, hl
+    jr c, .div_overflow
 
     or a
     sbc hl, bc
@@ -78,6 +21,11 @@ Div16:
     ex de, hl
     jr .div_next
 
+.div_overflow:
+    ; The true remainder has a 17th bit, so subtraction always succeeds.
+    ; Clear ADC's carry before the 16-bit modulo subtraction.
+    or a
+    sbc hl, bc
 .div_sub_ok:
     ex de, hl
     inc l
@@ -120,31 +68,76 @@ AddSessionBytes:
     ld bc, (session_bytes_hi)
     adc hl, bc
     ld (session_bytes_hi), hl
+; Add the current file's elapsed ticks to the session time in seconds.
+; xfer_start_frames is per-file, so the 16-bit delta remains modular-safe
+; within the bounded per-file transfer window.
+    call ReadIm2Ticks
+    ld de, (xfer_start_frames)
+    or a
+    sbc hl, de
+    IFDEF NEXT_UART
+    ld a, (stats_tick_hz)
+    ld c, a
+    ld b, 0
+    ELSE
+    ld bc, 50
+    ENDIF
+    call Div16
+    push de
+    ld de, (session_elapsed_sec)
+    add hl, de
+    ld (session_elapsed_sec), hl
+    ld hl, (session_elapsed_sec_hi)
+    ld de, 0
+    adc hl, de
+    ld (session_elapsed_sec_hi), hl
+    pop de
+    ld a, (session_elapsed_ticks)
+    add a, e
+    IFDEF NEXT_UART
+    ld c, a
+    ld a, (stats_tick_hz)
+    ld b, a
+    ld a, c
+    cp b
+    jr c, .store_ticks
+    sub b
+    ELSE
+    cp 50
+    jr c, .store_ticks
+    sub 50
+    ENDIF
+    ld (session_elapsed_ticks), a
+    ld hl, (session_elapsed_sec)
+    inc hl
+    ld (session_elapsed_sec), hl
+    ld a, h : or l : ret nz
+    ld hl, (session_elapsed_sec_hi)
+    inc hl
+    ld (session_elapsed_sec_hi), hl
     ret
-
-PrintSessionStats:
-    ld hl, (session_bytes_lo) : ld de, (session_bytes_hi)
-    call PrintU32Dec
-    call putSpace
-    ld hl, msg_bytes : jp Display.putStr
-
-msg_bytes: db "Bytes", 0
+.store_ticks:
+    ld (session_elapsed_ticks), a
+    ret
 
 session_bytes_lo: dw 0
 session_bytes_hi: dw 0
+session_elapsed_sec: dw 0
+session_elapsed_sec_hi: dw 0
+session_elapsed_ticks: db 0
 
 ; =============================================================================
 ; BEEPS
 ; =============================================================================
 BeepError:
-    ld hl, #0300 : ld de, #0100 : jr BeepTone
+    ld hl, #0060 : ld de, #0040 : jr BeepTone
 
 BeepSuccess:
-    ld hl, #0100 : ld de, #0030 : call BeepTone
-    ld hl, #0080
+    ld hl, #0040 : ld de, #0020 : call BeepTone
+    ld hl, #0020
 .pause1:
     dec hl : ld a, h : or l : jr nz, .pause1
-    ld hl, #0100 : ld de, #0020 : jr BeepTone
+    ld hl, #0040 : ld de, #0010 : jr BeepTone
 
 BeepTone:
     push bc : di
@@ -157,12 +150,5 @@ BeepTone:
     djnz .delay2
     dec hl : ld a, h : or l : jr nz, .beep_loop
     ei : pop bc : ret
-
-; =============================================================================
-; Variables en RAM no inicializada (#7F80+)
-; =============================================================================
-dec_printed  = #7F80   ; 1 byte
-dec_val_lo   = #7F82   ; 2 bytes
-dec_val_hi   = #7F84   ; 2 bytes
 
     endmodule
