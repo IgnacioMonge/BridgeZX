@@ -26,6 +26,7 @@ ICNS="$ROOT/build/BridgeZX.icns"
 mkdir -p "$ROOT/build" "$ICONSET"
 BUILD_INFO="$ROOT/build/generated/build_info.json"
 "$VENV_PYTHON" "$ROOT/scripts/write-build-info.py" "$BUILD_INFO"
+VERSION="$("$VENV_PYTHON" -c 'from bridgezx import __version__; print(__version__)')"
 
 copy_icon() {
   local size="$1" out="$2"
@@ -75,6 +76,9 @@ if [[ ! -d "$APP" ]]; then
   ls -la "$DIST_DIR" || true
   exit 1
 fi
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
+plutil -insert CFBundleVersion -string "$VERSION" "$APP/Contents/Info.plist"
+[[ "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" == "$VERSION" ]]
 
 echo "==> Installing for Spotlight: $INSTALL_APP"
 mkdir -p "$INSTALL_DIR"
