@@ -46,7 +46,7 @@ from **About BridgeZX → Check Updates**.
 | Use | Asset |
 |---|---|
 | Classic ZX server | `BridgeZX-1.1-ZX.zip` |
-| Spectrum Next server (experimental) | `BridgeZX-1.1-Next.zip` |
+| Spectrum Next server | `BridgeZX-1.1-Next.zip` |
 | Windows x64 client | `BridgeZX-1.1-Windows-x64.zip` |
 | Linux x86_64 client | `BridgeZX-1.1-Linux-x86_64.tar.gz` |
 | Apple Silicon client | `BridgeZX-1.1-macOS-arm64.zip` |
@@ -121,7 +121,7 @@ binario `.BIN` y se pueden enviar desde **About BridgeZX → Check Updates**.
 | Uso | Fichero |
 |---|---|
 | Servidor ZX Classic | `BridgeZX-1.1-ZX.zip` |
-| Servidor Spectrum Next (experimental) | `BridgeZX-1.1-Next.zip` |
+| Servidor Spectrum Next | `BridgeZX-1.1-Next.zip` |
 | Cliente Windows x64 | `BridgeZX-1.1-Windows-x64.zip` |
 | Cliente Linux x86_64 | `BridgeZX-1.1-Linux-x86_64.tar.gz` |
 | Cliente Mac Apple Silicon | `BridgeZX-1.1-macOS-arm64.zip` |

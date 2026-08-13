@@ -126,7 +126,7 @@ explain the accepted result.
 
 ### Highlights
 
-- Added a dedicated experimental release server target for **Spectrum Next** alongside the Classic
+- Added a dedicated release server target for **Spectrum Next** alongside the Classic
   ZX/divMMC/ZX-Uno server.
 - Replaced the Windows PowerShell client with one **PySide6/Qt 6** client for
   Windows, macOS and Linux plus a portable command-line interface.
