@@ -53,6 +53,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Spectrum / ESP IP (overrides first positional if both given)",
     )
     ss.add_argument(
+        "--destination",
+        default=None,
+        metavar="REMOTE_PATH",
+        help=(
+            "Prefix every remote path relative to the directory where "
+            ".brzx/.brzxn is running"
+        ),
+    )
+    ss.add_argument(
         "-q",
         "--quiet",
         action="store_true",
@@ -157,11 +166,21 @@ def cmd_send(
     quiet: bool,
     *,
     tcp_nodelay: bool = True,
+    destination: str | None = None,
+    target: str | None = None,
+    expected_target: str | None = None,
 ) -> int:
     progress = None if quiet else default_progress_printer
     try:
         result = send_queue(
-            ip, paths, port=port, progress=progress, tcp_nodelay=tcp_nodelay
+            ip,
+            paths,
+            port=port,
+            progress=progress,
+            tcp_nodelay=tcp_nodelay,
+            destination=destination,
+            target=target,
+            expected_target=expected_target,
         )
     except KeyboardInterrupt as exc:
         if not quiet:
@@ -186,8 +205,8 @@ def cmd_send(
 
 def cmd_gui() -> int:
     """Launch the multiplatform desktop UI."""
-    from .gui import run_app
-    run_app()
+    from .gui.app import main
+    main()
     return 0
 
 
@@ -233,13 +252,20 @@ def cmd_update(
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    # Copy to temp named BRZX so 8.3 normalize + server IsAutoUpdate match
+    # Copy to temp named BRZX so the reserved server autoupdate name matches.
     tmpdir = Path(tempfile.mkdtemp(prefix="bridgezx-upd-"))
     dest = tmpdir / "BRZX"
     try:
         shutil.copy2(src, dest)
         print(f"Autoupdate: {src.name} ({src.stat().st_size} bytes) -> {ip} as BRZX")
-        return cmd_send(ip, [str(dest)], port, quiet=False)
+        return cmd_send(
+            ip,
+            [str(dest)],
+            port,
+            quiet=False,
+            target=target,
+            expected_target=target,
+        )
     finally:
         try:
             dest.unlink(missing_ok=True)
@@ -278,7 +304,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             nodelay = True
         else:
             nodelay = C.TCP_NODELAY
-        return cmd_send(ip, paths, args.port, args.quiet, tcp_nodelay=nodelay)
+        return cmd_send(
+            ip,
+            paths,
+            args.port,
+            args.quiet,
+            tcp_nodelay=nodelay,
+            destination=args.destination,
+        )
 
     parser.error(f"Unknown command {args.cmd}")
     return 2

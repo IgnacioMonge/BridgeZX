@@ -68,30 +68,28 @@ AddSessionBytes:
     ld bc, (session_bytes_hi)
     adc hl, bc
     ld (session_bytes_hi), hl
-; Add the current file's elapsed ticks to the session time in seconds.
-; xfer_start_frames is per-file, so the 16-bit delta remains modular-safe
-; within the bounded per-file transfer window.
-    call ReadIm2Ticks
-    ld de, (xfer_start_frames)
-    or a
-    sbc hl, de
+; Add the current file's 24-bit elapsed ticks to the session time in seconds.
+; Div32By8 returns the 32-bit quotient in DEHL and the tick remainder in A.
+    call ReadXferElapsedTicks24
+    ld e, a
+    ld d, 0
     IFDEF NEXT_UART
     ld a, (stats_tick_hz)
     ld c, a
-    ld b, 0
     ELSE
-    ld bc, 50
+    ld c, 50
     ENDIF
-    call Div16
-    push de
-    ld de, (session_elapsed_sec)
-    add hl, de
+    call Div32By8
+    push af
+    ld bc, (session_elapsed_sec)
+    add hl, bc
     ld (session_elapsed_sec), hl
-    ld hl, (session_elapsed_sec_hi)
-    ld de, 0
-    adc hl, de
+    ex de, hl
+    ld bc, (session_elapsed_sec_hi)
+    adc hl, bc
     ld (session_elapsed_sec_hi), hl
-    pop de
+    pop af
+    ld e, a
     ld a, (session_elapsed_ticks)
     add a, e
     IFDEF NEXT_UART

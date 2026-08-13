@@ -9,15 +9,27 @@ TCP_NODELAY = True
 
 MAX_SINGLE_FILE_MB = 2.0
 MAX_SINGLE_FILE_BYTES = int(MAX_SINGLE_FILE_MB * 1048576)
-MAX_QUEUE_FILES = 99
+# The client queue is a logical collection; each BRXQ v3 manifest still uses the
+# one-byte local count and is partitioned into at most 99 contiguous entries.
+MAX_QUEUE_FILES = 999
+MAX_BATCH_FILES = 99
+# Max byte-preserving printable-ASCII relative path length.
+MAX_REL_PATH_LEN = 127
 BRZX_PAYLOAD_ADDRESS = 0x8000
 BRZX_PAYLOAD_HEADER_BYTES = 9
-BRZX_PAYLOAD_MAX_BYTES = 0x2FC0
-BRZXN_PAYLOAD_MAX_BYTES = 0x2FC0
+BRZX_PAYLOAD_MAX_BYTES = 0x3FC0
+BRZXN_PAYLOAD_MAX_BYTES = 0x3FC0
+BRZX_QUEUE_BUF_BYTES = 0x1000
+BRZXN_QUEUE_BUF_BYTES = 0x1000
 
 # Timeouts (ms)
 CONNECT_TIMEOUT_MS = 30000
 SEND_HANDSHAKE_TIMEOUT_MS = 4000
+# Between logical manifests, acquisition may retry only before any BRXQ byte
+# has been sent; the complete acquisition window is intentionally short.
+INTERBATCH_ACQUIRE_DEADLINE_MS = 12000
+INTERBATCH_ACQUIRE_BACKOFF_MS = 250
+CANCEL_NOTIFY_TIMEOUT_MS = 1500
 PROBE_TIMEOUT_MS = SEND_HANDSHAKE_TIMEOUT_MS
 RECOVERY_PROBE_ATTEMPTS = 30
 RECOVERY_PROBE_RETRY_MS = 250

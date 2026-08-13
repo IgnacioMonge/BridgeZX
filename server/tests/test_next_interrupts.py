@@ -8,7 +8,15 @@ NEXT = Path(__file__).resolve().parents[1] / "drivers" / "next.asm"
 class TestNextInterruptContract(unittest.TestCase):
     def test_baud_setup_enables_frame_irq_before_uart_halt(self):
         source = NEXT.read_text(encoding="utf-8")
-        baud = source.split("setBaud115200:", 1)[1].split(".baud_table:", 1)[0]
+        wrapper = source.split("setBaud115200:", 1)[1].split(
+            "setBaud230400:", 1
+        )[0]
+        baud = source.split("setBaudFromTable:", 1)[1].split(
+            "baud_table_115200:", 1
+        )[0]
+
+        self.assertIn("ld hl, baud_table_115200", wrapper)
+        self.assertIn("jr setBaudFromTable", wrapper)
 
         self.assertNotIn("ld a, i", baud)
         self.assertNotIn("jp po", baud)

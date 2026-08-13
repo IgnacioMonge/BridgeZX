@@ -31,10 +31,13 @@ BIN_PATH_DRIVE = '*'
 ; ====================================================================
 checkProtectedDir:
     call getCurrentDir
-    jr c, .is_protected         ; Sin CWD fiable, no escribir
-    
-    ; 3. Comparar con directorios protegidos. esxDOS devuelve "/DIR";
-    ; NextZXOS puede devolver "C:/DIR/". Cualquier otra forma falla cerrada.
+    ret c                       ; Sin CWD fiable, no escribir
+
+; Validate the cached CWD plus open_path as one effective destination.
+; QueueLoadManifest calls this entry after one successful getCurrentDir.
+checkProtectedPath:
+    ; esxDOS devuelve "/DIR"; NextZXOS puede devolver "C:/DIR/".
+    ; Cualquier otra forma falla cerrada.
     ld hl, dir_buffer
     ld a, (hl)
     cp '/'
@@ -42,9 +45,9 @@ checkProtectedDir:
     IFDEF NEXT_UART
     and #DF
     cp 'A'
-    jr c, .is_protected
+    jp c, .is_protected
     cp 'Z' + 1
-    jr nc, .is_protected
+    jp nc, .is_protected
     inc hl
     ld a, (hl)
     cp ':'
@@ -69,8 +72,13 @@ checkProtectedDir:
     call .cmpDir
     jr z, .is_protected
 
-    ; Keep the live payload safe while allowing ordinary /BIN files and the
-    ; separate .NEW autoupdate path. /BIN subdirectories are not the live path.
+    ; At filesystem root, open_path may itself enter a protected tree.
+    ld a, (hl)
+    or a
+    jr z, .cwd_root
+
+    ; Only an exact /BIN CWD plus an exact live leaf is protected.
+    ; /BIN/SUB/BRZX*.BIN remains an ordinary nested file.
     ld de, prot_bin
     call .cmpDir
     jr nz, .not_protected
@@ -79,15 +87,37 @@ checkProtectedDir:
     inc hl
     ld a, (hl)
     or a
-    jr z, .cmp_live_name
+    jr z, .cwd_bin
     cp '/'
     jr nz, .not_protected
     inc hl
     ld a, (hl)
     or a
     jr nz, .not_protected
+.cwd_bin:
+    ld hl, (open_path)
+    jr .cmp_live_name
+
+.cwd_root:
+    ld hl, (open_path)
+    ld de, prot_sys
+    call .cmpDir
+    jr z, .is_protected
+    ld de, prot_tmp
+    call .cmpDir
+    jr z, .is_protected
+    ld de, prot_bin
+    call .cmpDir
+    jr nz, .not_protected
+    inc hl
+    inc hl
+    inc hl
+    ld a, (hl)
+    cp '/'
+    jr nz, .not_protected
+    inc hl
+
 .cmp_live_name:
-    ld hl, filename
     ld de, live_payload_name
 .cmp_live_payload:
     ld a, (de)
@@ -162,6 +192,8 @@ prot_sys: db "SYS", 0
 prot_tmp: db "TMP", 0
 
 ; Buffer para directorio actual: admite hasta 255 bytes más NUL.
+; Never shrink this: NextZXOS F_GETCWD writes the full path and anything past
+; #7EFF lands on the #7F00 scratch (glyph_buf/hdr_buf/fname_buf).
 DIR_BUFFER_SIZE = 256
 dir_buffer = #7E00
 
@@ -234,6 +266,303 @@ getCurrentDir:
     ret
 
 ; ====================================================================
+; BRXQ relative paths
+;
+; The CWD never moves: F_OPEN resolves "DIR/SUB/NAME.EXT" itself (the
+; autoupdate path_update_* opens already rely on that). Keeping the CWD
+; fixed means checkProtectedDir still guards the one directory that
+; matters and no per-file CHDIR runs while the client streams payload.
+; ====================================================================
+PATH_MAX = MAX_REL_PATH         ; must match client MAX_REL_PATH_LEN
+path_buf: ds PATH_MAX + 1       ; ASCIIZ CWD-relative path
+    IFNDEF NEXT_UART
+path_component_state: db 0       ; Classic: base length before the dot, or 0
+    ENDIF
+
+; Validate + copy a BRXQ path into path_buf without changing its bytes.
+; HL = path bytes, B = length (not ASCIIZ, 1..PATH_MAX).
+; The client preserves valid ASCII spelling, but these bytes arrive off the wire:
+; revalidate here so a hostile or buggy peer cannot escape the download dir.
+; Out: Cy=0 OK; Cy=1 A=3 invalid path. Destroys AF, BC, DE, HL.
+buildPathBuf:
+    ld a, b
+    or a
+    jr z, .bp_bad
+    cp PATH_MAX + 1
+    jr nc, .bp_bad
+    ld de, path_buf
+    ld c, 0                     ; length of the component in progress
+    IFNDEF NEXT_UART
+    xor a
+    ld (path_component_state), a
+    ENDIF
+.bp_loop:
+    ld a, b
+    or a
+    jr z, .bp_end
+    ld a, (hl)
+    cp '/'
+    jr z, .bp_sep
+    ld a, c
+    or a
+    jr nz, .bp_char
+    ld a, (hl)
+    cp '.'                      ; blocks "." and ".." without a special case
+    jr z, .bp_bad
+.bp_char:
+    IFNDEF NEXT_UART
+    call .bp_classic_ok
+    jr c, .bp_bad
+    ENDIF
+    ld a, (hl)
+    call .bp_char_ok
+    jr c, .bp_bad
+    ld (de), a
+    inc de
+    inc hl
+    dec b
+    inc c
+    jr .bp_loop
+.bp_sep:
+    ld a, c
+    or a
+    jr z, .bp_bad               ; leading or doubled '/'
+    IFNDEF NEXT_UART
+    call .bp_classic_end
+    jr c, .bp_bad
+    xor a
+    ld (path_component_state), a
+    ENDIF
+    ld a, '/'
+    ld (de), a
+    inc de
+    inc hl
+    dec b
+    ld c, 0
+    jr .bp_loop
+.bp_end:
+    ld a, c
+    or a
+    jr z, .bp_bad               ; trailing '/'
+    IFNDEF NEXT_UART
+    call .bp_classic_end
+    jr c, .bp_bad
+    ENDIF
+    xor a
+    ld (de), a
+    or a
+    ret
+.bp_bad:
+    ld a, 3
+    scf
+    ret
+
+    IFNDEF NEXT_UART
+; Classic accepts only DOS 8.3 components. C is the current component length;
+; the state byte stores the base length once a dot has been seen.
+.bp_classic_ok:
+    push bc
+    push de
+    ld a, (hl)
+    cp '.'
+    jr z, .classic_dot
+    cp '0'
+    jr c, .classic_letter
+    cp '9' + 1
+    jr c, .classic_shape
+.classic_letter:
+    cp 'A'
+    jr c, .classic_bad
+    cp 'Z' + 1
+    jr c, .classic_shape
+    cp '_'
+    jr nz, .classic_bad
+.classic_shape:
+    ld a, (path_component_state)
+    or a
+    jr nz, .classic_ext
+    ld a, c
+    cp 8
+    jr nc, .classic_bad
+    jr .classic_good
+.classic_ext:
+    ld e, c
+    ld a, (path_component_state)
+    ld d, a
+    ld a, e
+    sub d
+    dec a
+    cp 3
+    jr nc, .classic_bad
+    jr .classic_good
+.classic_dot:
+    ld a, c
+    or a
+    jr z, .classic_bad
+    cp 9
+    jr nc, .classic_bad
+    ld a, (path_component_state)
+    or a
+    jr nz, .classic_bad
+    ld a, c
+    ld (path_component_state), a
+.classic_good:
+    pop de
+    pop bc
+    or a
+    ret
+.classic_bad:
+    pop de
+    pop bc
+    scf
+    ret
+
+.bp_classic_end:
+    push de
+    ld a, (path_component_state)
+    or a
+    jr z, .classic_base_end
+    ld e, c
+    ld d, a
+    ld a, e
+    sub d
+    dec a
+    or a
+    jr z, .classic_end_bad
+    cp 4
+    jr nc, .classic_end_bad
+    pop de
+    or a
+    ret
+.classic_base_end:
+    ld a, c
+    cp 9
+    jr nc, .classic_end_bad
+    pop de
+    or a
+    ret
+.classic_end_bad:
+    pop de
+    scf
+    ret
+    ENDIF
+
+; A = candidate char. Cy=1 when it may not appear in a path component.
+; Same forbidden set as setFilenameFromWifi; '/' is handled by the caller.
+.bp_char_ok:
+    cp ' '
+    ret c                       ; control chars
+    cp 127
+    jr nc, .bp_char_bad         ; DEL and non-ASCII
+    push hl
+    push bc
+    ld c, a
+    ld hl, setFilenameFromWifi.forbidden + 1
+.bp_scan:
+    ld a, (hl)
+    or a
+    jr z, .bp_char_pass
+    cp c
+    jr z, .bp_scan_bad
+    inc hl
+    jr .bp_scan
+.bp_char_pass:
+    ld a, c
+    pop bc
+    pop hl
+    or a                        ; Cy = 0
+    ret
+.bp_scan_bad:
+    pop bc
+    pop hl
+.bp_char_bad:
+    scf
+    ret
+; Z=1 when the manifest path at HL/B has the same exact parent as path_buf.
+; path_buf retains the most recent path which reached makePathDirs, so callers
+; can suppress repeated SD writes for adjacent files in the same directory.
+; Input: HL=current path bytes, B=length. Clobbers AF/BC/DE/HL.
+samePathParent:
+    push hl
+    ld c, 0                     ; current parent length
+    ld d, 0                     ; current byte offset
+.spp_current:
+    ld a, b
+    or a
+    jr z, .spp_current_done
+    ld a, (hl)
+    cp '/'
+    jr nz, .spp_current_next
+    ld c, d
+.spp_current_next:
+    inc d
+    inc hl
+    djnz .spp_current
+.spp_current_done:
+    ld hl, path_buf
+    ld b, 0                     ; previous byte offset
+    ld e, 0                     ; previous parent length
+.spp_previous:
+    ld a, (hl)
+    or a
+    jr z, .spp_previous_done
+    cp '/'
+    jr nz, .spp_previous_next
+    ld e, b
+.spp_previous_next:
+    inc b
+    inc hl
+    jr .spp_previous
+.spp_previous_done:
+    ld a, e
+    cp c
+    jr nz, .spp_not_same
+    pop hl
+    ld de, path_buf
+    ld b, c
+.spp_compare:
+    ld a, b
+    or a
+    ret z
+    ld a, (de)
+    cp (hl)
+    ret nz
+    inc de
+    inc hl
+    djnz .spp_compare
+    xor a
+    ret
+.spp_not_same:
+    pop hl
+    or 1                        ; guarantee NZ
+    ret
+
+; MKDIR every directory prefix of path_buf, relative to the current CWD.
+; Call only from the manifest ACK window: MKDIR is an SD write and doing it
+; per file drops UART bytes on Classic, exactly like the F_GETFREE precheck.
+; An existing directory returns Cy and is ignored; a genuine failure surfaces
+; later as the per-file FOPEN error.
+makePathDirs:
+    ld hl, path_buf
+.mpd_loop:
+    ld a, (hl)
+    or a
+    ret z
+    cp '/'
+    jr nz, .mpd_next
+    ld (hl), 0                  ; terminate at this component, MKDIR, restore
+    push hl
+    ld hl, path_buf
+    push hl : pop ix
+    ld a, '*'
+    ESX ESX_MKDIR
+    pop hl
+    ld (hl), '/'
+.mpd_next:
+    inc hl
+    jr .mpd_loop
+
+; ====================================================================
 ; Build filename from caller-provided ASCIIZ input at HL.
 ; ====================================================================
 setFilenameFromWifi:
@@ -275,7 +604,7 @@ deleteFile:
     call closeOnly
     push af                     ; always try cleanup, but preserve FCLOSE failure
     ld a, '*'
-    ld hl, filename
+    ld hl, (open_path)          ; exact path handed to FOPEN, flat or hierarchical
     push hl : pop ix            ; esxDOS quirk: some calls require HL=path AND IX=path
     ESX ESX_UNLINK
     jr c, .delete_failed
@@ -289,9 +618,16 @@ deleteFile:
 ; ====================================================================
 ; Preparar archivo para escritura (con protección de directorios)
 ; ====================================================================
+; Open the leaf in filename[] directly under the CWD.
 prepareFile:
+    ld hl, filename
+    jr prepareFileHL
+
+prepareFileHL:
+    ld (open_path), hl
     ; --- Verificar directorio protegido ---
     call checkProtectedDir
+prepareFileProtectedResult:
     jr nc, .dir_ok
     
     ; Directorio protegido - retornar código 2, sin mensaje
@@ -315,7 +651,7 @@ prepareFile:
     scf
     ret
 .drv_ok:
-    ld hl, filename
+    ld hl, (open_path)
     push hl : pop ix            ; esxDOS FOPEN here requires HL=path + IX=path
     ld b, FMODE_CREATE
     ESX ESX_FOPEN
@@ -328,6 +664,16 @@ prepareFile:
     ld c, 3
     scf
     ret
+
+; Manifest loading already cached and validated the CWD. Recheck the effective
+; protected path without repeating F_GETSETDRV + F_GETCD for every queued file.
+prepareValidatedFileAtPath:
+    ld hl, path_buf
+    ld (open_path), hl
+    call checkProtectedPath
+    jr prepareFileProtectedResult
+
+open_path: dw filename          ; path handed to FOPEN: filename[] or path_buf
 
 writeChunkPtr:
     ld a, (fhandle)
@@ -364,15 +710,13 @@ closeOnly:
 
     ; FCLOSE must flush pending data; a preceding FSYNC duplicated that I/O.
     ESX ESX_FCLOSE
-    jr c, .finish_error
     ld a, 255
     ld (fhandle), a
+    jr c, .finish_error
     or a
     ret
 
 .finish_error:
-    ld a, 255               ; handle state is unknown: never reuse it
-    ld (fhandle), a
     xor a                 ; generic I/O error, never protected-dir sentinel 2
     scf
     ret
@@ -474,8 +818,6 @@ msg_fwrite db "FW", 0
 msg_fwrite_partial db "FW short", 0
 msg_drv_err db "Drv", 0
 msg_fopen_err db "FO", 0
-msg_err_a db " err A=", 0
-msg_fopen_file db 13, "F:", 0
 fhandle db 255          ; 255 = sin handle abierto
 filename = #7F71       ; 13 bytes — uninit RAM
 

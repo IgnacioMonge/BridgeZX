@@ -18,7 +18,7 @@ SRC_MAIN  := dot.asm
 SRC_LOADER := brzx_loader.asm
 SRC_NEXT_MAIN := dot_next.asm
 SRC_NEXT_LOADER := brzxn_loader.asm
-VERSION_SOURCE := ../client/bridgezx/__init__.py
+VERSION_SOURCE := ../client/bridgezx/versions.py
 
 COMMON_DEPS := \
   payload_layout.inc \
@@ -34,7 +34,7 @@ COMMON_DEPS := \
 DEFAULT_DEPS := $(SRC_MAIN) $(COMMON_DEPS) drivers/divmmc.asm
 NEXT_DEPS := $(SRC_NEXT_MAIN) $(COMMON_DEPS) drivers/next.asm
 
-.PHONY: all clean brzx brx queue next-poc
+.PHONY: all clean brzx next-poc
 
 all: brzx
 
@@ -44,20 +44,14 @@ $(BUILD_DIR):
 $(BUILD_NEXT_DIR):
 	mkdir -p $(BUILD_NEXT_DIR)
 
-$(BUILD_DIR)/version.inc: $(VERSION_SOURCE) | $(BUILD_DIR)
-	@sed -n 's/^__version__ = "\([^"]*\)"/    db "\1", 0/p' $< > $@
+$(BUILD_DIR)/version.inc $(BUILD_NEXT_DIR)/version.inc: $(VERSION_SOURCE)
+	@mkdir -p $(@D)
+	@sed -n 's/^SERVER_VERSION = "\([^"]*\)"/    db "\1", 0/p' $< > $@
 	@test -s $@ || (echo "ERROR: version missing in '$(VERSION_SOURCE)'"; exit 1)
 
-$(BUILD_NEXT_DIR)/version.inc: $(VERSION_SOURCE) | $(BUILD_NEXT_DIR)
-	@sed -n 's/^__version__ = "\([^"]*\)"/    db "\1", 0/p' $< > $@
-	@test -s $@ || (echo "ERROR: version missing in '$(VERSION_SOURCE)'"; exit 1)
-
-$(BUILD_DIR)/probe_version.inc: $(VERSION_SOURCE) | $(BUILD_DIR)
-	@sed -n 's/^__version__ = "\([^"]*\)"/    db "\1"/p' $< > $@
-	@test -s $@ || (echo "ERROR: version missing in '$(VERSION_SOURCE)'"; exit 1)
-
-$(BUILD_NEXT_DIR)/probe_version.inc: $(VERSION_SOURCE) | $(BUILD_NEXT_DIR)
-	@sed -n 's/^__version__ = "\([^"]*\)"/    db "\1"/p' $< > $@
+$(BUILD_DIR)/probe_version.inc $(BUILD_NEXT_DIR)/probe_version.inc: $(VERSION_SOURCE)
+	@mkdir -p $(@D)
+	@sed -n 's/^SERVER_VERSION = "\([^"]*\)"/    db "\1"/p' $< > $@
 	@test -s $@ || (echo "ERROR: version missing in '$(VERSION_SOURCE)'"; exit 1)
 
 $(BUILD_DIR)/brzx.bin: $(DEFAULT_DEPS) $(BUILD_DIR)/version.inc $(BUILD_DIR)/probe_version.inc | $(BUILD_DIR)
@@ -81,10 +75,6 @@ $(BUILD_NEXT_DIR)/brzxn: $(SRC_LOADER) $(SRC_NEXT_LOADER) payload_layout.inc | $
 
 next-poc: $(BUILD_NEXT_DIR)/brzxn.bin $(BUILD_NEXT_DIR)/brzxn
 	@echo "brzxn=$$(wc -c < $(BUILD_NEXT_DIR)/brzxn)  brzxn.bin=$$(wc -c < $(BUILD_NEXT_DIR)/brzxn.bin)"
-
-# Legacy aliases
-brx: brzx
-queue: brzx
 
 clean:
 	rm -rf $(BUILD_DIR)

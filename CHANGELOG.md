@@ -1,11 +1,120 @@
 # Changelog
 
 All notable BridgeZX changes are documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). BridgeZX uses the
-public release number shown by the client and both Spectrum servers.
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release, desktop
+client, Spectrum server, and wire capability versions are explicit and may
+advance independently.
 
-The previous public 0.x changelog is preserved in
-[`CHANGELOG-LEGACY.md`](CHANGELOG-LEGACY.md) for reference.
+## [1.1] - 2026-08-13
+
+BridgeZX 1.1 — Beyond 99 makes up to 999 files one correlated operation,
+adds target-aware directory trees and introduces independently recoverable
+desktop and Spectrum component updates.
+
+### Global queues
+
+- Replaced independent BRXQ v2 sessions with correlated BRXQ v3 operations for
+  1–999 files.
+- Added one TCP connection per manifest, nonzero operation ids, strict
+  ordinal/offset validation, an inter-manifest lease, and correlated
+  `BRXCANCEL`.
+- Kept only the active manifest in Spectrum RAM while preserving global file,
+  byte, time, directory, and error totals.
+- Added global three-digit row/status/footer numbering and one 64-column final
+  summary without visible batch transitions.
+- Changed the Spectrum live ETA from the active file to the complete correlated
+  operation, using exact global remaining bytes, the current transfer speed and
+  a saturated `HH:MM:SS` display. Manifestless updates retain per-file ETA.
+- Made `BRIDGEZX/2` plus capability `q3`, matching target, and exact product
+  version mandatory. Removed the legacy bootstrap and all normal BRXQ v2,
+  `dir1`, and manifestless compatibility paths.
+- Kept autoupdate as an exclusive one-file payload flow; the loader still
+  requires paired manual installation for the first 1.1 deployment.
+
+### Command-line client
+
+- Added `send --destination REMOTE_PATH` to prefix files and directory trees
+  relative to the active Spectrum server directory, with target-independent
+  validation before probing and final Classic 8.3/Next path validation after
+  target discovery.
+
+### Component updates
+
+- Added a digest-verified release manifest with independent client and server
+  versions, exact platform/target assets, and a paired wire-capability gate.
+- Added packaged Qt client self-update on Windows, Linux and macOS with bounded
+  extraction, POSIX atomic exchange, durable Windows recovery, startup
+  acknowledgement and rollback.
+- Added high-contrast update status messages and byte-accurate package download
+  progress in the shared Qt progress bar.
+- Hardened combined updates: retain verified client stages after uncertain or
+  partial server outcomes, retry Windows bundle swaps, preserve startup recovery
+  state until its ACK is durable, and allow independent server updates when no
+  desktop package exists for the host.
+- Made update downloads cancellable without blocking Qt shutdown and verified
+  all required wire capabilities after a server restart.
+- Retained the previous desktop bundle until the replacement exits cleanly,
+  recovered deferred cleanup on later launches, and removed only update
+  artifacts left unreferenced for at least 24 hours.
+- Required an explicit readiness acknowledgement from the detached installer
+  before closing the old GUI, replaced the Windows `os.access` guess with a
+  real parent-directory rename preflight, and
+  revalidated every extracted path after `ditto`, ZIP, or filtered TAR extraction.
+- Switched Linux release archives to native `tar`, preserving and verifying the
+  packaged launcher's executable mode.
+- Kept source/virtual-environment clients read-only and preserved legacy
+  manifestless releases as server-only updates.
+- Versioned raw server payload assets; legacy unversioned aliases are published
+  only when the server version matches the release tag.
+
+### Desktop client
+
+- Unified the Qt build and packaging behind `client/scripts/build.py`, which now
+  owns the virtual environment, pinned PySide6/PyInstaller dependencies,
+  platform metadata and the release archive. The per-platform scripts remain as
+  thin compatibility launchers.
+- Added selection of several folders in one dialog, and reported scan progress
+  and results without blocking the interface.
+- Showed the connected Spectrum target next to the readiness indicator, and
+  probed the remembered server on startup.
+- Reworked queue feedback: clearer preparation and cancellation states, animated
+  transfer progress, brighter transfer statistics and a corrected column layout.
+- Optimized queue rendering and transfer responsiveness for long queues, and
+  moved large-queue preflight off the Qt thread.
+
+### Spectrum display
+
+- Optimized the 64-column renderer and removed a redundant final redraw and an
+  extra summary separator.
+- Switched the completion screen to a static layout with aligned, tightened
+  counters.
+- Clarified the preparation statuses shown between batches and optimized
+  inter-batch directory preparation.
+- Shrank both server payloads by 109 bytes.
+
+### Fixed
+
+- Sampled live transfer speed from about 100 ms instead of waiting a full second
+  and a whole KiB on the current file, which previously froze `VEL` and `ETA` at
+  their last values for queues of small or fast files. The rate is now computed
+  from exact bytes and rounded to the nearest integer, with `<1` for sub-KB/s.
+- Read the per-file elapsed time as 24-bit ticks so transfers longer than the
+  16-bit tick window no longer wrap and corrupt time, speed and ETA.
+- Fixed carry propagation in the 24-bit shift of the speed divisor.
+- Fixed the filename reported by the CRC delete status.
+- Fixed Qt cancellation recovery and the presentation of cancelled files.
+- Corrected the Next UART interrupt guard range covered by the server tests.
+
+### Documentation
+
+- Replaced the release screenshots with a curated set: twelve Spectrum captures
+  per target plus the Qt client on Windows, macOS and Linux, under
+  `assets/screenshots/release-1.1`.
+- Added the capture tooling under `tools/`, which drives the real transfer
+  engine against an emulated server and pulls native 512×384 frames through the
+  ZEsarUX remote protocol.
+- Reworked the English and Spanish root READMEs as the product and Spectrum
+  server guide, and added dedicated bilingual client guides under `client/`.
 
 ## [1.0] - 2026-08-06
 
@@ -365,6 +474,7 @@ explain the accepted result.
 - Initial public BridgeZX release with an esxDOS server, Windows client,
   CRC-16 verification, direct SD writes and visual transfer feedback.
 
+[1.1]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.0...v1.1
 [1.0]: https://github.com/IgnacioMonge/BridgeZX/compare/v0.5.3...v1.0
 [0.5.3]: https://github.com/IgnacioMonge/BridgeZX/releases/tag/v0.5.3
 [0.5.2]: https://github.com/IgnacioMonge/BridgeZX/releases/tag/v0.5.2

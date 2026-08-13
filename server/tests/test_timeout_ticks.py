@@ -61,9 +61,30 @@ class TestTimeoutTicks(unittest.TestCase):
     def test_im2_isr_preserves_interrupted_flags(self):
         isr = NET_SOURCE.split(".isr_data:", 1)[1].split(".isr_end:", 1)[0]
 
-        self.assertLess(isr.index("db #F5"), isr.index("db #E5"))
-        self.assertLess(isr.index("db #E1"), isr.index("db #F1"))
+        self.assertLess(isr.index("push af"), isr.index("push hl"))
+        self.assertLess(isr.index("pop hl"), isr.index("pop af"))
+        self.assertEqual(isr.count("inc (hl)"), 3)
+        self.assertIn("ld hl, IM2_TICKS", isr)
         self.assertIn("IM2 ISR overlaps vector table", NET_SOURCE)
+
+    def test_long_statistics_use_a_stable_24_bit_tick(self):
+        setup = NET_SOURCE.split("setup_im2:", 1)[1].split(".isr_data:", 1)[0]
+        read = NET_SOURCE.split("ReadIm2Ticks24:", 1)[1].split(
+            "; Return the current file", 1
+        )[0]
+        elapsed = NET_SOURCE.split("ReadXferElapsedTicks24:", 1)[1].split(
+            "; =============================================================================", 1
+        )[0]
+
+        self.assertIn("ld (IM2_TICKS + 2), a", setup)
+        self.assertGreaterEqual(read.count("ld a, (IM2_TICKS + 2)"), 2)
+        self.assertIn("ld hl, (IM2_TICKS)", read)
+        self.assertIn("ld de, (IM2_TICKS)", read)
+        self.assertIn("ld a, h : cp d", read)
+        self.assertIn("ld a, l : cp e", read)
+        self.assertIn("jr nz, .retry", read)
+        self.assertIn("ld a, (xfer_start_frames_hi)", elapsed)
+        self.assertIn("sbc a, d", elapsed)
 
     def test_manifest_idle_lease_boundary_and_word_wrap(self):
         self.assertGreaterEqual(MANIFEST_IDLE_TICKS / 60, 15)

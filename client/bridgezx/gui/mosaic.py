@@ -33,7 +33,8 @@ _REF_W = 620
 _REF_H = 70
 
 
-def _build_pixels(seed: int = 42) -> list[tuple[int, int, int, QColor]]:
+@lru_cache(maxsize=1)
+def _build_pixels(seed: int = 42) -> tuple[tuple[int, int, int, QColor], ...]:
     """Spectrum mosaic particles — denser than Windows right-cluster so wide Mac
     windows don't show a dead dark band between title and squares.
     """
@@ -70,7 +71,7 @@ def _build_pixels(seed: int = 42) -> list[tuple[int, int, int, QColor]]:
         base = _MOSAIC_COLORS[rng.randrange(0, 4)]
         color = QColor(base.red(), base.green(), base.blue(), alpha)
         pixels.append((cx, cy, sz, color))
-    return pixels
+    return tuple(pixels)
 
 
 @lru_cache(maxsize=4)

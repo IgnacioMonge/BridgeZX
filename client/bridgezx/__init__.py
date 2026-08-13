@@ -1,3 +1,5 @@
 """BridgeZX portable client core (Mac/Linux/Windows) — LAIN v2 over TCP."""
 
-__version__ = "1.0"
+from .versions import CLIENT_VERSION
+
+__version__ = CLIENT_VERSION

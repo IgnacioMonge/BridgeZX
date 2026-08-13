@@ -1,119 +1,219 @@
-# BridgeZX 1.0 — Twin Spectrum: multiplatform client
+# BridgeZX 1.1 client
 
-Python **3.10+** client for BridgeZX on the ZX Spectrum (LAIN v2 over TCP `:6144`).
+[Español](READMEsp.md) · [Main BridgeZX guide](../README.md) · [Downloads](https://github.com/IgnacioMonge/BridgeZX/releases/latest)
 
-One codebase for **macOS, Windows, and Linux**:
+The BridgeZX client sends files and folders over Wi-Fi to a Classic ZX
+Spectrum or Spectrum Next running the matching BridgeZX server. The Qt
+desktop application and the Python command line use the same transfer
+engine on Windows, macOS and Linux.
 
-| Interface | Command | Deps |
-|-----------|---------|------|
-| **Desktop GUI** | `python3 -m bridgezx gui` | `PySide6` |
-| **CLI** | `bridgezx probe/send/history` | stdlib |
+## Contents
 
-## Features
+1. [Install](#1-install)
+2. [Desktop application](#2-desktop-application)
+3. [Updates](#3-updates)
+4. [Command line](#4-command-line)
+5. [Names and limits](#5-names-and-limits)
+6. [Build a native package](#6-build-a-native-package)
+7. [Tests](#7-tests)
+8. [Technical notes](#8-technical-notes)
 
-- LAIN v2 handshake, queue manifest, CRC-16-CCITT, 8.3 names
-- Multi-file queue (add files/folders, **drag & drop**, reorder, remove)
-- Automatic one-shot connection check when files enter the queue, plus optional manual probe
-- Progress with **file · KB/s · ETA · bytes**
-- Cancel in-flight transfer (Send ↔ Cancel)
-- IP history (`~/.config/bridgezx/config.json`)
-- Dark UI (Qt 6), **About dialog with the current BridgeZX logo**
-- macOS `.app`, Windows `.exe`, and Linux packaging scripts
+## 1. Install
 
-## Run (dev)
+Download and extract the package for your system:
+
+| System | Release file | Run |
+|---|---|---|
+| Windows x64 | `BridgeZX-<version>-Windows-x64.zip` | `BridgeZX.exe` |
+| Linux x86_64 | `BridgeZX-<version>-Linux-x86_64.tar.gz` | `BridgeZX` |
+| macOS Apple Silicon | `BridgeZX-<version>-macOS-arm64.zip` | `BridgeZX.app` |
+| macOS Intel | `BridgeZX-<version>-macOS-x86_64.zip` | `BridgeZX.app` |
+
+The published applications are not signed. Windows SmartScreen may ask
+for **More info → Run anyway**. On macOS, Control-click the application
+and choose **Open**.
+
+On Debian, Ubuntu or Linux Mint, install the Qt X11 runtime library
+before the first launch:
+
+```bash
+sudo apt install libxcb-cursor0
+```
+
+To run the client from source, use Python 3.10 or newer:
 
 ```bash
 cd client
-python3 -m pip install -e ".[dev]"   # PySide6 + optional PyInstaller
+python3 -m pip install -e ".[gui]"
 python3 -m bridgezx gui
 ```
 
-CLI:
+The `gui` extra installs PySide6. The base package keeps the command-line
+client on the Python standard library.
+
+## 2. Desktop application
+
+Start the matching BridgeZX server on the Spectrum. Type its IP address
+in the client, add files or folders (or drop them on the queue), wait
+until the status says the Spectrum is ready, then press **Send queue**.
+
+The **On Spectrum** column shows the exact path that will be written to
+the SD card. Classic uses deterministic 8.3 aliases. Next keeps the
+adapted long ASCII spelling and adds a suffix only when two names would
+otherwise collide.
+
+One send can contain up to 999 files. The Spectrum treats it as a single
+operation, with continuous numbering, combined totals and one final
+summary.
+
+<img src="../assets/screenshots/release-1.1/desktop/macos-queue-of-999-files-ready.png" alt="macOS: a 999-file queue ready to send" width="760">
+
+*macOS. A 999-file queue, the limit, ready to send to a Spectrum Next.*
+
+<img src="../assets/screenshots/release-1.1/desktop/windows-transfer-in-progress.png" alt="Windows: a transfer in progress" width="760">
+
+*Windows. A transfer showing per-file status, speed, remaining time and
+the cancellation control.*
+
+When you add a folder, BridgeZX reports what it queued and what it left
+out, including empty files, files over the size limit, hidden items and
+version-control directories. You can add several folders in one dialog.
+A problem with one file does not cancel the remaining queue.
+
+<img src="../assets/screenshots/release-1.1/desktop/linux-folder-scan-summary.jpg" alt="Linux: folder scan summary" width="760">
+
+*Linux. The summary after scanning a folder.*
+
+## 3. Updates
+
+Click the BridgeZX banner to open **About BridgeZX**, then choose
+**Check Updates**. The dialog can update the packaged desktop client,
+the connected Spectrum server or both. It only offers components that
+are newer; protocol changes are offered as a paired update when both
+sides must change.
+
+<img src="../assets/screenshots/release-1.1/desktop/windows-about-and-version.png" alt="About BridgeZX, with version and Check Updates" width="760">
+
+<img src="../assets/screenshots/release-1.1/desktop/windows-update-check-up-to-date.png" alt="Update check: client and Next server are up to date" width="760">
+
+Downloads are verified with SHA-256. Packaged clients stage a complete
+replacement, keep the old bundle until the new application starts, and
+roll back after a failed startup. POSIX bundles are exchanged atomically;
+Windows records a RunOnce recovery transaction before renaming. A copy
+running from source is never overwritten; the dialog points to the
+packaged download instead.
+
+A Spectrum server update replaces only `BRZX.BIN` or `BRZXN.BIN`. The
+server stages the new payload as `.NEW`, starts it and keeps a `.BAK`
+copy for recovery. Install both the loader and the payload manually on
+the first installation, when moving from 1.0 to 1.1, or whenever the
+release notes say that the loader or memory layout changed.
+
+To send a local server build from the command line:
 
 ```bash
-python3 -m bridgezx probe 192.168.0.198
-python3 -m bridgezx send 192.168.0.198 game.tap extra.dat
-python3 -m bridgezx update --target classic 192.168.0.198 ../server/build/brzx.bin
-python3 -m bridgezx update --target next 192.168.0.198 ../server/build/next/brzxn.bin
+cd client
+python3 -m bridgezx update --target classic 192.168.0.200 ../server/build/brzx.bin
+python3 -m bridgezx update --target next    192.168.0.124 ../server/build/next/brzxn.bin
 ```
 
-## Update a running Spectrum server from GitHub
+## 4. Command line
 
-In the desktop app, enter the running server IP, click the BridgeZX banner,
-then choose **Check Updates** in **About BridgeZX**. The app identifies the
-connected Classic/Next server, checks the latest stable `BridgeZX` GitHub
-release, downloads and SHA-256-verifies the matching payload, installs it, and
-confirms the restarted server. Windows, Linux and macOS use the same banner.
-
-The online update replaces only the payload. Install both loader and payload
-manually for the first 1.0 upgrade or whenever release notes require it.
-
-## Package
-
-**macOS** (builds `dist.noindex/BridgeZX.app` so Spotlight only sees the installed `/Applications/BridgeZX.app`):
+Install the base package if you only need the CLI:
 
 ```bash
-bash scripts/build-mac-app.sh
-open /Applications/BridgeZX.app
-# Spotlight: type BridgeZX
+cd client
+python3 -m pip install -e .
 ```
 
-Set `BRIDGEZX_VENV` to reuse a specific virtual environment, for example:
+Examples:
 
 ```bash
-BRIDGEZX_VENV="$HOME/.venvs/bridgezx" bash scripts/build-mac-app.sh
+bridgezx probe 192.168.0.200
+bridgezx send 192.168.0.200 game.tap extras/
+bridgezx send --destination GAMES/ARCADE 192.168.0.200 game.tap extras/
+bridgezx history
 ```
 
-Re-install only (no rebuild):
+If you installed the `gui` extra, you can also open the application with
+`bridgezx gui`.
+
+Use the same custom port that was passed to `.brzx` or `.brzxn`:
 
 ```bash
-bash scripts/install-mac-app.sh
+bridgezx --port 7000 send 192.168.0.124 game.tap
 ```
 
-**Windows**:
+`--destination` prefixes every remote path relative to the directory
+where the Spectrum server is running. A source folder keeps its top
+component, so `extras/` becomes `GAMES/ARCADE/extras/...`. The combined
+path must be relative, contain no dot-prefixed components and fit the
+127-byte remote-path limit.
 
-```powershell
-pwsh -File scripts/build-win.ps1
-.\dist\BridgeZX\BridgeZX.exe
-```
+## 5. Names and limits
 
-The build uses an isolated `.venv` and, when no venv exists, resolves `py -3`
-or `python` from `PATH`. Override the bootstrap interpreter with
-`-Python C:\path\to\python.exe` when needed.
+BridgeZX first adapts local names to deterministic ASCII. Accents are
+removed where possible, characters without an ASCII representation
+become `_`, and characters that esxDOS cannot handle safely are also
+adapted. Classic then converts every path component to an 8.3 alias;
+Next keeps the adapted long spelling. The queue shows the final result
+before the transfer starts.
 
-**Linux** (builds an application directory in `dist/BridgeZX`):
+- At most 999 files in one logical send.
+- At most 99 files and 4096 manifest bytes in each transparent batch.
+- At most 2 MiB per file.
+- At most 127 bytes in a remote path.
+- Known per-file errors are collected without stopping later files.
+
+Real Wi-Fi/UART/SD hardware is most reliable with small games and
+assets. Multi-megabyte transfers can stall or abort under load; the
+2 MiB hard limit is not a throughput guarantee.
+
+## 6. Build a native package
+
+Use the same command on every supported operating system. It creates or
+reuses `client/.venv`, installs the pinned dependencies from
+`build-constraints.txt`, builds the Qt bundle, writes update metadata
+and validates the launcher:
 
 ```bash
-# Debian/Ubuntu/Linux Mint build and X11 runtime prerequisites:
-sudo apt install python3-venv libxcb-cursor0
-
-bash scripts/build-linux.sh
-./dist/BridgeZX/BridgeZX
+python3 scripts/build.py
 ```
 
-The script creates or reuses `.venv`, installs the declared build
-dependencies there, and packages the GUI with PyInstaller. Set `PYTHON` to
-select another Python interpreter or `BRIDGEZX_VENV` to use another virtual
-environment.
+Use `python` on Windows. Add `--archive` to create the release asset in
+`artifacts/`:
 
-## Tests
+```bash
+python scripts/build.py --archive
+```
+
+The output is `dist/BridgeZX` on Windows and Linux, and
+`dist.noindex/BridgeZX.app` on macOS. Building does not install the
+application. macOS builds are signed ad hoc after their version metadata
+is finalized. Use `--install` when installation is intended, or
+`scripts/install-mac-app.sh` after a macOS build. The variables
+`BRIDGEZX_VENV` and `PYTHON` select another environment or interpreter;
+`--no-install` reuses an already prepared environment. Debian, Ubuntu
+and Linux Mint need `python3-venv` to create the environment.
+
+The older `build-linux.sh`, `build-mac-app.sh` and `build-win.ps1`
+commands remain compatibility wrappers around the same implementation.
+
+## 7. Tests
+
+From `client/`:
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-## Server (Spectrum SD)
+## 8. Technical notes
 
-- `/BIN/BRZX` ← stub `server/build/brzx`
-- `/BIN/BRZX.BIN` ← payload `server/build/brzx.bin`
-- Run: `.brzx [port] [directory]` (defaults: port 6144 and current directory).
-- Experimental Next: `/BIN/BRZXN` + `/BIN/BRZXN.BIN`; run `.brzxn [port] [directory]`.
-  Install both files when upgrading to the target-specific Next memory layout;
-  older loaders reject later Next payloads above 10,960 bytes.
-- A missing final directory is created automatically; its parent must already exist.
-- For a custom port, invoke the client as `bridgezx --port 7000 send <ip> <files...>`.
-
-## Practical limits
-
-- Hard cap: **2 MiB per file** (server + client).
-- WiFi/UART + SD on a real Spectrum is happiest with **small games/assets** (tens–hundreds of KB). Multi‑megabyte transfers can stall or abort under load; that is a link/hardware ceiling more than a UI bug.
+- The current client version is 1.1 and the wire capability is `q3`.
+- LAIN v2 framing carries correlated BRXQ v3 queue manifests and
+  CRC-16/CCITT results.
+- The GUI and CLI share `bridgezx/transfer.py`; there is no separate
+  protocol implementation per operating system.
+- IP history is stored in `~/.config/bridgezx/config.json`.
+- See the [main guide](../README.md) for Spectrum server installation,
+  port and directory arguments, protocol flow and build commands.

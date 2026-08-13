@@ -10,7 +10,9 @@ server/tools/zmakebas.exe
 # Client build output
 client/dist/
 client/dist.noindex/
+client/dist-*/
 client/build/
+client/artifacts/
 
 # Editor / OS
 *.lst

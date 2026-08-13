@@ -18,7 +18,7 @@ start:
     ld iy, #5C3A
     xor a
     ld (warm_restart_mode), a
-    ld (update_pending), a
+    call Wifi.OperationStateInit
     call ConfigureServerPort
 
     call Display.clrscr
@@ -120,12 +120,7 @@ ConfigureServerPort:
     ret z
     ld a, (hl)
     cp '!'                        ; internal marker from payload self-reload
-    jr z, .warmMarker
-    cp '?'                        ; staged update: commit on first ready probe
     jr nz, .skipSpaces
-    ld a, 1
-    ld (update_pending), a
-.warmMarker:
     ld a, 3                       ; warm restore attempts before asking for a key
     ld (warm_restart_mode), a
     inc hl
@@ -219,7 +214,6 @@ port_arg_start:
 download_arg_ptr:
     dw 0
 warm_restart_mode: db 0
-update_pending: db 0
 msg_dir_error:
     db "DIR ERR", 0
 

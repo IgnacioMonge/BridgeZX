@@ -34,16 +34,20 @@ printMsgCR:
 ; =============================================================================
 ATTR_STATUS_NEUTRAL = #47
 ATTR_STATUS_OK      = #44
+ATTR_STATUS_WARN    = #46
 ATTR_STATUS_FAIL    = #42
 
 msg_status_connecting: db "Connecting", 0
 msg_status_waiting:    db "Waiting for files", 0
 msg_status_ok:         db "Transfer Completed", 0
+msg_status_done_errors: db "Completed with errors", 0
 msg_status_fail:       db "Aborted", 0
 
-STATUS_COUNT_COL   = 26
+; "Receiving " + DDD/DDD is centered by Display.showStatus at column 12;
+; therefore the mutable count begins at absolute text column 22.
+STATUS_COUNT_COL   = 22
 STATUS_COUNT_BYTE  = (STATUS_COUNT_COL * 6) / 8
-STATUS_COUNT_BYTES = 5
+STATUS_COUNT_BYTES = 6
 
 LoadBatchProgress:
     ld a, (batch_curr)
@@ -52,25 +56,61 @@ LoadBatchProgress:
     ret
 
 showStatusReceivingFile:
-    call LoadBatchProgress
-    ld c, a
-    ld a, (last_status_batch_curr)
-    cp b
+    ld a, (batch_curr)
+    ld e, a
+    ld d, 0
+    ld hl, (queue_buf + 28)
+    add hl, de
+    ld de, (last_status_global_current)
+    or a
+    sbc hl, de
     jr nz, .ssrf_need
-    ld a, (last_status_batch_total)
-    cp c
-    ret z                   ; same nn/nn already drawn
+    ld hl, (operation_state_global_files)
+    ld de, (last_status_global_total)
+    or a
+    sbc hl, de
+    ret z
 .ssrf_need:
-    ld a, b
-    ld (last_status_batch_curr), a
-    ld a, c
-    ld (last_status_batch_total), a
+    ld a, (batch_curr)
+    ld e, a
+    ld d, 0
+    ld hl, (queue_buf + 28)
+    add hl, de
+    ld (last_status_global_current), hl
+    ld a, '/'
+    ld (msg_status_receiving_count + 3), a
     ld de, msg_status_receiving_count
-    ld a, b
-    call patchByte2
+    call patchWord3
+    ld hl, (operation_state_global_files)
+    ld (last_status_global_total), hl
+    ld de, msg_status_receiving_count + 4
+    call patchWord3
+
+    ; Below 100 files use the compact DD/DD form requested by the UI. Keep the
+    ; seven-character mutable field so the fast partial repaint geometry does
+    ; not change; its two unused characters become trailing spaces.
+    ld hl, (operation_state_global_files)
+    ld a, h
+    or a
+    jr nz, .ssrf_count_ready
+    ld a, l
+    cp 100
+    jr nc, .ssrf_count_ready
+    ld hl, msg_status_receiving_count + 1
+    ld de, msg_status_receiving_count
+    ld bc, 2
+    ldir
+    ld hl, msg_status_receiving_count + 5
     ld de, msg_status_receiving_count + 3
-    ld a, (batch_total)
-    call patchByte2
+    ld bc, 2
+    ldir
+    ld a, '/'
+    ld (msg_status_receiving_count + 2), a
+    ld a, ' '
+    ld (msg_status_receiving_count + 5), a
+    ld (msg_status_receiving_count + 6), a
+.ssrf_count_ready:
+
     ; A different message needs the normal full-band paint once.
     ld hl, (Display.last_status_ptr)
     ld de, msg_status_receiving_file
@@ -80,22 +120,9 @@ showStatusReceivingFile:
     ld c, ATTR_STATUS_NEUTRAL
     jp nz, Display.showStatus
 
-    ; Same message: rebuild only "00/00" in the unstretched source row, then
-    ; stretch its five byte columns. The rest of the status band stays untouched.
+    ; Same message: overwrite the fixed seven-character field in the unstretched
+    ; source row, then stretch its six-byte envelope. drawC masks all 42 pixels.
     di
-    ld hl, #50C0 + STATUS_COUNT_BYTE
-    xor a
-    ld b, 8
-.ssrf_clear_count:
-    ld (hl), a : inc l
-    ld (hl), a : inc l
-    ld (hl), a : inc l
-    ld (hl), a : inc l
-    ld (hl), a
-    ld l, #C0 + STATUS_COUNT_BYTE
-    inc h
-    djnz .ssrf_clear_count
-
     ld hl, (22 << 8) | STATUS_COUNT_COL
     ld (Display.coords), hl
     ld hl, msg_status_receiving_count
@@ -109,26 +136,38 @@ showStatusReceivingFile:
     ld de, #57C0 + STATUS_COUNT_BYTE
     jp Display.stretchFourCols
 
-last_status_batch_curr:  db 255
-last_status_batch_total: db 255
+last_status_global_current: dw #ffff
+last_status_global_total:   dw #ffff
 
-patchByte2:
-    ld b, 0
-.tens:
-    cp 10
-    jr c, .ones
-    sub 10
-    inc b
-    jr .tens
-.ones:
-    push af
-    ld a, b
+; HL=0..999, DE=three-byte destination. Below 100 render " XX"; from
+; 100 onward render "XXX". The two lower digits remain zero-padded.
+patchWord3:
+    push de
+    ld bc, 100
+    call Div16
+    ld a, l
+    or a
+    jr nz, .pw3_hundreds
+    ld a, ' '
+    jr .pw3_store_hundreds
+.pw3_hundreds:
     add a, '0'
-    ld (de), a
-    inc de
-    pop af
+.pw3_store_hundreds:
+    pop hl
+    ld (hl), a
+    inc hl
+    push hl
+    ex de, hl
+    ld bc, 10
+    call Div16
+    ld a, l
     add a, '0'
-    ld (de), a
+    pop hl
+    ld (hl), a
+    inc hl
+    ld a, e
+    add a, '0'
+    ld (hl), a
     ret
 
 showStatusConnecting:
@@ -136,25 +175,27 @@ showStatusConnecting:
     ld c, ATTR_STATUS_NEUTRAL
     jp Display.showStatus
 
-showStatusFail:
-    ld hl, msg_status_fail
-    ld c, ATTR_STATUS_FAIL
-    jp Display.showStatus
-
 ; Bottom status band (rows 22-23), double-height, red: "Deleting: FILENAME"
-; Built from EsxDOS.filename (ASCIIZ, max 12 chars for 8.3).
+; Built from the current BRXQ manifest leaf, truncated to 12 characters.
 showStatusDeleting:
-    ld hl, EsxDOS.filename
-    ld de, msg_status_deleting + 10   ; after "Deleting: "
+    call QueueFindCurrentName
+    jr c, .sd_empty
+    call QueuePathLeafDepth
+    ld a, b
+    cp 13
+    jr c, .sd_have_len
     ld b, 12
+.sd_have_len:
+    ld de, msg_status_deleting + 10   ; after "Deleting: "
 .sd_copy:
     ld a, (hl)
-    or a
-    jr z, .sd_done
     ld (de), a
     inc hl
     inc de
     djnz .sd_copy
+    jr .sd_done
+.sd_empty:
+    ld de, msg_status_deleting + 10
 .sd_done:
     xor a
     ld (de), a
@@ -186,9 +227,12 @@ DrawEmptyBar:
     ld (last_bar_blocks), a
     ld (font64_y_offset), a
     dec a                       ; A=255 — invalidate paint caches
-    ld (last_status_batch_curr), a
-    ld (last_status_batch_total), a
+    ld h, a
+    ld l, a
+    ld (last_status_global_current), hl
+    ld (last_status_global_total), hl
     ld (last_painted_speed), a
+    ld (last_painted_eta_hour), a
     ld (last_painted_eta_min), a
     ld (last_painted_eta_sec), a
     call InitTotalBarTrack
@@ -223,8 +267,7 @@ InitTotalBarTrack:
     jr nz, .scan
     xor a                       ; cell 0
     ld b, ATTR_BAR_HEAD
-    ld c, BAR_PAIR_PATTERN
-    jp PaintTotalBarCell
+    jp PaintTotalBarAttr
 
 ; =============================================================================
 ; BARRA DE PROGRESO (NORMALIZACIÓN ITERATIVA + DIBUJADO INCREMENTAL)
@@ -244,8 +287,11 @@ UpdateProgressBar:
     ld a, (queue_manifest_loaded)
     or a
     jr z, .current_file_values
-    ld hl, (queue_buf + 6) : ld (calc_total_lo), hl
-    ld hl, (queue_buf + 8) : ld (calc_total_hi), hl
+    ; The global progress denominator is the operation's u32 exact total from
+    ; BRXQ v3 offset 34, copied once at first-manifest acceptance.  Do not use
+    ; the local batch byte field at offsets 6..9 here.
+    ld hl, (operation_state_total_bytes) : ld (calc_total_lo), hl
+    ld hl, (operation_state_total_bytes + 2) : ld (calc_total_hi), hl
     ld hl, (session_bytes_lo)
     ld de, (done_lo)
     add hl, de
@@ -315,19 +361,16 @@ DrawTotalBarBlock:
     dec a
     push af
     ld b, ATTR_BAR_DONE
-    ld c, BAR_PAIR_PATTERN
-    call PaintTotalBarCell
+    call PaintTotalBarAttr
     pop af
     inc a                       ; next head cell
     cp BAR_BLOCKS
     ret nc                      ; step 32: no head remains
     ld b, ATTR_BAR_HEAD
-    ld c, BAR_PAIR_PATTERN
-    jr PaintTotalBarCell
+    jr PaintTotalBarAttr
 
-; A=cell 0..31, B=attribute, C=8px bitmap pattern.
-PaintTotalBarCell:
-    push bc
+; A=cell 0..31, B=attribute. Bitmap geometry was initialized once above.
+PaintTotalBarAttr:
     push de
     push hl
     ld e, a
@@ -335,19 +378,8 @@ PaintTotalBarCell:
     ld hl, BAR_ATTR_ADDR
     add hl, de
     ld (hl), b
-    ld d, QUEUE_PROGRESS_ROW
-    call Display.findAddr
-    ld h, d
-    ld l, e
-    ld a, c
-    ld b, BAR_HEIGHT
-.scan:
-    ld (hl), a
-    inc h
-    djnz .scan
     pop hl
     pop de
-    pop bc
     ret
 
 InitProgressGate:
@@ -381,7 +413,7 @@ MaybeUpdateProgressBar:
     ld (bar_countdown), hl
     ret nc
     call UpdateProgressBar
-    call QueueDrawMiniBar
+    call QueueDrawMiniBarCached
     ld hl, (bar_step)
     ld (bar_countdown), hl
     ret
@@ -391,6 +423,8 @@ MaybeUpdateProgressBar:
 ; =============================================================================
 INFOLINE_ROW = 18
 INFO_TICK_STEP = 50           ; Classic refresh; Next uses stats_tick_hz
+INFO_FIRST_TICKS_50 = 5       ; first payload sample after ~100 ms
+INFO_FIRST_TICKS_60 = 6
 
 MaybeUpdateTransferInfo:
     call ReadIm2Ticks
@@ -422,105 +456,184 @@ MaybeUpdateTransferInfo:
     pop hl
     ret
 
-; Live transfer stats (255 = unknown / "--")
+; Live transfer stats (255 = unknown / "--", 0 = "<1" with ETA divisor 1)
 xfer_speed_kbs: db 255
+xfer_eta_hour:  db 255
 xfer_eta_min:   db 255
 xfer_eta_sec:   db 255
 
 ; UpdateTransferInfo - recompute KB/s + ETA and paint digits only
 UpdateTransferInfo:
-    call ReadIm2Ticks
-    ld de, (xfer_start_frames)
-    or a : sbc hl, de
-    ld a, h : or a : jr nz, .ti_have_time
-    ld a, l
-    IFDEF NEXT_UART
-    ld c, a
-    ld a, (stats_tick_hz)
-    ld b, a
-    ld a, c
-    cp b
-    ELSE
-    cp 50
-    ENDIF
-    ret c
-.ti_have_time:
+    call ReadXferElapsedTicks24
+UpdateTransferInfoAtTicks:
+    ld (.saved_tick_hi), a
+    or h : or l : ret z              ; keep the previous sample at zero ticks
     push hl                          ; [stack: ticks]
     ; Per-current-file stats (timer restarts each file via InitProgressGate)
     call LoadFileProgressIntoCalc
     ld hl, (calc_done_lo) : ld de, (calc_done_hi)
-    ld b, 10 : call ShiftRightN_32   ; HL = KB done
-    ld a, h : or l : jp z, .drop_ticks
-    ld (.saved_kb), hl
+    ld a, d : or e : or h : or l : jp z, .drop_ticks
+
+    ; Exact-byte rate, rounded to nearest integer:
+    ; bytes * Hz / (ticks * 1024) = bytes * (Hz/2) / (ticks * 512).
+    ; The numerator fits 32 bits; an oversized time denominator is handled below.
+    add hl, hl : rl e : rl d
+    add hl, hl : rl e : rl d        ; bytes * 4
+    ld bc, (calc_done_lo) : add hl, bc
+    ex de, hl
+    ld bc, (calc_done_hi) : adc hl, bc
+    ex de, hl                       ; bytes * 5
+    ld (calc_total_lo), hl : ld (calc_total_hi), de
+    add hl, hl : rl e : rl d
+    add hl, hl : rl e : rl d        ; bytes * 20
+    ld bc, (calc_total_lo) : add hl, bc
+    ex de, hl
+    ld bc, (calc_total_hi) : adc hl, bc
+    ex de, hl                       ; bytes * 25
     IFDEF NEXT_UART
-    ld d, h : ld e, l
-    add hl, hl : add hl, hl : add hl, de ; KB * 5
-    ld d, h : ld e, l
-    add hl, hl : add hl, hl : add hl, de ; KB * 25
     ld a, (stats_tick_hz)
     cp 60
     jr nz, .speed_scaled
-    add hl, de                         ; KB * 30 at 60 Hz
+    ld bc, (calc_total_lo) : add hl, bc
+    ex de, hl
+    ld bc, (calc_total_hi) : adc hl, bc
+    ex de, hl                       ; bytes * 30 at 60 Hz
 .speed_scaled:
-    ELSE
-    push hl
-    add hl, hl : add hl, hl : add hl, hl
-    push hl : add hl, hl
-    pop de : add hl, de
-    pop de : add hl, de              ; KB * 25
     ENDIF
-    pop bc : push bc                 ; peek ticks
-    srl b : rr c                     ; half-frame denominator; numerator is Hz/2
-    call Div16                       ; HL = KB/s approx
-    ld a, h
-    or a
-    jr nz, .speed_clamp
-    ld a, l
-    cp 100
-    jr c, .speed_ready
-.speed_clamp:
-    ld a, 99
+    ld (calc_done_lo), hl : ld (calc_done_hi), de
+
+    ; denominator = elapsed ticks * 512.  Overflow means a definite <1 KiB/s
+    ; sample because the numerator is bounded by the 2 MiB file contract.
+    pop hl                            ; low elapsed ticks
+    ld a, 0
+.saved_tick_hi = $ - 1
+    ld e, a : ld d, 0
+    ld b, 9
+.den_shift:
+    add hl, hl : rl e : rl d
+    jr c, .speed_subone
+    djnz .den_shift
+    ld (calc_total_lo), hl : ld (calc_total_hi), de
+
+    ; Compare exact operands before rounding so a true sub-1 rate is never
+    ; promoted to 1 on screen.  ETA maps this display sentinel to divisor 1.
+    ld hl, (calc_done_lo) : ld de, (calc_done_hi)
+    ld bc, (calc_total_lo)
+    or a : sbc hl, bc
+    ex de, hl
+    ld bc, (calc_total_hi)
+    sbc hl, bc
+    jr c, .speed_subone
+
+.speed_at_least_one:
+    ; Round to nearest integer, then use a bounded subtract: the display caps
+    ; at 99 and this path runs only at the ~1 Hz UI cadence.
+    ld hl, (calc_total_lo) : ld de, (calc_total_hi)
+    srl d : rr e : rr h : rr l      ; denominator / 2
+    ld bc, (calc_done_lo) : add hl, bc
+    ex de, hl
+    ld bc, (calc_done_hi) : adc hl, bc
+    ex de, hl
+    ld bc, 0                         ; quotient
+.speed_div_loop:
+    push bc : push hl : push de
+    ld bc, (calc_total_lo)
+    or a : sbc hl, bc
+    ex de, hl
+    ld bc, (calc_total_hi)
+    sbc hl, bc
+    pop de : pop hl : pop bc
+    jr c, .speed_div_done
+    push bc
+    ld bc, (calc_total_lo)
+    or a : sbc hl, bc
+    ex de, hl
+    ld bc, (calc_total_hi)
+    sbc hl, bc
+    ex de, hl
+    pop bc
+    inc c
+    ld a, c : cp 99 : jr c, .speed_div_loop
+.speed_div_done:
+    ld a, c
+    jr .speed_ready
+
+.speed_subone:
+    xor a
 .speed_ready:
     ld (xfer_speed_kbs), a
 
-    pop hl                           ; discard ticks (speed already averaged them)
+    ld a, (queue_manifest_loaded)
+    or a : jr z, .eta_file_remaining
+
+    ; BRXQ ETA is operation-wide: exact global bytes minus completed files and
+    ; the active file's bytes.  Keep the live speed from the active file so the
+    ; estimate reacts to current hardware conditions without another expensive
+    ; session-wide divider in the receive path.
+    ld hl, (session_bytes_lo)
+    ld bc, (done_lo)
+    add hl, bc
+    ld (calc_done_lo), hl
+    ld hl, (session_bytes_hi)
+    ld bc, (done_hi)
+    adc hl, bc
+    ld (calc_done_hi), hl
+
+    ld hl, (operation_state_total_bytes)
+    ld de, (calc_done_lo)
+    or a : sbc hl, de
+    ld (calc_total_lo), hl
+    ld hl, (operation_state_total_bytes + 2)
+    ld de, (calc_done_hi)
+    sbc hl, de
+    jr c, .eta_zero
+    ld d, h : ld e, l
+    ld hl, (calc_total_lo)
+    ld b, 10 : call ShiftRightN_32   ; DEHL = remaining whole KiB
+    ld a, d : or e : or h : or l : jr z, .eta_zero
+    ld a, (xfer_speed_kbs)
+    or a : jr nz, .eta_global_speed_ready
+    inc a
+.eta_global_speed_ready:
+    ld c, a
+    call Div32By8                    ; DEHL = remaining seconds
+    call StoreEtaSeconds32
+    jr .paint
+
+.eta_file_remaining:
+    ; Manifestless control transfers retain their original per-file ETA.
+    call LoadFileProgressIntoCalc
     ld hl, (calc_total_lo) : ld de, (calc_total_hi)
     ld b, 10 : call ShiftRightN_32   ; total KB
-    ld de, 0
-.saved_kb = $ - 2
+    push hl
+    ld hl, (calc_done_lo) : ld de, (calc_done_hi)
+    ld b, 10 : call ShiftRightN_32   ; done KB
+    ld d, h : ld e, l
+    pop hl
     or a : sbc hl, de                ; remaining KB
     ld a, h : or l : jr z, .eta_zero
     ld a, (xfer_speed_kbs)
-    or a : jr z, .paint
+    or a : jr nz, .eta_file_speed_ready
+    inc a
+.eta_file_speed_ready:
     ld c, a : ld b, 0
     call Div16                       ; HL = eta_seconds
-    ld bc, 60 : call Div16
-    ld a, h
-    or a
-    jr nz, .eta_min_clamp
-    ld a, l
-    cp 100
-    jr c, .eta_min_ready
-.eta_min_clamp:
-    ld a, 99
-    ld e, 59
-.eta_min_ready:
-    ld (xfer_eta_min), a
-    ld a, e
-    cp 60
-    jr c, .eta_sec_ready
-    ld a, 59
-.eta_sec_ready:
-    ld (xfer_eta_sec), a
+    ld de, 0
+    call StoreEtaSeconds32
     jr .paint
 .eta_zero:
     xor a
+    ld (xfer_eta_hour), a
     ld (xfer_eta_min), a
     ld (xfer_eta_sec), a
 .paint:
     ; Skip VRAM if Vel/ETA digits unchanged (stops continuous bottom flicker)
     ld a, (xfer_speed_kbs)
     ld hl, last_painted_speed
+    cp (hl)
+    jr nz, .do_paint
+    ld a, (xfer_eta_hour)
+    ld hl, last_painted_eta_hour
     cp (hl)
     jr nz, .do_paint
     ld a, (xfer_eta_min)
@@ -533,6 +646,7 @@ UpdateTransferInfo:
     ret z
 .do_paint:
     ld a, (xfer_speed_kbs) : ld (last_painted_speed), a
+    ld a, (xfer_eta_hour) : ld (last_painted_eta_hour), a
     ld a, (xfer_eta_min) : ld (last_painted_eta_min), a
     ld a, (xfer_eta_sec) : ld (last_painted_eta_sec), a
     jp QueuePaintSpeedEta
@@ -541,19 +655,102 @@ UpdateTransferInfo:
     pop hl
     ret
 
+; Divide unsigned DEHL by C (1..99), returning the 32-bit quotient in DEHL.
+; The remainder stays below 99, so the 8-bit restoring accumulator cannot
+; overflow while it consumes one dividend bit per round.
+Div32By8:
+    xor a
+    ld b, 32
+.d328_loop:
+    sla l
+    rl h
+    rl e
+    rl d
+    rla
+    cp c
+    jr c, .d328_next
+    sub c
+    inc l
+.d328_next:
+    djnz .d328_loop
+    ret
+
+; Convert unsigned ETA seconds in DEHL to the fixed HH:MM:SS fields.  Values
+; beyond the display contract saturate at 99:59:59.
+StoreEtaSeconds32:
+    ld a, d
+    or a : jr nz, .eta_time_max
+    ld a, e
+    cp #05
+    jr c, .eta_hour_init
+    jr nz, .eta_time_max
+    ld a, h
+    cp #7E
+    jr c, .eta_hour_init
+    jr nz, .eta_time_max
+    ld a, l
+    cp #40
+    jr nc, .eta_time_max
+.eta_hour_init:
+    xor a
+    ld (xfer_eta_hour), a
+.eta_hour_loop:
+    ld a, d
+    or e
+    jr nz, .eta_subtract_hour
+    ld a, h
+    cp high 3600
+    jr c, .eta_hour_done
+    jr nz, .eta_subtract_hour
+    ld a, l
+    cp low 3600
+    jr c, .eta_hour_done
+.eta_subtract_hour:
+    ld a, l
+    sub low 3600
+    ld l, a
+    ld a, h
+    sbc a, high 3600
+    ld h, a
+    jr nc, .eta_hour_no_borrow
+    dec de
+.eta_hour_no_borrow:
+    ld a, (xfer_eta_hour)
+    inc a
+    ld (xfer_eta_hour), a
+    jr .eta_hour_loop
+.eta_hour_done:
+    ld bc, 60
+    call Div16
+    ld a, l
+    ld (xfer_eta_min), a
+    ld a, e
+    ld (xfer_eta_sec), a
+    ret
+.eta_time_max:
+    ld a, 99
+    ld (xfer_eta_hour), a
+    ld a, 59
+    ld (xfer_eta_min), a
+    ld (xfer_eta_sec), a
+    ret
+
 ; Reset stats when a new transfer phase starts
 ResetTransferStats:
     ld a, 255
     ld (xfer_speed_kbs), a
+    ld (xfer_eta_hour), a
     ld (xfer_eta_min), a
     ld (xfer_eta_sec), a
     ld (last_painted_speed), a
+    ld (last_painted_eta_hour), a
     ld (last_painted_eta_min), a
     ld (last_painted_eta_sec), a
     ret
 
 ; Last Vel/ETA digits painted to VRAM (255 = never)
 last_painted_speed:   db 255
+last_painted_eta_hour: db 255
 last_painted_eta_min: db 255
 last_painted_eta_sec: db 255
 
@@ -693,10 +890,13 @@ Wifi_UiClearTransferArea:
 
 Wifi_UiResetToWaiting:
     call Wifi_UiClearTransferArea
+    ; Waiting is the idle view: remove every file row before exposing it.
+    ; Keep completion/error screens intact until this transition is requested.
+    call QueueClearRows
     ld hl, msg_status_waiting : ld c, ATTR_STATUS_NEUTRAL : jp Display.showStatus
 
-msg_status_receiving_file: db "Receiving file "
-msg_status_receiving_count: db "00/00", 0
+msg_status_receiving_file: db "Receiving "
+msg_status_receiving_count: db " 00/ 00", 0
 
 ; =============================================================================
 ; Temporales de UI en scratch no inicializado. Cada cálculo los escribe antes
@@ -708,5 +908,6 @@ calc_total_hi     = calc_total_lo + 2
 calc_done_lo      = calc_total_hi + 2
 calc_done_hi      = calc_done_lo + 2
 xfer_start_frames = calc_done_hi + 2
-ui_scratch_end    = xfer_start_frames + 2
+xfer_start_frames_hi = xfer_start_frames + 2
+ui_scratch_end    = xfer_start_frames_hi + 1
     endmodule

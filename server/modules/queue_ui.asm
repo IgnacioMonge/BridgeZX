@@ -7,11 +7,15 @@ QUEUE_FIRST_ROW = 6
 QUEUE_VISIBLE_FILES = 11
 QUEUE_INFO_ROW = 18
 QUEUE_PROGRESS_ROW = 20
-; Layout (font64 4px cols): name + long PROGRESS almost to SIZE.
-; NO+marker 0-3 | FILENAME 4-25 (22) | gap 26-27 | PROGRESS 28-49 (22) | SIZE 52 | CRC 60
-QUEUE_NAME_MAX = 22
-QUEUE_MINIBAR_COL = 28
-QUEUE_MINIBAR_BYTES = 11
+; Layout (font64 4px cols): the 3-digit index and marker use separate ULA
+; cells, so changing the marker attribute can never recolour an index digit.
+; NO 0-2 | gap 3 | marker 4-5 | NAME 6-29 (24) | gap 30-31
+; PROGRESS 32-49 (18) | SIZE 52 | CRC 60
+QUEUE_MARKER_CELL = 2
+QUEUE_NAME_COL = 6
+QUEUE_NAME_MAX = 24
+QUEUE_MINIBAR_COL = 32
+QUEUE_MINIBAR_BYTES = 9
 QUEUE_MINIBAR_MAX_BLOCKS = QUEUE_MINIBAR_BYTES
 QUEUE_MINIBAR_HEIGHT = 6
 QUEUE_MINIBAR_PATTERN = #EE       ; two 3px bars with a 1px gap
@@ -21,33 +25,84 @@ ATTR_MINIBAR_HEAD = #46           ; bright yellow ink on black
 ; Align size values with header SIZE (col 52)
 QUEUE_SIZE_COL = 52
 QUEUE_CRC_COL = 60
-QUEUE_MANIFEST_VERSION = 1
-QUEUE_MANIFEST_HEADER_BYTES = 18
+QUEUE_MANIFEST_VERSION = 3
+QUEUE_MANIFEST_HEADER_BYTES = 40
 QUEUE_MANIFEST_ENTRY_BYTES = 8
 QUEUE_MANIFEST_SIZE_BYTES = 6
 QUEUE_MANIFEST_NAME_LEN_OFF = 7
-INFO_COL_FILES = 3
-INFO_COL_TOTAL = 20
-INFO_COL_VEL_LABEL = 38
-INFO_COL_VEL_DIGITS = 42
-INFO_COL_ETA_LABEL = 51
-INFO_COL_ETA_DIGITS = 55      ; tight after "ETA:" (label @51, 4 chars)
+INFO_COL_FILES = 4
+INFO_COL_SIZE = 22
+INFO_COL_VEL_LABEL = 35
+INFO_COL_VEL_DIGITS = 39
+INFO_COL_ETA_LABEL = 47
+INFO_COL_ETA_DIGITS = 51
+; Fixed completion fields: FILES 0-25 | SIZE 26-37 | TIME 38-52 | AVG 53-63.
+COMPLETION_COL_FILES = 0
+COMPLETION_COL_SIZE = 26
+COMPLETION_COL_TIME = 38
+COMPLETION_COL_AVG = 53
+COMPLETION_SIZE_MAX = 7
 font64_y: db 0
 font64_col: db 0
 font64_y_offset: db 0
 font64_addr: dw 0
 queue_page_start: db 1
+queue_page_end: db 1
+; The table lists one line per file plus one per directory header, so a file's
+; screen row no longer follows from its index. file_line[] is built once at
+; manifest load (idle window) to keep the lookup O(1): QueueRowForIndex runs on
+; every minibar refresh, and walking the manifest there would cost UART bytes.
+QUEUE_MAX_FILES = 99
+; Uninit RAM above the CRC table, not payload image: 100 zero bytes of table
+; would not fit the Classic payload budget. dot.asm asserts it stays clear of
+; the stack.
+file_line = #E200
+operation_state_base            = #E264
+operation_state_active          = operation_state_base
+operation_state_expected_close  = operation_state_active + 1
+operation_state_expected_socket = operation_state_expected_close + 1
+operation_state_final_manifest  = operation_state_expected_socket + 1
+operation_state_op_id           = operation_state_final_manifest + 1
+operation_state_global_files    = operation_state_op_id + 8
+operation_state_next_offset     = operation_state_global_files + 2
+operation_state_next_ordinal    = operation_state_next_offset + 2
+operation_state_total_manifests = operation_state_next_ordinal + 2
+operation_state_total_bytes     = operation_state_total_manifests + 2
+operation_state_global_dirs     = operation_state_total_bytes + 4
+operation_state_global_ascii    = operation_state_global_dirs + 2
+operation_state_batch_base      = operation_state_global_ascii + 8
+operation_state_processed       = operation_state_batch_base + 4
+operation_state_ok              = operation_state_processed + 2
+operation_state_failed          = operation_state_ok + 2
+operation_state_end             = operation_state_failed + 2
+; At most 99 files plus 99 directory headers and page-boundary padding occupy
+; 20 visible pages. Cache one BRXQ record pointer per page so redraw never walks
+; all previous variable-length entries.
+QUEUE_MAX_PAGES                = 20
+queue_page_ptrs                = operation_state_end
+queue_page_ptrs_end            = queue_page_ptrs + QUEUE_MAX_PAGES * 2
+ATTR_DIR_HEADER = #45           ; bright cyan ink on black
+ATTR_MARKER_OK = #44            ; bright green
+ATTR_MARKER_FAIL = #42          ; bright red
+; Private font64 slot. This is a UI-only glyph ID, never a path character.
+TREE_CORNER_CHAR = 127          ; DEL: rendered as lower-left box corner
+
+queue_total_lines: db 0
+queue_top_line: db 0
+entry_dir_len: db 0
+elide_max: db QUEUE_NAME_MAX
+prev_dir_ptr: dw 0
+prev_dir_len: db 0
 queue_last_mini_blocks: db 255
 qmb_row: db 0
 queue_marker_idx: db 0
 queue_manifest_loaded: db 0
 queue_table_drawn: db 0
+queue_lower_panel_drawn: db 0
+queue_last_row_drawn: db 0
 entry_failed: db 0
 session_failed_files: db 0
 completion_avg_kbs: dw 0
-completion_size_chars: db 0
-completion_gap_width: db 0
-completion_gap_extra: db 0
 queue_parse_remaining: db 0
 entry_idx: db 0
 entry_name_len: db 0
@@ -110,13 +165,8 @@ drawChar64:
     call Display.findAddr
     inc d
     ld a, (font64_y_offset)
-.offsetLoop:
-    or a
-    jr z, .offsetDone
-    inc d
-    dec a
-    jr .offsetLoop
-.offsetDone:
+    add a, d
+    ld d, a
     ld (font64_addr), de
     pop af
 
@@ -293,7 +343,6 @@ QueueDrawListeningStatus:
     ret
 
 DEST_NAME_MAX = 16
-DEST_TAIL_CHARS = 15
 QueueDrawDestination:
     ld hl, EsxDOS.dir_buffer
     ld a, (update_mode)
@@ -310,41 +359,18 @@ QueueDrawDestination:
     inc hl
     jr .scan
 .end:
-    push hl
     or a
-    sbc hl, de
-    ld a, l
-    pop hl
-    cp DEST_NAME_MAX + 1
-    jr c, .short
-    ld de, DEST_TAIL_CHARS
-    or a
-    sbc hl, de
-    push hl
-.tail_separator:
-    ld a, (hl)
-    or a
-    jr z, .no_separator
-    cp '/'
-    jr z, .draw_tail
-    inc hl
-    jr .tail_separator
-.no_separator:
-    pop hl
-    jr .tail_ready
-.draw_tail:
-    pop de                        ; discard original tail pointer
-.tail_ready:
-    push hl
-    ld hl, msg_tilde
-    call putStr64
-    pop hl
-    ld b, DEST_TAIL_CHARS
-    jp putStr64Max
-.short:
-    ex de, hl
-    ld b, a
-    jp putStr64Max
+    sbc hl, de                    ; HL = length
+    ld c, l
+    ex de, hl                     ; HL = path start
+    ld a, DEST_NAME_MAX
+    ld (elide_max), a
+    ld a, c
+    call QueueDrawElidedName
+QueueResetElideMax:
+    ld a, QUEUE_NAME_MAX
+    ld (elide_max), a
+    ret
 
 ; Wipe full status field, ensure chrome; credit restored only if missing.
 QueuePrepareTopStatus:
@@ -423,17 +449,59 @@ QueueDrawInitialShell:
     jp showStatusConnecting
 
 QueueResetShellState:
+    call OperationStateInit
     ld a, 1
     ld (queue_page_start), a
+    ld (queue_page_end), a
     xor a
+    ld (queue_top_line), a
+    ld (queue_total_lines), a
     ld (queue_manifest_loaded), a
     ld (queue_table_drawn), a
+    ld (queue_lower_panel_drawn), a
     ld (entry_failed), a
     ld (queue_marker_idx), a
     ld (session_failed_files), a
     ld (batch_curr), a
     ld (batch_total), a
     ld (update_mode), a
+    ret
+
+; Reset only the wire-local manifest after a completed non-final batch.
+; Persistent operation totals/op_id remain in OperationState and are never
+; touched by listener rearm or this local UI reset.
+QueueResetLocalManifest:
+    xor a
+    ld (queue_manifest_loaded), a
+    ld (entry_failed), a
+    ld (queue_marker_idx), a
+    ld (queue_total_lines), a
+    ld (queue_top_line), a
+    ld (batch_curr), a
+    ld (batch_total), a
+    ld (manifest_mode), a
+    ld (file_opened), a
+    ret
+
+OperationStateInit:
+    ld hl, operation_state_base
+    ld de, operation_state_base + 1
+    ld (hl), 0
+    ld bc, operation_state_end - operation_state_base - 1
+    ldir
+    ret
+
+; Z when every consumed file payload exactly reaches the operation-wide total.
+OperationBytesComplete:
+    ld hl, (session_bytes_lo)
+    ld de, (operation_state_total_bytes)
+    or a
+    sbc hl, de
+    ret nz
+    ld hl, (session_bytes_hi)
+    ld de, (operation_state_total_bytes + 2)
+    or a
+    sbc hl, de
     ret
 
 QueueDrawShell:
@@ -462,51 +530,65 @@ QueueDrawStaticTable:
     ret
 
 QueueDrawLowerPanel:
+    ld a, 1
+    ld (queue_lower_panel_drawn), a
     ld a, 17 : call drawSeparatorRow   ; table footer — only during transfer
     call QueueDrawInfo
     jp DrawEmptyBar
 
 QueueClearLowerPanel:
+    xor a
+    ld (queue_lower_panel_drawn), a
     ld de, (18 << 8) | 22
     call QueueClearRange
     jp Display.drawStatusSeparator
 
 QueueDrawCompletionInfo:
     call QueuePrepareCompletionStats
-    call QueuePrepareCompletionLayout
+    xor a
+    ld (queue_lower_panel_drawn), a
+    ; Keep both permanent separators. Remove only the completed global track;
+    ; row 21 remains above the double-height terminal status.
+    ld a, 20
+    ld c, #47
+    call QueueClearRow
     ld a, QUEUE_INFO_ROW
     ld c, #43
     call QueueClearRow
     ld a, QUEUE_INFO_ROW
-    ld e, 0
+    ld e, COMPLETION_COL_FILES
     ld hl, msg_completion_files
     call drawStr64At
-    ld a, (batch_total)
-    call DrawByte2_64
+    ld hl, (operation_state_processed)
+    call DrawWord2Or3_64
+    ld hl, msg_completion_dirs
+    call putStr64
+    ld hl, (operation_state_global_dirs)
+    call DrawWord3Plus64
     ld hl, msg_completion_fail
     call putStr64
-    ld a, (session_failed_files)
-    call DrawByte2_64
-    call QueueDrawCompletionGap
+    ld hl, (operation_state_failed)
+    call DrawWord2Or3_64
+    ld a, QUEUE_INFO_ROW
+    ld e, COMPLETION_COL_SIZE
     ld hl, msg_completion_size
-    call putStr64
-    ld hl, queue_buf + 10
-    ld a, (completion_size_chars)
-    ld b, a
+    call drawStr64At
+    ld hl, operation_state_global_ascii
+    ld b, COMPLETION_SIZE_MAX
     call putStr64Max
-    call QueueDrawCompletionGap
+    ld a, QUEUE_INFO_ROW
+    ld e, COMPLETION_COL_TIME
     ld hl, msg_completion_time
-    call putStr64
+    call drawStr64At
     call QueueDrawCompletionTime
-    call QueueDrawCompletionGap
+    ld a, QUEUE_INFO_ROW
+    ld e, COMPLETION_COL_AVG
     ld hl, msg_completion_avg
-    call putStr64
+    call drawStr64At
     ld hl, (completion_avg_kbs)
-    call DrawWordCompact64
+    call DrawWordRight2_64
     ld hl, msg_completion_speed_unit
-    call putStr64
-    ld a, 19
-    jp drawSeparatorRow
+    jp putStr64
 
 ; Draw saturated HH:MM:SS from the 32-bit session second counter.
 QueueDrawCompletionTime:
@@ -562,111 +644,133 @@ QueueDrawCompletionTime:
 QueuePrepareCompletionStats:
     ld hl, (session_bytes_lo)
     ld de, (session_bytes_hi)
-    ld b, 10
-    call ShiftRightN_32
-    ld a, d
+    ld a, h
+    or l
+    or d
     or e
-    jr nz, .rate_max
-    ld bc, (session_elapsed_sec_hi)
-    ld a, b
-    or c
-    jr nz, .rate_zero
-    ld bc, (session_elapsed_sec)
-    ld a, b
-    or c
+    jp z, .rate_zero
+    ld (calc_done_lo), hl
+    ld (calc_done_hi), de
+
+    ; Total bytes / total elapsed time. The denominator is time*1024,
+    ; including the saved fractional ticks. This runs once after the batch,
+    ; so a bounded 99-step subtract is smaller than a new 32/32 divider.
+    ld hl, (session_elapsed_sec)
+    ld de, (session_elapsed_sec_hi)
+    ld a, h
+    or l
+    or d
+    or e
+    jr z, .seconds_scaled
+    ld b, 10
+.scale_seconds:
+    add hl, hl
+    rl e
+    rl d
+    jp c, .rate_min
+    djnz .scale_seconds
+.seconds_scaled:
+    ld (calc_total_lo), hl
+    ld (calc_total_hi), de
+
+    ld a, (session_elapsed_ticks)
+    or a
+    jr z, .denominator_ready
+    ld l, a
+    ld h, 0
+    ld b, 10
+.scale_ticks:
+    add hl, hl
+    djnz .scale_ticks
+    IFDEF NEXT_UART
+    ld a, (stats_tick_hz)
+    ELSE
+    ld a, 50
+    ENDIF
+    or a
     jr z, .rate_max
+    ld c, a
+    ld b, 0
+    ld d, 0
+    ld e, a
+    dec de
+    add hl, de                  ; ceil(ticks * 1024 / tick_hz)
     call Div16
-    ld de, 1000
+    ld bc, (calc_total_lo)
+    add hl, bc
+    ld (calc_total_lo), hl
+    ld hl, (calc_total_hi)
+    ld bc, 0
+    adc hl, bc
+    ld (calc_total_hi), hl
+.denominator_ready:
+    ld hl, (calc_total_lo)
+    ld de, (calc_total_hi)
+    ld a, h
+    or l
+    or d
+    or e
+    jr z, .rate_max
+    ld bc, 0
+.rate_loop:
+    ld hl, (calc_done_hi)
+    ld de, (calc_total_hi)
     or a
     sbc hl, de
-    jr nc, .rate_max
-    add hl, de
+    jr c, .rate_done
+    jr nz, .rate_subtract
+    ld hl, (calc_done_lo)
+    ld de, (calc_total_lo)
+    or a
+    sbc hl, de
+    jr c, .rate_done
+.rate_subtract:
+    ld hl, (calc_done_lo)
+    ld de, (calc_total_lo)
+    or a
+    sbc hl, de
+    ld (calc_done_lo), hl
+    ld hl, (calc_done_hi)
+    ld de, (calc_total_hi)
+    sbc hl, de
+    ld (calc_done_hi), hl
+    inc bc
+    ld a, c
+    cp 99
+    jr c, .rate_loop
+    jr .rate_max
+.rate_done:
+    ld a, b
+    or c
+    jr z, .rate_min
+    ld h, b
+    ld l, c
 .store_rate:
     ld (completion_avg_kbs), hl
     ret
 .rate_max:
-    ld hl, 999
+    ld hl, 99
+    jr .store_rate
+.rate_min:
+    ld hl, 1
     jr .store_rate
 .rate_zero:
     ld hl, 0
     jr .store_rate
 
-; Compact groups consume 42 fixed chars plus the variable size and average.
-; Divide the remaining row width across the three gaps, left to right.
-QueuePrepareCompletionLayout:
-    ld hl, queue_buf + 10
-    ld b, 0
-.size_len:
-    ld a, (hl)
-    or a
-    jr z, .size_done
-    cp ' '
-    jr z, .size_done
-    inc hl
-    inc b
-    ld a, b
-    cp 8
-    jr c, .size_len
-.size_done:
-    ld a, b
-    ld (completion_size_chars), a
-    ld c, 1
-    ld hl, (completion_avg_kbs)
-    ld a, h
-    or a
-    jr nz, .avg_three
-    ld a, l
-    cp 100
-    jr nc, .avg_three
-    cp 10
-    jr c, .have_digits
-    inc c
-    jr .have_digits
-.avg_three:
-    ld c, 3
-.have_digits:
-    ld a, 22
-    sub b
-    sub c
-    ld b, 0
-.gap_divide:
-    cp 3
-    jr c, .gap_done
-    sub 3
-    inc b
-    jr .gap_divide
-.gap_done:
-    ld (completion_gap_extra), a
-    ld a, b
-    ld (completion_gap_width), a
-    ret
-
-QueueDrawCompletionGap:
-    ld a, (completion_gap_extra)
-    or a
-    jr z, .base_gap
-    dec a
-    ld (completion_gap_extra), a
-    ld a, ' '
-    call putChar64
-.base_gap:
-    ld a, (completion_gap_width)
-    or a
-    ret z
-    ld b, a
-.gap_loop:
-    ld a, ' '
-    call putChar64
-    djnz .gap_loop
-    ret
-
 QueueDrawInfo:
     ld a, QUEUE_INFO_ROW
     ld c, #43                   ; BRIGHT magenta ink, black paper
     call QueueClearRow
+    call QueueDrawFileRange
+    jp QueueDrawInfoSize
+
+; Draw only the FILES range. Page transitions use this without disturbing the
+; global SIZE/VEL/ETA fields or the operation-wide progress bar.
+QueueDrawFileRange:
     ld a, QUEUE_INFO_ROW
     ld e, INFO_COL_FILES
-    ld hl, msg_files
+    ld hl, msg_footer_files
     call drawStr64At
     ld a, (batch_total)
     or a
@@ -676,48 +780,57 @@ QueueDrawInfo:
     jr .after_range
 .has_total:
     ld a, (queue_page_start)
-    call DrawByte2_64
+    call DrawGlobalIndexCompact
     ld a, '-'
     call putChar64
-    ld a, (queue_page_start)
-    add a, QUEUE_VISIBLE_FILES - 1
-    ld b, a
-    ld a, (batch_total)
-    or a
-    jr z, .range_ok
-    cp b
-    jr nc, .range_ok
-    ld b, a
-.range_ok:
-    ld a, b
-    call DrawByte2_64
+    ; Headers take rows too, so the page holds a variable number of files:
+    ; QueueDrawManifestPage has already worked out the last one.
+    ld a, (queue_page_end)
+    call DrawGlobalIndexCompact
     ld a, '/'
     call putChar64
-    ld a, (batch_total)
-    call DrawByte2_64
+    ld hl, (operation_state_global_files)
+    call DrawWord2Or3_64
 .after_range:
+    ret
+
+QueueDrawPageInfo:
+    ld a, #43
+    ld (Display.currentAttr), a
+    call QueueClearFooterFilesField
+    ; The right scroll indicator occupies only the final two ULA cells.
     ld a, QUEUE_INFO_ROW
-    ld e, INFO_COL_TOTAL
+    ld e, 30
+    ld c, 2
+    call QueueClearRect8
+    call QueueDrawFileRange
+    jp QueueDrawScrollIndicators
+
+; Spaces are intentionally transparent in drawChar64, so erase the FILES area
+; directly. Eleven full ULA cells cover cols 0..21; SIZE starts at col 22.
+QueueClearFooterFilesField:
+    ld a, QUEUE_INFO_ROW
+    ld e, 0
+    ld c, 11
+    jp QueueClearRect8
+
+QueueDrawInfoSize:
+    ld a, QUEUE_INFO_ROW
+    ld e, INFO_COL_SIZE
+    ld hl, msg_footer_size
+    call drawStr64At
     ld a, (queue_manifest_loaded)
     or a
     jr z, .no_total
-    ld a, QUEUE_INFO_ROW
-    ld e, INFO_COL_TOTAL
-    ld hl, msg_total_size
-    call drawStr64At
-    ld hl, queue_buf + 10
+    ld hl, operation_state_global_ascii
     ld b, 8
     call putStr64Max
     jr .speed
 .no_total:
-    ld a, QUEUE_INFO_ROW
-    ld e, INFO_COL_TOTAL
-    ld hl, msg_total_size
-    call drawStr64At
     ld hl, msg_crc_pending
     call putStr64
 .speed:
-    ; "Vel:" only; digits + "KB/s" painted tight in QueuePaintSpeedEta (no gap)
+    ; Fixed footer groups never shift columns as values grow.
     ld a, QUEUE_INFO_ROW
     ld e, INFO_COL_VEL_LABEL
     ld hl, msg_speed_label
@@ -745,16 +858,27 @@ QueuePaintSpeedEta:
     xor a
     ld (font64_y_offset), a
 
-    ; --- speed: nnKB/s ---
+    ; --- speed: DDKB/s, saturated so the field never grows ---
     ld a, INFO_COL_VEL_DIGITS
     ld (font64_col), a
     ld a, (xfer_speed_kbs)
     cp 255
     jr z, .sp_unk
+    or a
+    jr z, .sp_subone
+    cp 100
+    jr c, .sp_draw
+    ld a, 99
+.sp_draw:
     call DrawByte2_64
     jr .sp_unit
 .sp_unk:
-    ld hl, msg_eta_unknown
+    ld hl, msg_speed_unknown
+    ld b, 2
+    call putStr64Max
+    jr .sp_unit
+.sp_subone:
+    ld hl, msg_speed_subone
     ld b, 2
     call putStr64Max
 .sp_unit:
@@ -762,12 +886,16 @@ QueuePaintSpeedEta:
     call putStr64
 
 .eta_paint:
-    ; "ETA:MM:SS" with no gap after label colon
+    ; Operation ETA is rendered in stable HH:MM:SS form.
     ld a, INFO_COL_ETA_DIGITS
     ld (font64_col), a
-    ld a, (xfer_eta_min)
+    ld a, (xfer_eta_hour)
     cp 255
     jr z, .eta_unk
+    call DrawByte2_64
+    ld a, ':'
+    call putChar64
+    ld a, (xfer_eta_min)
     call DrawByte2_64
     ld a, ':'
     call putChar64
@@ -783,17 +911,17 @@ QueueDrawScrollIndicators:
     ret z
     ld a, #43
     ld (Display.currentAttr), a
-    ld a, (queue_page_start)
-    cp 2
-    jr c, .down
+    ld a, (queue_top_line)
+    or a
+    jr z, .down
     gotoXY 41, QUEUE_INFO_ROW
     ld a, '}'
     call Display.putC
 .down:
-    ld a, (queue_page_start)
-    add a, QUEUE_VISIBLE_FILES - 1
+    ld a, (queue_top_line)
+    add a, QUEUE_VISIBLE_FILES
     ld b, a
-    ld a, (batch_total)
+    ld a, (queue_total_lines)
     cp b
     ret z
     ret c
@@ -835,7 +963,8 @@ QueueDrawCurrentFile:
     call QueueDrawActiveMarkerAtRow
     ld a, (batch_curr)
     ld (queue_marker_idx), a
-    ld a, 4
+    ; Autoupdate has no manifest row; draw its reserved LAIN leaf directly.
+    ld a, QUEUE_NAME_COL
     ld (font64_col), a
     ld hl, fname_buf
     ld b, QUEUE_NAME_MAX
@@ -845,15 +974,31 @@ QueueDrawCurrentFile:
     jr QueuePrintCrcAtCol
 
 QueueMarkCurrentOk:
-    ld c, #44
+    ld a, (operation_state_active)
+    or a
+    jr z, .ok_ui
+    ld hl, operation_state_processed
+    call OperationIncWord
+    ld hl, operation_state_ok
+    call OperationIncWord
+.ok_ui:
+    ld c, ATTR_MARKER_OK
     ld hl, msg_crc_ok_short
     jr QueueMarkCurrentDone
 
 QueueMarkCurrentFail:
+    ld a, (operation_state_active)
+    or a
+    jr z, .fail_ui
+    ld hl, operation_state_processed
+    call OperationIncWord
+    ld hl, operation_state_failed
+    call OperationIncWord
+.fail_ui:
     ld hl, session_failed_files
     inc (hl)
     call QueueRememberCurrentFail
-    ld c, #42
+    ld c, ATTR_MARKER_FAIL
     ld hl, msg_crc_fail_short
 
 QueueMarkCurrentDone:
@@ -884,6 +1029,35 @@ QueuePrintCrcAtCol:
     ld (font64_col), a
     jp putStr64
 
+; Advance from one BRXQ v3 file entry to the next without copying the manifest.
+QueueNextManifestEntry:
+    ld de, QUEUE_MANIFEST_NAME_LEN_OFF
+    add hl, de
+    ld e, (hl)
+    inc hl
+    ld d, 0
+    add hl, de
+    ret
+
+; HL = BRXQ v3 file record. Populate its display fields.
+QueueDecodeFileEntry:
+    ld a, (hl)
+    ld c, a
+    and #7F
+    ld (entry_idx), a
+    ld a, c
+    and #80
+    ld (entry_failed), a
+    inc hl
+    ld (entry_size_ptr), hl
+    ld de, QUEUE_MANIFEST_SIZE_BYTES
+    add hl, de
+    ld a, (hl)
+    ld (entry_name_len), a
+    inc hl
+    ld (entry_name_ptr), hl
+    ret
+
 ; Fatal/cancelled current file: neutral row, clear minibar, red marker.
 ; The active-marker guard prevents overwriting an already completed CRC result.
 QueueMarkCurrentError:
@@ -898,39 +1072,287 @@ QueueMarkCurrentError:
     push af
     call QueueClearMiniBarAtRow
     pop af
-    ld c, #42
+    ld c, ATTR_MARKER_FAIL
     call QueueDrawResultMarkerAtRow
     xor a
     ld (queue_marker_idx), a
     ret
 
 ; Persist CRC failure in bit 7 of the manifest entry index (wire indices are 1..99).
-QueueRememberCurrentFail:
+QueueFindCurrentRecord:
     ld a, (queue_manifest_loaded)
     or a
+    scf
     ret z
     ld hl, queue_buf + QUEUE_MANIFEST_HEADER_BYTES
     ld a, (queue_buf + 5)
     ld b, a
 .scan:
+    push hl
     ld a, (hl)
     and #7F
     ld c, a
+    pop hl
     ld a, (batch_curr)
     cp c
-    jr z, .found
-    push bc
-    ld bc, QUEUE_MANIFEST_NAME_LEN_OFF
-    add hl, bc
-    ld c, (hl)
-    ld b, 0
-    inc hl
-    add hl, bc
-    pop bc
+    ret z
+    call QueueNextManifestEntry
     djnz .scan
+    scf
     ret
-.found:
+
+QueueRememberCurrentFail:
+    call QueueFindCurrentRecord
+    ret c
+    ; Bit 7 of the local index byte is the in-memory content-failure marker.
     set 7, (hl)
+    ret
+
+; Locate name for batch_curr in the loaded manifest.
+; Out: Cy=0 HL=name bytes, B=name_len; Cy=1 not found / no manifest.
+QueueFindCurrentName:
+    call QueueFindCurrentRecord
+    ret c
+    call QueueDecodeFileEntry
+    ld hl, (entry_name_ptr)
+    ld a, (entry_name_len)
+    ld b, a
+    or a
+    ret
+
+; HL = name bytes, B = length. Out: C = bytes up to and including the last '/',
+; 0 for a root-level leaf. HL and B preserved.
+QueueDirLen:
+    push hl
+    push bc
+    ld c, 0                     ; best separator position so far
+    ld d, 0                     ; bytes scanned
+.qdl_scan:
+    ld a, b
+    or a
+    jr z, .qdl_done
+    ld a, (hl)
+    inc hl
+    dec b
+    inc d
+    cp '/'
+    jr nz, .qdl_scan
+    ld c, d
+    jr .qdl_scan
+.qdl_done:
+    ld a, c
+    pop bc
+    pop hl
+    ld c, a
+    ret
+
+; HL = path bytes, B = length. Out: HL/B narrowed to the last component and
+; C = number of parent separators. The count drives bounded tree indentation.
+QueuePathLeafDepth:
+    push hl
+    push bc
+    ld c, 0                     ; parent separators
+    ld d, 0                     ; offset just after the last separator
+    ld e, 0                     ; bytes scanned
+.qpld_scan:
+    ld a, b
+    or a
+    jr z, .qpld_done
+    ld a, (hl)
+    inc hl
+    dec b
+    inc e
+    cp '/'
+    jr nz, .qpld_scan
+    ld d, e
+    inc c
+    jr .qpld_scan
+.qpld_done:
+    pop af                      ; A = original B; keep depth in C
+    pop hl
+    sub d
+    ld b, a                     ; leaf length
+    ld e, d
+    ld d, 0
+    add hl, de                  ; leaf start
+    ret
+
+; HL = name bytes, C = directory length. Z=1 when it equals the previous
+; entry's directory. Compares by content, never by position: the manifest
+; comes off the wire and a client that interleaves directories only costs a
+; repeated header, never a wrong row.
+QueueSameDirAsPrev:
+    push hl
+    push bc
+    push de
+    ld a, (prev_dir_len)
+    cp c
+    jr nz, .qsd_diff
+    or a
+    jr z, .qsd_same             ; both root level
+    ld de, (prev_dir_ptr)
+    ld b, c
+.qsd_cmp:
+    ld a, (de)
+    cp (hl)
+    jr nz, .qsd_diff
+    inc hl
+    inc de
+    djnz .qsd_cmp
+.qsd_same:
+    pop de
+    pop bc
+    pop hl
+    xor a
+    ret
+.qsd_diff:
+    pop de
+    pop bc
+    pop hl
+    or 1
+    ret
+
+; Remember HL/C as the directory the next entry is compared against.
+QueueRememberDir:
+    ld (prev_dir_ptr), hl
+    ld a, c
+    ld (prev_dir_len), a
+    ret
+
+; Assign a display line to every file, counting one extra line per directory
+; header. Runs once, from QueueLoadManifest, while the client waits for the ACK.
+QueueBuildLineTable:
+    ld hl, queue_page_ptrs
+    ld de, queue_page_ptrs + 1
+    ld (hl), 0
+    ld bc, queue_page_ptrs_end - queue_page_ptrs - 1
+    ldir
+    xor a
+    ld (prev_dir_len), a
+    ld (queue_total_lines), a
+    ld a, (queue_buf + 5)
+    or a
+    ret z
+    ld (queue_parse_remaining), a
+    ld hl, queue_buf + QUEUE_MANIFEST_HEADER_BYTES
+    ld ix, file_line + 1
+.qblt_loop:
+    push hl
+    call QueueDecodeFileEntry
+    ld hl, (entry_name_ptr)
+    ld a, (entry_name_len)
+    ld b, a
+    call QueueDirLen            ; C = directory length
+    call QueueSameDirAsPrev
+    jr z, .qblt_same_dir
+    call QueueRememberDir
+    ld a, c
+    or a
+    jr z, .qblt_same_dir        ; root-level files carry no header
+    ld a, (queue_total_lines)
+.qblt_page_mod:
+    cp QUEUE_VISIBLE_FILES
+    jr c, .qblt_page_pos
+    sub QUEUE_VISIBLE_FILES
+    jr .qblt_page_mod
+.qblt_page_pos:
+    cp QUEUE_VISIBLE_FILES - 1
+    jr nz, .qblt_add_header
+    ld a, (queue_total_lines)    ; keep header and first file on one page
+    inc a
+    ld (queue_total_lines), a
+.qblt_add_header:
+    ld a, (queue_total_lines)
+    inc a
+    ld (queue_total_lines), a
+.qblt_same_dir:
+    ld a, (queue_total_lines)
+    ld b, a
+    ld (ix+0), a
+    inc ix
+    inc a
+    ld (queue_total_lines), a
+    pop hl
+    ld a, b
+    call QueueCachePagePointer
+    call QueueNextManifestEntry
+    ld a, (queue_parse_remaining)
+    dec a
+    ld (queue_parse_remaining), a
+    jr nz, .qblt_loop
+    ret
+
+; A=display line, HL=record pointer. Store the first record for its page.
+QueueCachePagePointer:
+    push bc
+    push de
+    push hl
+    ld d, h
+    ld e, l
+    ld c, 0
+.page:
+    cp QUEUE_VISIBLE_FILES
+    jr c, .index
+    sub QUEUE_VISIBLE_FILES
+    inc c
+    jr .page
+.index:
+    ld a, c
+    cp QUEUE_MAX_PAGES
+    jr nc, .done
+    add a, a
+    ld c, a
+    ld b, 0
+    ld hl, queue_page_ptrs
+    add hl, bc
+    ld a, (hl)
+    inc hl
+    or (hl)
+    dec hl
+    jr nz, .done
+    ld (hl), e
+    inc hl
+    ld (hl), d
+.done:
+    pop hl
+    pop de
+    pop bc
+    ret
+
+; A = file index (1..99). Out: A = display line.
+QueueLineForIndex:
+    ld e, a
+    ld a, (queue_manifest_loaded)
+    or a
+    ld a, e
+    jr nz, .manifest
+    dec a                       ; control-transfer line = file index - 1
+    ret
+.manifest:
+    push hl
+    ld l, a
+    ld h, 0
+    ld de, file_line
+    add hl, de
+    ld a, (hl)
+    pop hl
+    ret
+
+; A = display line. Out: A = screen row, or Cy=1 when off the current page.
+QueueRowForLineVisible:
+    ld b, a
+    ld a, (queue_top_line)
+    ld c, a
+    ld a, b
+    sub c
+    ret c
+    cp QUEUE_VISIBLE_FILES
+    jr nc, .qrlv_hidden
+    add a, QUEUE_FIRST_ROW
+    or a
+    ret
+.qrlv_hidden:
+    scf
     ret
 
 ; Soft-update current file: text attrs only (keep minibar cells), move marker glyph.
@@ -1000,7 +1422,7 @@ QueueClearMarkerAtRow:
     push bc
     push de
     push hl
-    ld e, 1
+    ld e, QUEUE_MARKER_CELL
     ld c, 1
     call QueueClearRect8
     pop hl
@@ -1008,12 +1430,15 @@ QueueClearMarkerAtRow:
     pop bc
     ret
 
-; A=row. Draw the active '>' one pixel left of the 64-column font slot.
+; A=row. Draw the filled yellow active circle. Successful completion retains
+; the exact bitmap and changes only its attribute to green.
 QueueDrawActiveMarkerAtRow:
+    push af
+    ld hl, queue_result_marker_bitmap
+    pop af
     ld d, a
-    ld e, 1
+    ld e, QUEUE_MARKER_CELL
     call Display.findAddr
-    ld hl, queue_active_marker_bitmap
     ld b, 8
 .copy:
     ld a, (hl)
@@ -1022,9 +1447,6 @@ QueueDrawActiveMarkerAtRow:
     inc d
     djnz .copy
     ret
-
-queue_active_marker_bitmap:
-    db #00, #00, #10, #08, #04, #08, #10, #00
 
 ; A=row, E=ULA attribute column, C=attribute.
 QueueSetAttrCellAtRow:
@@ -1037,7 +1459,7 @@ QueueSetAttrCellAtRow:
 ; A=row, C=attribute. Draw a small filled circle left of the filename.
 QueueDrawResultMarkerAtRow:
     push af
-    ld e, 1
+    ld e, QUEUE_MARKER_CELL
     call QueueSetAttrCellAtRow
     pop af
     ; QueueMarkCurrentDone paints OK/FAIL next and relies on this text cursor.
@@ -1045,7 +1467,7 @@ QueueDrawResultMarkerAtRow:
     ld d, a
     xor a
     ld (font64_y_offset), a
-    ld e, 1
+    ld e, QUEUE_MARKER_CELL
     call Display.findAddr
     ld hl, queue_result_marker_bitmap
     ld b, 8
@@ -1058,7 +1480,9 @@ QueueDrawResultMarkerAtRow:
     ret
 
 queue_result_marker_bitmap:
-    db #00, #00, #30, #78, #78, #30, #00, #00
+    ; One pixel left within its own ULA cell. Crossing the cell boundary would
+    ; force the marker attribute onto the final index digit on classic hardware.
+    db #00, #00, #60, #F0, #F0, #60, #00, #00
 
 ; A=row, C=attribute. FAIL spans both CRC cells; OK leaves the second blank.
 QueueSetCrcAttrAtRow:
@@ -1069,11 +1493,13 @@ QueueSetCrcAttrAtRow:
     ld e, QUEUE_CRC_COL / 2 + 1
     jr QueueSetAttrCellAtRow
 
+; Pages are fixed blocks of QUEUE_VISIBLE_FILES *lines*, so a directory header
+; travels with the files it introduces.
 QueueEnsureCurrentPage:
     ld a, (batch_curr)
     or a
     ret z
-    dec a
+    call QueueLineForIndex
     ld b, 0
 .page_loop:
     cp QUEUE_VISIBLE_FILES
@@ -1087,27 +1513,44 @@ QueueEnsureCurrentPage:
     jr .page_loop
 .got:
     ld a, b
-    inc a
-    ld hl, queue_page_start
+    ld hl, queue_top_line
     cp (hl)
     ret z
     ld (hl), a
-    ; No full-table pre-clear: each visible entry clears its own row.
     call QueueDrawManifestPage
+    call QueueClearPagePaddingRow
     call QueueClearUnusedPageRows
-    jp QueueDrawInfo
+    jp QueueDrawPageInfo
 
-; Clear table rows not covered by the current page's files (last page only).
-QueueClearUnusedPageRows:
-    ld a, (batch_total)
-    or a
-    ret z
+; Only a full page can end in the padding inserted to keep a directory header
+; with its first file. Avoid clearing row 16 twice when real content occupies it.
+QueueClearPagePaddingRow:
+    ld a, (queue_total_lines)
     ld b, a
-    ld a, (queue_page_start)
+    ld a, (queue_top_line)
     ld c, a
     ld a, b
     sub c
-    inc a                      ; files from page_start..total inclusive
+    cp QUEUE_VISIBLE_FILES
+    ret c
+    ld a, (queue_last_row_drawn)
+    or a
+    ret nz
+    ld a, QUEUE_FIRST_ROW + QUEUE_VISIBLE_FILES - 1
+    ld c, #47
+    jp QueueClearRow
+
+; Clear table rows not covered by the current page's files (last page only).
+QueueClearUnusedPageRows:
+    ld a, (queue_total_lines)
+    or a
+    ret z
+    ld b, a
+    ld a, (queue_top_line)
+    ld c, a
+    ld a, b
+    sub c                      ; lines left from the top of this page
+    ret c
     cp QUEUE_VISIBLE_FILES
     ret nc                     ; page full
     add a, QUEUE_FIRST_ROW     ; first unused row
@@ -1122,6 +1565,215 @@ QueueClearUnusedPageRows:
     pop de
     inc d
     jr .loop
+
+; Correlate the fixed BRXQ v3 header. Carry rejects malformed/mismatched state.
+OperationStateAcceptManifest:
+    ld hl, queue_buf + 18
+    ld b, 8
+    xor a
+.opid_nonzero:
+    or (hl)
+    inc hl
+    djnz .opid_nonzero
+    jp z, .reject
+
+    ld hl, (queue_buf + 26)       ; global files
+    ld a, h
+    or l
+    jp z, .reject
+    ld de, 1000
+    or a
+    sbc hl, de
+    jp nc, .reject                ; protocol/UI global limit is 999 files
+    ld hl, (queue_buf + 28)       ; offset + local N
+    ld a, (queue_buf + 5)
+    ld c, a
+    ld b, 0
+    add hl, bc
+    jp c, .reject
+    push hl                       ; end offset
+    ld de, (queue_buf + 26)
+    or a
+    sbc hl, de
+    jr c, .range_ok
+    jr z, .range_ok
+    pop hl
+    jp .reject
+.range_ok:
+    pop hl
+    push hl
+
+    ld hl, (queue_buf + 30)       ; 1 <= ordinal <= total manifests
+    ld a, h
+    or l
+    jp z, .reject_pop
+    ld de, (queue_buf + 32)
+    ld a, d
+    or e
+    jp z, .reject_pop
+    ; A valid partition cannot contain more manifests than files, and its
+    ; manifest count must have enough 99-file slots for the global total.
+    ld hl, (queue_buf + 32)
+    ld de, (queue_buf + 26)
+    or a
+    sbc hl, de
+    jr c, .manifest_count_max_ok
+    jr z, .manifest_count_max_ok
+    jp .reject_pop
+.manifest_count_max_ok:
+    ld hl, (queue_buf + 26)
+    ld b, 0
+.manifest_count_min_loop:
+    inc b
+    ld de, 99
+    or a
+    sbc hl, de
+    jr c, .manifest_count_min_ready
+    jr z, .manifest_count_min_ready
+    jr .manifest_count_min_loop
+.manifest_count_min_ready:
+    ld hl, (queue_buf + 32)
+    ld a, h
+    or a
+    jr nz, .manifest_count_ok
+    ld a, l
+    cp b
+    jp c, .reject_pop
+.manifest_count_ok:
+    ld hl, (queue_buf + 30)
+    ld de, (queue_buf + 32)
+    or a
+    sbc hl, de
+    jr c, .ordinal_ok
+    jr z, .ordinal_ok
+    jp .reject_pop
+.ordinal_ok:
+    ld hl, (queue_buf + 30)
+    or a
+    sbc hl, de
+    pop hl                        ; end offset
+    jr nz, .not_final_shape
+    ld de, (queue_buf + 26)
+    or a
+    sbc hl, de
+    jp nz, .reject
+    jr .shape_ok
+.not_final_shape:
+    ld de, (queue_buf + 26)
+    or a
+    sbc hl, de
+    jp nc, .reject
+.shape_ok:
+    ; local bytes (u32 @6) <= global bytes (u32 @34).
+    ld hl, (queue_buf + 8)
+    ld de, (queue_buf + 36)
+    or a
+    sbc hl, de
+    jr c, .bytes_ok
+    jp nz, .reject
+    ld hl, (queue_buf + 6)
+    ld de, (queue_buf + 34)
+    or a
+    sbc hl, de
+    jr c, .bytes_ok
+    jr z, .bytes_ok
+    jp .reject
+.bytes_ok:
+    ld a, (operation_state_active)
+    or a
+    jr nz, .continuation
+    ld hl, (queue_buf + 28)
+    ld a, h
+    or l
+    jp nz, .reject
+    ld hl, (queue_buf + 30)
+    dec hl
+    ld a, h
+    or l
+    jp nz, .reject
+    ; A newly accepted operation must start unknown. Continuations and files
+    ; within the same operation deliberately retain the last valid rate.
+    call ResetTransferStats
+    ld hl, queue_buf + 18
+    ld de, operation_state_op_id
+    ld bc, 8
+    ldir
+    ld hl, (queue_buf + 26) : ld (operation_state_global_files), hl
+    ld hl, (queue_buf + 32) : ld (operation_state_total_manifests), hl
+    ld hl, (queue_buf + 34) : ld (operation_state_total_bytes), hl
+    ld hl, (queue_buf + 36) : ld (operation_state_total_bytes + 2), hl
+    ld hl, (queue_buf + 38) : ld (operation_state_global_dirs), hl
+    ld hl, queue_buf + 10
+    ld de, operation_state_global_ascii
+    ld bc, 8
+    ldir
+    xor a
+    ld (session_failed_files), a
+    ld hl, 0
+    ld (session_bytes_lo), hl
+    ld (session_bytes_hi), hl
+    ld (operation_state_processed), hl
+    ld (operation_state_ok), hl
+    ld (operation_state_failed), hl
+    inc a
+    ld (operation_state_active), a
+    jr .accepted
+.continuation:
+    ld hl, queue_buf + 18
+    ld de, operation_state_op_id
+    ld b, 8
+.cmp_opid:
+    ld a, (de)
+    cp (hl)
+    jp nz, .reject
+    inc hl
+    inc de
+    djnz .cmp_opid
+    ld hl, (queue_buf + 26) : ld de, (operation_state_global_files) : or a : sbc hl, de : jp nz, .reject
+    ld hl, (queue_buf + 28) : ld de, (operation_state_next_offset) : or a : sbc hl, de : jp nz, .reject
+    ld hl, (queue_buf + 30) : ld de, (operation_state_next_ordinal) : or a : sbc hl, de : jp nz, .reject
+    ld hl, (queue_buf + 32) : ld de, (operation_state_total_manifests) : or a : sbc hl, de : jp nz, .reject
+    ld hl, (queue_buf + 34) : ld de, (operation_state_total_bytes) : or a : sbc hl, de : jp nz, .reject
+    ld hl, (queue_buf + 36) : ld de, (operation_state_total_bytes + 2) : or a : sbc hl, de : jp nz, .reject
+    ld hl, (queue_buf + 38) : ld de, (operation_state_global_dirs) : or a : sbc hl, de : jp nz, .reject
+    ld hl, queue_buf + 10
+    ld de, operation_state_global_ascii
+    ld b, 8
+.cmp_global_ascii:
+    ld a, (de)
+    cp (hl)
+    jp nz, .reject
+    inc hl
+    inc de
+    djnz .cmp_global_ascii
+.accepted:
+    ld hl, (queue_buf + 28)
+    ld a, (queue_buf + 5)
+    ld c, a
+    ld b, 0
+    add hl, bc
+    ld (operation_state_next_offset), hl
+    ld hl, (queue_buf + 30)
+    inc hl
+    ld (operation_state_next_ordinal), hl
+    dec hl
+    ld de, (queue_buf + 32)
+    or a
+    sbc hl, de
+    ld a, 0
+    jr nz, .store_final
+    inc a
+.store_final:
+    ld (operation_state_final_manifest), a
+    ld hl, (session_bytes_lo) : ld (operation_state_batch_base), hl
+    ld hl, (session_bytes_hi) : ld (operation_state_batch_base + 2), hl
+    or a
+    ret
+.reject_pop:
+    pop hl
+.reject:
+    scf
+    ret
 
 QueueLoadManifest:
     ld hl, (manifest_ptr)
@@ -1139,20 +1791,24 @@ QueueLoadManifest:
     inc hl
     ld a, (hl) : cp 'Q' : jp nz, .bad
     inc hl
-    ld a, (hl) : cp QUEUE_MANIFEST_VERSION : jp nz, .bad
+    ld a, (hl)
+    cp QUEUE_MANIFEST_VERSION
+    jp nz, .bad
     inc hl
     ld a, (hl)
     or a
     jp z, .bad
     cp 100
-    jr nc, .bad
+    jp nc, .bad
     ld b, a
     ld a, (batch_total)
     cp b
-    jr nz, .bad
+    jp nz, .bad
 
     ld a, b
     ld (queue_parse_remaining), a
+    call EsxDOS.getCurrentDir
+    jp c, .bad
     ld hl, queue_buf + QUEUE_MANIFEST_HEADER_BYTES
 .validate_loop:
     ld a, (queue_parse_remaining)
@@ -1182,20 +1838,32 @@ QueueLoadManifest:
     ld a, (hl)
     cp 1
     jr c, .bad
-    cp 33
+    cp MAX_REL_PATH + 1
     jr nc, .bad
+    ld c, a
     inc hl
-    ld e, a
-    ld d, 0
-    add hl, de
-
     push hl
+    ld b, 0
+    add hl, bc
     ld de, (manifest_ptr)
     or a
     sbc hl, de
     pop hl
-    jr c, .entry_ok
+    jr c, .name_bounded
     jr nz, .bad
+.name_bounded:
+    push hl                         ; validated name start
+    push bc                         ; C = name length
+    ld b, c
+    call EsxDOS.buildPathBuf
+    ld hl, @EsxDOS.path_buf
+    ld (@EsxDOS.open_path), hl
+    call nc, EsxDOS.checkProtectedPath
+    pop bc
+    pop hl
+    jr c, .bad
+    ld b, 0
+    add hl, bc
 .entry_ok:
     ld a, (queue_parse_remaining)
     dec a
@@ -1208,103 +1876,327 @@ QueueLoadManifest:
     sbc hl, de
     jr nz, .bad
 
-    xor a
-    ld (entry_failed), a
-    ld (queue_marker_idx), a
-    ld a, 1
-    ld (queue_manifest_loaded), a
-    ld (queue_page_start), a
-    call QueueDrawStaticTable
-    call QueueDrawLowerPanel
-    call QueueDrawManifestPage
-    or a
-    ret
+    ; BRXQ v3 operation metadata is accepted only after the complete body and
+    ; CRC have been bounded; mismatched continuation metadata leaves the
+    ; persistent operation untouched and reports failure to the caller.
+    call OperationStateAcceptManifest
+    jr c, .bad
+
+    jr QueueManifestReady
 .bad:
     scf
     ret
+
+QueueManifestReady:
+    xor a
+    ld (entry_failed), a
+    ld (queue_marker_idx), a
+    ld (queue_top_line), a
+    ld a, 1
+    ld (queue_manifest_loaded), a
+    ld (queue_page_start), a
+    ld (queue_page_end), a
+    call QueueBuildLineTable
+    or a
+    ret
+
+; Publish a fully validated/prepared manifest in one local repaint. Static
+; chrome and the global progress track survive correlated continuations.
+QueueCommitManifestView:
+    call QueueDrawStaticTable
+    call QueueDrawManifestPage
+    call QueueClearPagePaddingRow
+    call QueueClearUnusedPageRows
+    ld a, (queue_lower_panel_drawn)
+    or a
+    jp z, QueueDrawLowerPanel
+    jp QueueDrawInfo
 
 QueueDrawManifestPage:
     ld a, (queue_manifest_loaded)
     or a
     ret z
-    ld hl, queue_buf + QUEUE_MANIFEST_HEADER_BYTES
+    xor a
+    ld (prev_dir_len), a        ; header state restarts with the walk
+    ld (queue_page_start), a    ; 0 until the first visible entry is drawn
+    ld (queue_last_row_drawn), a
+    call QueueLoadPagePointer
+    ld a, (hl)
+    and #7F
+    ld c, a
     ld a, (queue_buf + 5)
+    sub c
+    inc a
     ld (queue_parse_remaining), a
 .loop:
     ld a, (queue_parse_remaining)
     or a
-    ret z
+    jr z, .page_done
     dec a
     ld (queue_parse_remaining), a
 
+    ; Cached pages are contiguous. Once the next file line lies below the
+    ; visible page, every later entry is also invisible and parsing can stop.
     ld a, (hl)
-    ld b, a
     and #7F
-    ld (entry_idx), a
-    ld a, b
-    and #80
-    ld (entry_failed), a
-    inc hl
-    ld (entry_size_ptr), hl
-    ld de, QUEUE_MANIFEST_SIZE_BYTES
-    add hl, de
-    ld a, (hl)
-    ld (entry_name_len), a
-    inc hl
-    ld (entry_name_ptr), hl
+    call QueueLineForIndex
+    ld b, a
+    ld a, (queue_top_line)
+    add a, QUEUE_VISIBLE_FILES
+    cp b
+    jr z, .page_done
+    jr c, .page_done
 
     push hl
+    call QueueDecodeFileEntry
+    call QueueMaybeDrawDirHeader
     ld a, (entry_idx)
     call QueueVisibleRowForIndex
     jr c, .skip_draw
     ld (entry_row), a
     call QueueDrawManifestEntry
+    ; The page holds a variable number of files, so the "FILES nn-nn/nn"
+    ; readout and the scroll arrows take their range from what was drawn.
+    ld a, (queue_page_start)
+    or a
+    jr nz, .page_end
+    ld a, (entry_idx)
+    ld (queue_page_start), a
+.page_end:
+    ld a, (entry_idx)
+    ld (queue_page_end), a
 .skip_draw:
     pop hl
+    call QueueNextManifestEntry
+.next_entry:
+    jr .loop
+
+.page_done:
+    ld a, (queue_page_start)
+    or a
+    ret nz
+    ld a, 1                     ; nothing visible: keep the readout sane
+    ld (queue_page_start), a
+    ld (queue_page_end), a
+    ret
+
+; Return the first variable-length BRXQ record for queue_top_line's page.
+QueueLoadPagePointer:
+    ld a, (queue_top_line)
+    ld c, 0
+.page:
+    cp QUEUE_VISIBLE_FILES
+    jr c, .index
+    sub QUEUE_VISIBLE_FILES
+    inc c
+    jr .page
+.index:
+    ld a, c
+    cp QUEUE_MAX_PAGES
+    jr nc, .fallback
+    add a, a
+    ld e, a
+    ld d, 0
+    ld hl, queue_page_ptrs
+    add hl, de
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    ld a, d
+    or e
+    jr z, .fallback
+    ex de, hl
+    ret
+.fallback:
+    ld hl, queue_buf + QUEUE_MANIFEST_HEADER_BYTES
+    ret
+
+QueueVisibleRowForIndex:
+    call QueueLineForIndex
+    jp QueueRowForLineVisible
+
+; Draw the selected file name from its BRXQ v3 path.
+QueueDrawEntryName:
+    ld hl, (entry_name_ptr)
     ld a, (entry_name_len)
+    ld b, a
+    jp QueueDrawLeafIndented
+
+; HL = full path bytes, B = length. Draw the leaf aligned with the first
+; character of its directory header. The box connector and file-state circle
+; already distinguish their types, so no extra child column is needed.
+QueueDrawLeafIndented:
+    call QueuePathLeafDepth
+QueueDrawLeafAtDepth:
+    ld a, c
+    cp 4
+    jr c, .qdli_depth_ok
+    ld a, 3
+.qdli_depth_ok:
+    or a
+    jr z, .qdli_parent_depth
+    dec a                       ; separators -> parent header depth
+.qdli_parent_depth:
+    ld c, a                     ; bounded indentation
+    add a, QUEUE_NAME_COL
+    ld (font64_col), a
+    ld a, QUEUE_NAME_MAX
+    sub c
+    ld (elide_max), a
+    ld a, b
+    call QueueDrawMiddleName
+    jp QueueResetElideMax
+
+; HL = bytes, A = length. Draw at most (elide_max) chars. Long names keep a
+; balanced prefix and suffix around "...", so both identity and extension
+; remain visible (for example "Dustin con...largo.tap").
+QueueDrawMiddleName:
+    ld c, a                     ; C = full length
+    ld a, (elide_max)
+    cp c
+    jr nc, .qdmn_whole
+    sub 3                       ; visible name bytes around "..."
+    ld b, a
+    srl a                       ; floor half = tail length
+    ld e, a
+    ld a, c
+    sub e                       ; offset of the tail from the name start
+    ld c, e                     ; preserve tail length across both draws
+    ld e, a
+    ld d, 0
+    push hl
+    add hl, de
+    ex (sp), hl                 ; HL=start; stack=tail pointer
+    ld a, b
+    sub c                       ; ceil half = prefix length
+    ld b, a
+    call putStr64Max
+    ld hl, msg_ellipsis
+    call putStr64
+    pop hl
+    ld b, c
+    jp putStr64Max
+.qdmn_whole:
+    ld b, c
+    jp putStr64Max
+
+; HL = bytes, A = length. Draw at most (elide_max) chars, keeping the tail: a
+; long path shows '~' plus its last whole components, so the part that
+; identifies it is never the part that gets cut. Used by the destination line.
+QueueDrawElidedName:
+    ld c, a                     ; C = length
+    ld a, (elide_max)
+    cp c
+    jr nc, .qden_whole
+    dec a
+    ld b, a                     ; B = chars kept after the '~'
+    ld a, c
+    sub b                       ; bytes to drop from the head
     ld e, a
     ld d, 0
     add hl, de
-    jr .loop
-
-QueueVisibleRowForIndex:
+    push hl
+.qden_sep:
+    ld a, (hl)
+    cp '/'
+    jr z, .qden_snapped
+    inc hl
+    djnz .qden_sep
+    pop hl                      ; no separator in the tail: draw it raw
+    ld a, (elide_max)
+    dec a
     ld b, a
-    ld a, (queue_page_start)
-    ld c, a
-    ld a, b
-    sub c
-    ret c
-    cp QUEUE_VISIBLE_FILES
-    jr nc, .not_visible
-    add a, QUEUE_FIRST_ROW
+    jr .qden_tail
+.qden_snapped:
+    pop de                      ; discard the un-snapped tail; B is bytes left
+.qden_tail:
+    push hl
+    ld a, '~'
+    call putChar64              ; unlike putStr64, preserves the exact B bound
+    pop hl
+    jp putStr64Max
+.qden_whole:
+    ld b, c
+    jp putStr64Max
+
+; Draw the directory header for the current entry when its directory differs
+; from the previous one. Reads entry_name_ptr / entry_name_len / entry_idx.
+QueueMaybeDrawDirHeader:
+    ld hl, (entry_name_ptr)
+    ld a, (entry_name_len)
+    ld b, a
+    call QueueDirLen
+    call QueueSameDirAsPrev
+    ret z
+    call QueueRememberDir
+    ld a, c
+    ld (entry_dir_len), a
     or a
-    ret
-.not_visible:
-    scf
-    ret
+    ret z                       ; root-level files carry no header
+    ld a, (entry_idx)
+    call QueueLineForIndex
+    dec a                       ; the header owns the line above the file
+    call QueueRowForLineVisible
+    ret c
+    cp QUEUE_FIRST_ROW + QUEUE_VISIBLE_FILES - 1
+    jr nz, .qmdh_row_ready
+    push af
+    ld a, 1
+    ld (queue_last_row_drawn), a
+    pop af
+.qmdh_row_ready:
+    push af
+    ld c, ATTR_DIR_HEADER
+    call QueueClearRow
+    pop af
+    ld (font64_y), a
+    ld hl, (entry_name_ptr)
+    ld a, (entry_dir_len)
+    dec a                       ; drop the trailing '/'
+    ld b, a
+    call QueuePathLeafDepth
+    ld a, c
+    cp 3
+    jr c, .qmdh_depth_ok
+    ld a, 2                     ; cap visible indentation at three levels
+.qmdh_depth_ok:
+    push af                      ; preserve bounded depth while drawing the corner
+    ld c, a
+    add a, QUEUE_NAME_COL - 1   ; name begins at QUEUE_NAME_COL after corner
+    ld (font64_col), a
+    push hl                     ; putChar64 uses HL for font64_col
+    ld a, TREE_CORNER_CHAR
+    call putChar64
+    pop hl
+    pop af
+    ld c, a
+    ld a, QUEUE_NAME_MAX
+    sub c
+    ld (elide_max), a
+    ld a, b
+    call QueueDrawMiddleName
+    jp QueueResetElideMax
 
 QueueDrawManifestEntry:
     call QueueAttrForEntry
     ld c, a
     ld a, (entry_row)
+    cp QUEUE_FIRST_ROW + QUEUE_VISIBLE_FILES - 1
+    jr nz, .entry_row_ready
+    push af
+    ld a, 1
+    ld (queue_last_row_drawn), a
+    pop af
+.entry_row_ready:
     call QueueClearRow
     ld a, (entry_row)
     ld (font64_y), a
     xor a
     ld (font64_col), a
     ld a, (entry_idx)
-    call DrawByte2_64
+    call DrawGlobalIndex3
     ; Active marker/minibar are painted by QueueDrawCurrentFile after a page redraw.
-    ld a, 4
-    ld (font64_col), a
-    ld hl, (entry_name_ptr)
-    ld a, (entry_name_len)
-    cp QUEUE_NAME_MAX + 1
-    jr c, .name_len_ok
-    ld a, QUEUE_NAME_MAX
-.name_len_ok:
-    ld b, a
-    call putStr64Max
+    call QueueDrawEntryName
     ld a, QUEUE_SIZE_COL
     ld (font64_col), a
     ld hl, (entry_size_ptr)
@@ -1355,8 +2247,9 @@ QueueAttrForEntry:
     ret
 
 QueueRowForIndex:
+    call QueueLineForIndex
     ld b, a
-    ld a, (queue_page_start)
+    ld a, (queue_top_line)
     ld c, a
     ld a, b
     sub c
@@ -1397,7 +2290,7 @@ QueueClearRange:
     inc d
     jr .loop
 
-; Per-file PROGRESS minibar: 11 ULA cells, two 3x6 bars per cell.
+; Per-file PROGRESS minibar: 9 ULA cells, two 3x6 bars per cell.
 ; Pending cells are dark blue, completed cells bright green, and the next
 ; cell is a two-bar bright-yellow head. Pixels never mix colors in one cell.
 QueueDrawMiniBar:
@@ -1406,13 +2299,14 @@ QueueDrawMiniBar:
     ret z
     call QueueRowForIndex
     ld (qmb_row), a
+QueueDrawMiniBarCached:
     call QueueCalcMiniBlocks
     ld hl, queue_last_mini_blocks
     ld c, (hl)
     cp c
     ret z
 
-    ld b, a                      ; completed cells, 0..11
+    ld b, a                      ; completed cells, 0..9
     ld (hl), a
     ld a, c
     cp 255
@@ -1463,7 +2357,7 @@ QueueDrawMiniBarPatternAtRow:
     inc h
     ret
 
-; A=row, B=completed cells (0..11). One pass avoids transient recoloring.
+; A=row, B=completed cells (0..9). One pass avoids transient recoloring.
 QueuePaintMiniBarAttrs:
     push bc
     push de
@@ -1498,7 +2392,7 @@ QueuePaintMiniBarAttrs:
 
 QueueCalcMiniBlocks:
     call LoadFileProgressIntoCalc
-    ; If done >= total, remove the head and leave all 11 cells green.
+    ; If done >= total, remove the head and leave all 9 cells green.
     ld hl, (calc_done_hi)
     ld de, (calc_total_hi)
     or a
@@ -1514,13 +2408,13 @@ QueueCalcMiniBlocks:
     ld a, QUEUE_MINIBAR_MAX_BLOCKS
     ret
 .norm:
-    ; 65535/11 = 5957: shift until done*11 fits in 16 bits.
+    ; 65535/9 = 7281: shift until done*9 fits in 16 bits.
     ld hl, (calc_total_hi)
     ld a, h
     or l
     jr nz, .shift
     ld hl, (calc_total_lo)
-    ld de, 5958
+    ld de, 7282
     or a
     sbc hl, de
     jr c, .calc
@@ -1535,7 +2429,7 @@ QueueCalcMiniBlocks:
     ld a, b
     or c
     ret z
-    ; blocks = done * 11 / total.
+    ; blocks = done * 9 / total.
     ld hl, (calc_done_lo)
     push bc
     ld d, h
@@ -1544,8 +2438,6 @@ QueueCalcMiniBlocks:
     add hl, hl                  ; *4
     add hl, hl                  ; *8
     add hl, de                  ; *9
-    add hl, de                  ; *10
-    add hl, de                  ; *11
     pop bc
     call Div16
     ld a, l
@@ -1584,28 +2476,84 @@ QueueClearCrcAtRow:
 
 DrawByte_64:
     cp 10
-    jr nc, DrawByte2_64
+    jp nc, DrawByte2_64
     add a, '0'
     jp putChar64
 
-DrawWord3_64:
-    ld bc, 100
-    call Div16
+; Increment a persistent little-endian u16 counter at HL.
+OperationIncWord:
+    inc (hl)
+    ret nz
+    inc hl
+    inc (hl)
+    ret
+
+; A=wire-local 1-based file index. Draw operation-global DDD without changing
+; any local queue navigation or manifest lookup state.
+DrawGlobalIndex3:
+    ld e, a
+    ld d, 0
+    ld hl, (queue_buf + 28)
+    add hl, de
+    jp DrawWord3_64
+
+; Footer-only compact global index. Rows keep their fixed three-column form,
+; while ranges below 100 remain the original XX-XX/XX presentation.
+DrawGlobalIndexCompact:
+    ld e, a
+    ld d, 0
+    ld hl, (queue_buf + 28)
+    add hl, de
+
+DrawWord2Or3_64:
     ld a, h
-    or l
-    jr z, .under100
+    or a
+    jr nz, DrawWord3_64
     ld a, l
-    add a, '0'
-    call putChar64
-    ex de, hl
-    ld a, l
-    jr DrawByte2_64
-.under100:
-    push de
+    cp 100
+    jr nc, DrawWord3_64
+    jp DrawByte2_64
+
+; HL=0..999. Keep three columns: " 00".." 99", then "100".."999".
+DrawWord3_64:
+    ld b, 0
+    ld de, 100
+.hundreds_loop:
+    or a
+    sbc hl, de
+    jr c, .hundreds_done
+    inc b
+    jr .hundreds_loop
+.hundreds_done:
+    add hl, de
+    ld a, b
+    or a
+    jr nz, .hundreds
     ld a, ' '
+    jr .draw_hundreds
+.hundreds:
+    add a, '0'
+.draw_hundreds:
+    push hl
     call putChar64
-    pop de
-    ex de, hl
+    pop hl
+    ld a, l
+    jp DrawByte2_64
+
+; HL=directory count. Values <1000 stay compact; larger values use the sentinel.
+DrawWord3Plus64:
+    ld de, 1000
+    or a
+    sbc hl, de
+    jr nc, .saturated
+    add hl, de
+    jp DrawWord2Or3_64
+.saturated:
+    ld hl, msg_999_plus
+    jp putStr64
+
+; HL=0..99. Right-align compact decimal text in one static two-column field.
+DrawWordRight2_64:
     ld a, l
     cp 10
     jr nc, DrawByte2_64
@@ -1613,23 +2561,6 @@ DrawWord3_64:
     ld a, ' '
     call putChar64
     pop af
-    jr DrawByte_64
-
-DrawWordCompact64:
-    ld bc, 100
-    call Div16
-    ld a, h
-    or l
-    jr z, .under100
-    ld a, l
-    add a, '0'
-    call putChar64
-    ex de, hl
-    ld a, l
-    jp DrawByte2_64
-.under100:
-    ex de, hl
-    ld a, l
     jp DrawByte_64
 
 DrawByte2_64:
@@ -1669,28 +2600,34 @@ font64_packed:
     db #62,#55,#67,#66,#55,#55,#62,#06,#88,#66,#07,#66,#66,#02,#66,#62
     db #07,#67,#55,#04,#64,#11,#04,#55,#55,#04,#52,#17,#28,#22,#21,#06
     db #66,#68,#06,#66,#62,#06,#88,#82,#06,#26,#66,#06,#64,#17,#08,#12
-    db #58,#42,#52,#24,#22,#22,#22,#00,#66,#00,#36,#00,#00,#88,#88,#88
-
+    ; Private UI glyph: code 127 = lower-left corner.
+    db #58,#42,#52,#24,#78,#99,#90,#00,#66,#00,#36,#00,#00,#55,#58,#00
 msg_listening_on: db "IP:", 0
 msg_destination: db "  > ", 0
-msg_tilde: db "~", 0
+; Intentional adjacency: the continuation status renders "CRC fail - next...".
+msg_status_crc_cont: db "CRC fail - next"
+msg_ellipsis: db "...", 0
 msg_credit: db "(c) M.I. MONGE 2026", 0
 msg_queue_header:
-    db "NO  FILENAME                PROGRESS                SIZE    CRC", 0
-msg_files: db "FILES ", 0
+    db "NO    NAME                      PROGRESS            SIZE    CRC", 0
+msg_footer_files: db "FILES ", 0
 msg_files_unknown: db "--/--", 0
-msg_completion_files = msg_files
+msg_completion_files = msg_footer_files
+msg_completion_dirs: db " DIR ", 0
 msg_completion_fail: db " ERR ", 0
 msg_completion_size: db "SIZE ", 0
 msg_completion_time: db "TIME ", 0
 msg_completion_time_max: db "99:59:59", 0
 msg_completion_avg: db "AVG ", 0
 msg_completion_speed_unit: db " KB/s", 0
-msg_total_size: db "TOTAL SIZE: ", 0
-msg_speed_label: db "Vel:", 0
-msg_speed_unit: db "KB/s", 0
-msg_eta_unknown: db "--:--", 0
-msg_eta_label: db "ETA:", 0
+msg_999_plus: db "999+", 0
+msg_footer_size = msg_completion_size
+msg_speed_label: db "VEL ", 0
+msg_speed_unit = msg_completion_speed_unit + 1
+msg_speed_unknown: db "--", 0
+msg_speed_subone: db "<1", 0
+msg_eta_unknown: db "--:--:--", 0
+msg_eta_label: db "ETA ", 0
 msg_crc_pending = msg_files_unknown + 3
 msg_crc_ok_short: db "OK", 0
 msg_crc_fail_short: db "FAIL", 0

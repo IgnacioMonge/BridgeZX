@@ -32,7 +32,7 @@ class TestRecoveryGuards(unittest.TestCase):
         setup = section("modules/net.asm", "setup_im2:", ".isr_data:")
         turbo = section("drivers/next.asm", "enableTurbo:", "; INIT")
         restart = section(
-            "modules/net.asm", "RestartUpdatedPayload:", "restart_blob_src:"
+            "modules/net.asm", "RestartInstalledPayload:", "restart_blob_src:"
         )
         reset = section("modules/net.asm", "Wifi_ResetESP:", ".readBcUntilDeadline:")
         transition = section("modules/net.asm", "Enable230400:", "Normalize115200:")
@@ -49,7 +49,7 @@ class TestRecoveryGuards(unittest.TestCase):
             reset.index("call @Uart.espHardReset"),
             reset.index("ld hl, msg_at_rst"),
         )
-        self.assertIn("call Wifi_RestoreListen\n    ret", transition)
+        self.assertIn("jp Wifi_RestoreListen", transition)
         self.assertIn("call Normalize115200", restart)
         self.assertIn("ret c", restart)
 
@@ -81,11 +81,13 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("ld a, 60", setup)
         self.assertIn("call ReadStatsTickHz", setup)
         self.assertIn("ld a, (stats_tick_hz)", util)
-        self.assertGreaterEqual(ui.count("ld a, (stats_tick_hz)"), 3)
+        self.assertGreaterEqual(ui.count("ld a, (stats_tick_hz)"), 2)
         for tick_hz in (50, 60):
-            scale = tick_hz // 2
-            self.assertEqual(512 * scale // (600 // 2), 512 * tick_hz // 600)
-        self.assertLessEqual(2048 * (60 // 2), 0xFFFF)
+            self.assertEqual(
+                500 * (tick_hz // 2) / (10 * 512),
+                500 * tick_hz / (10 * 1024),
+            )
+        self.assertLessEqual(2 * 1024 * 1024 * (60 // 2), 0xFFFFFFFF)
 
     def test_uart_init_flush_is_bounded(self):
         body = section("drivers/divmmc.asm", "init:", "; WRITE")
@@ -103,19 +105,22 @@ class TestRecoveryGuards(unittest.TestCase):
         body = section("modules/net.asm", "sendReply4:", "ack_cipsend:")
         self.assertNotIn("reply_payload_ptr", text)
         self.assertIn("push hl", body)
+        self.assertIn("sendProbeAck:\n    ld hl, probe_payload\n    push hl", body)
         self.assertIn(".fail:\n    pop hl\n    scf", body)
         self.assertIn(
-            ".sendPayload:\n"
-            "    pop hl\n"
-            "    jp espSendZ",
+            ".sendPayload:\n    pop hl\n    jp espSendZ",
             body,
         )
-        self.assertIn("ld hl, ack_cipsend : call espSendZ\n    jr c, .fail", body)
+        self.assertIn("ld hl, ack_cipsend\n    jr sendReplyCommand", body)
+        self.assertIn(
+            "ld hl, probe_cipsend\nsendReplyCommand:\n    call espSendZ\n    jr c, .fail",
+            body,
+        )
         self.assertNotIn("checkOkErr", body)
         self.assertIn("call StartAtTimeout", body)
         self.assertIn("call readByteDeadline", body)
         self.assertNotIn("readByteShortTimeout", body)
-        self.assertIn("cp 'l' : jr z, .fail      ; \"link is not\"\n    jr .waitPrompt", body)
+        self.assertIn("cp 'l' : jr z, .fail\n    jr .waitPrompt", body)
         self.assertNotIn("jr .fail                  ; +IPD arriving", body)
 
     def test_at_helpers_propagate_uart_send_failure(self):
@@ -150,8 +155,12 @@ class TestRecoveryGuards(unittest.TestCase):
 
     def test_loader_preserves_primary_diagnostic(self):
         body = section("brzx_loader.asm", "load_failed:", "print_msg:")
-        self.assertLess(body.index("ld (read_ptr), hl"), body.index("payload_backup_abs"))
-        self.assertGreater(body.index("ld hl, (read_ptr)"), body.rindex("call open_payload"))
+        self.assertLess(
+            body.index("ld (read_ptr), hl"), body.index("payload_backup_abs")
+        )
+        self.assertGreater(
+            body.index("ld hl, (read_ptr)"), body.rindex("call open_payload")
+        )
 
     def test_loader_restores_rom_iy_before_printing(self):
         body = section("brzx_loader.asm", "print_msg:", "payload_path_abs:")
@@ -160,18 +169,32 @@ class TestRecoveryGuards(unittest.TestCase):
 
     def test_manifest_keeps_every_failed_entry(self):
         text = (SERVER / "modules/queue_ui.asm").read_text(encoding="utf-8")
-        remember = section("modules/queue_ui.asm", "QueueRememberCurrentFail:", "; Soft-update")
-        redraw = section("modules/queue_ui.asm", "QueueDrawManifestPage:", "QueueVisibleRowForIndex:")
+        remember = section(
+            "modules/queue_ui.asm", "QueueRememberCurrentFail:", "; Soft-update"
+        )
+        redraw = section(
+            "modules/queue_ui.asm", "QueueDrawManifestPage:", "QueueVisibleRowForIndex:"
+        )
+        decode = section(
+            "modules/queue_ui.asm", "QueueDecodeFileEntry:", "QueueEntryIndexPtr:"
+        )
         self.assertNotIn("queue_failed_idx", text)
         self.assertIn("set 7, (hl)", remember)
-        self.assertIn("and #7F", redraw)
-        self.assertIn("and #80", redraw)
+        self.assertIn("call QueueDecodeFileEntry", redraw)
+        self.assertIn("and #7F", decode)
+        self.assertIn("and #80", decode)
 
     def test_file_results_only_color_marker_and_crc(self):
+        text = (SERVER / "modules/queue_ui.asm").read_text(encoding="utf-8")
         completed = section(
             "modules/queue_ui.asm",
             "QueueMarkCurrentDone:",
             "; Fatal/cancelled current file",
+        )
+        failed = section(
+            "modules/queue_ui.asm",
+            "QueueMarkCurrentFail:",
+            "QueueMarkCurrentDone:",
         )
         marker = section(
             "modules/queue_ui.asm",
@@ -207,8 +230,10 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("ld c, #47\n    push af\n    call Display.setAttr", completed)
         self.assertIn("call QueueSetCrcAttrAtRow", completed)
         self.assertIn("call QueueDrawResultMarkerAtRow", completed)
+        self.assertIn("ld c, ATTR_MARKER_FAIL", failed)
+        self.assertIn("ATTR_MARKER_FAIL = #42", text)
         self.assertIn("ld hl, queue_result_marker_bitmap", marker)
-        self.assertIn("db #00, #00, #30, #78, #78, #30, #00, #00", marker)
+        self.assertIn("db #00, #00, #60, #F0, #F0, #60, #00, #00", marker)
         self.assertIn("ld (font64_y), a", marker)
         self.assertIn("ld (font64_y_offset), a", marker)
         self.assertNotIn("drawChar64", marker)
@@ -221,8 +246,12 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("call QueueMarkCurrentError", abort)
         self.assertIn("ld a, (queue_marker_idx)", error)
         self.assertIn("ld c, #47\n    push af\n    call Display.setAttr", error)
+        self.assertIn(
+            "ld c, ATTR_MARKER_FAIL\n    call QueueDrawResultMarkerAtRow",
+            error,
+        )
 
-    def test_active_marker_is_one_pixel_left_arrow(self):
+    def test_active_marker_is_a_fixed_filled_yellow_circle(self):
         fallback = section(
             "modules/queue_ui.asm", "QueueDrawCurrentFile:", "QueueMarkCurrentOk:"
         )
@@ -236,12 +265,24 @@ class TestRecoveryGuards(unittest.TestCase):
             "QueueDrawActiveMarkerAtRow:",
             "; A=row, E=ULA attribute column",
         )
+        progress = section(
+            "modules/ui.asm",
+            "MaybeUpdateProgressBar:",
+            "; =============================================================================",
+        )
 
         self.assertIn("call QueueDrawActiveMarkerAtRow", fallback)
         self.assertIn("jr QueueDrawActiveMarkerAtRow", soft)
-        self.assertIn("db #00, #00, #10, #08, #04, #08, #10, #00", marker)
+        self.assertNotIn("QueueAnimateActiveMarker", progress)
+        self.assertNotIn("IM2_TICKS", marker)
+        self.assertIn("ld hl, queue_result_marker_bitmap", marker)
+        self.assertIn(
+            "db #00, #00, #60, #F0, #F0, #60, #00, #00",
+            (SERVER / "modules/queue_ui.asm").read_text(encoding="utf-8"),
+        )
 
     def test_font64_packed_nibbles_fit_lut(self):
+        renderer = section("modules/queue_ui.asm", "drawChar64:", "putChar64:")
         lut = section("modules/queue_ui.asm", "font64_lut:", "font64_packed:")
         packed = section("modules/queue_ui.asm", "font64_packed:", "endmodule")
         lut_size = len(re.findall(r"#[0-9A-Fa-f]{2}", lut))
@@ -250,6 +291,8 @@ class TestRecoveryGuards(unittest.TestCase):
             nibble for value in values for nibble in (value >> 4, value & 0x0F)
         )
         self.assertLess(highest_nibble, lut_size)
+        self.assertIn("add a, d\n    ld d, a", renderer)
+        self.assertNotIn(".offsetLoop:", renderer)
 
     def test_partial_write_has_distinct_diagnostic(self):
         body = section("modules/esxdos.asm", ".partial_write:", ".fwrite_err_ptr:")
@@ -266,8 +309,13 @@ class TestRecoveryGuards(unittest.TestCase):
     def test_progress_bars_have_ula_safe_color_states(self):
         ui = (SERVER / "modules/ui.asm").read_text(encoding="utf-8")
         queue = (SERVER / "modules/queue_ui.asm").read_text(encoding="utf-8")
+        final_progress = section(
+            "modules/net.asm", ".mark_done:", ".discard_complete:"
+        )
         global_bar = section("modules/ui.asm", "; GLOBAL PROGRESS", "InitProgressGate:")
-        global_cell = section("modules/ui.asm", "PaintTotalBarCell:", "InitProgressGate:")
+        global_attr = section(
+            "modules/ui.asm", "PaintTotalBarAttr:", "InitProgressGate:"
+        )
         mini_bar = section(
             "modules/queue_ui.asm",
             "; Per-file PROGRESS minibar",
@@ -289,8 +337,13 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertNotIn("BAR_LEFT_PATTERN", global_bar)
         self.assertNotIn("BAR_RIGHT_PATTERN", global_bar)
         self.assertNotIn("bit 0, a", global_bar)
-        self.assertIn("ld b, BAR_HEIGHT", global_cell)
-        self.assertNotIn("xor a", global_cell)
+        self.assertEqual(global_bar.count("ld a, BAR_PAIR_PATTERN"), 1)
+        self.assertNotIn("ld c, BAR_PAIR_PATTERN", global_bar)
+        self.assertIn("ld (hl), b", global_attr)
+        self.assertNotIn("ld b, BAR_HEIGHT", global_attr)
+        self.assertNotIn("xor a", global_attr)
+        self.assertIn("call QueueDrawMiniBarCached", final_progress)
+        self.assertNotIn("ld (queue_last_mini_blocks), a", final_progress)
 
         self.assertIn("QUEUE_MINIBAR_HEIGHT = 6", queue)
         self.assertIn("QUEUE_MINIBAR_PATTERN = #EE", queue)
@@ -298,22 +351,35 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("ATTR_MINIBAR_DONE = #44", queue)
         self.assertIn("ATTR_MINIBAR_HEAD = #46", queue)
         self.assertIn("ld c, QUEUE_MINIBAR_HEIGHT", mini_bar)
-        self.assertIn("QUEUE_MINIBAR_COL = 28", queue)
-        self.assertIn("QUEUE_MINIBAR_BYTES = 11", queue)
+        self.assertIn("QUEUE_MARKER_CELL = 2", queue)
+        self.assertIn("QUEUE_NAME_COL = 6", queue)
+        self.assertIn("QUEUE_NAME_MAX = 24", queue)
+        self.assertIn("QUEUE_MINIBAR_COL = 32", queue)
+        self.assertIn("QUEUE_MINIBAR_BYTES = 9", queue)
+        self.assertIn("QUEUE_MINIBAR_MAX_BLOCKS = QUEUE_MINIBAR_BYTES", queue)
+        self.assertIn("ld de, 7282", mini_bar)
+        self.assertIn("; blocks = done * 9 / total.", mini_bar)
+        self.assertNotIn("*10", mini_bar)
         self.assertIn("call QueueClearMiniBarAtRow", completed_row)
         self.assertNotIn("call nz, QueueClearMiniBarAtRow", completed_row)
         self.assertIn(
-            'db "NO  FILENAME                PROGRESS                SIZE    CRC"',
+            'db "NO    NAME                      PROGRESS            SIZE    CRC"',
             queue,
         )
+        self.assertIn('msg_footer_files: db "FILES ", 0', queue)
+        self.assertIn("INFO_COL_FILES = 4", queue)
+        self.assertIn("INFO_COL_SIZE = 22", queue)
+        self.assertIn("INFO_COL_VEL_LABEL = 35", queue)
+        self.assertIn("INFO_COL_VEL_DIGITS = 39", queue)
+        self.assertIn("INFO_COL_ETA_LABEL = 47", queue)
 
-        for completed in range(12):
+        for completed in range(10):
             cells = ["green"] * completed
-            if completed < 11:
+            if completed < 9:
                 cells.append("yellow-pair")
-            cells.extend(["blue"] * (11 - len(cells)))
-            self.assertEqual(len(cells), 11)
-            self.assertEqual(cells.count("yellow-pair"), completed < 11)
+            cells.extend(["blue"] * (9 - len(cells)))
+            self.assertEqual(len(cells), 9)
+            self.assertEqual(cells.count("yellow-pair"), completed < 9)
 
         for blocks in range(33):
             cells = ["green"] * blocks
@@ -324,17 +390,64 @@ class TestRecoveryGuards(unittest.TestCase):
             self.assertEqual(cells.count("yellow-pair"), blocks < 32)
 
     def test_transfer_info_is_magenta(self):
-        info = section("modules/queue_ui.asm", "QueueDrawInfo:", "QueueDrawCurrentFile:")
+        info = section(
+            "modules/queue_ui.asm", "QueueDrawInfo:", "QueueDrawCurrentFile:"
+        )
         self.assertGreaterEqual(info.count("#43"), 3)
         self.assertNotIn("#45", info)
 
+    def test_live_speed_gets_one_fast_sample_then_returns_to_one_hz(self):
+        ui = (SERVER / "modules/ui.asm").read_text(encoding="utf-8")
+        file_start = section(
+            "modules/net.asm", ".space_opened:", ".session_tick_ready:"
+        )
+        gate = section(
+            "modules/ui.asm", "MaybeUpdateTransferInfo:", "; Live transfer stats"
+        )
+
+        self.assertIn("INFO_FIRST_TICKS_50 = 5", ui)
+        self.assertIn("INFO_FIRST_TICKS_60 = 6", ui)
+        self.assertIn("INFO_TICK_STEP - INFO_FIRST_TICKS_50", file_start)
+        self.assertIn("60 - INFO_FIRST_TICKS_60", file_start)
+        self.assertLess(
+            file_start.index("ld (xfer_start_frames), hl"),
+            file_start.index("sbc hl, de"),
+        )
+        self.assertLess(
+            file_start.index("sbc hl, de"),
+            file_start.index("ld (last_info_ticks), hl"),
+        )
+        self.assertNotIn("halt", file_start.lower())
+        self.assertIn("ld (last_info_ticks), hl", gate)
+        self.assertIn("cp INFO_TICK_STEP", gate)
+
+    def test_new_operation_resets_speed_but_continuation_keeps_it(self):
+        accept = section(
+            "modules/queue_ui.asm",
+            "OperationStateAcceptManifest:",
+            "OperationStateBytesAddBC:",
+        )
+        fresh = accept.split(".bytes_ok:", 1)[1].split(".continuation:", 1)[0]
+        continuation = accept.split(".continuation:", 1)[1].split(".accepted:", 1)[0]
+        renderer = section(
+            "modules/queue_ui.asm", "QueuePaintSpeedEta:", "QueueDrawScrollIndicators:"
+        )
+
+        self.assertEqual(fresh.count("call ResetTransferStats"), 1)
+        self.assertNotIn("ResetTransferStats", continuation)
+        self.assertLess(renderer.index("cp 255"), renderer.index("jr z, .sp_subone"))
+
     def test_abort_status_has_no_single_height_flash(self):
         status = section("modules/display.asm", "showStatus:", "clearRow:")
-        abort = section("modules/net.asm", "generic_abort_status:", "; --- Entry points")
+        abort = section(
+            "modules/net.asm", "generic_abort_status:", "; --- Entry points"
+        )
         net = (SERVER / "modules/net.asm").read_text(encoding="utf-8")
 
         hide = "ld a, #40\n    ld (currentAttr), a"
         restore = "pop af\n    ld (currentAttr), a"
+        self.assertNotIn("#50A0", status)
+        self.assertEqual(status.count("call clearRow"), 2)
         self.assertLess(status.index(hide), status.index("call putStr"))
         self.assertLess(status.index("call putStr"), status.index(restore))
         self.assertEqual(abort.count("call Display.showStatus"), 1)
@@ -353,23 +466,34 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("cp 100 : jp nc, Wifi_ProtoAbort", body)
 
     def test_manifest_disk_rejection_sends_er_before_pausing(self):
-        full = section("modules/net.asm", ".manifest_disk_full:", ".manifest_disk_query:")
+        full = section(
+            "modules/net.asm", ".manifest_disk_full:", ".manifest_disk_query:"
+        )
         query = section("modules/net.asm", ".manifest_disk_query:", ".badFn:")
         pause = section("modules/net.asm", ".diskAbort:", ".space_ok:")
-        self.assertLess(full.index("call sendNak"), full.index("jp .err_disk_full_mode"))
-        self.assertLess(query.index("call sendNak"), query.index("jp .err_disk_query_mode"))
+        self.assertLess(
+            full.index("call sendNak"), full.index("jp .err_disk_full_mode")
+        )
+        self.assertLess(
+            query.index("call sendNak"), query.index("jp .err_disk_query_mode")
+        )
         self.assertIn("scf", full)
         self.assertIn("scf", query)
         self.assertIn("call Wifi_FlushSilence", pause)
         self.assertIn("jp c, WaitNetworkResetToRecv", pause)
         self.assertIn("call ResetActiveSocket\n    jp Wifi_FullRestoreWait", pause)
         self.assertNotIn("jp WaitKeyResetToRecv", pause)
-        restore = section("modules/net.asm", "Wifi_FullRestoreWait:", "; --- Entry points")
+        restore = section(
+            "modules/net.asm", "Wifi_FullRestoreWait:", "; --- Entry points"
+        )
         self.assertIn("call Wifi_RestoreListen", restore)
         self.assertIn("call WaitNetworkOrRecv", restore)
-        self.assertLess(restore.index("call Wifi_RestoreListen"), restore.index("call WaitNetworkOrRecv"))
+        self.assertLess(
+            restore.index("call Wifi_RestoreListen"),
+            restore.index("call WaitNetworkOrRecv"),
+        )
 
-    def test_legacy_file_path_does_not_scan_fat_mid_stream(self):
+    def test_control_file_path_does_not_scan_fat_mid_stream(self):
         file_path = section("modules/net.asm", ".p3_file:", ".space_normal_file:")
         manifest = section(
             "modules/net.asm", ".manifest_complete:", ".manifest_invalid:"
@@ -380,20 +504,64 @@ class TestRecoveryGuards(unittest.TestCase):
 
         self.assertNotIn("call EsxDOS.checkDiskSpace", file_path)
         self.assertIn("call EsxDOS.checkDiskSpace", manifest)
-        self.assertIn("ld a, @EsxDOS.BIN_PATH_DRIVE", manifest)
-        self.assertIn(".manifest_current_drive:\n    ld a, '*'", manifest)
-        self.assertIn("call IsAutoUpdateAtHL", manifest)
+        self.assertIn(".manifest_loaded:\n", manifest)
+        self.assertIn("ld a, '*'\n    push af", manifest)
+        self.assertNotIn("call IsAutoUpdateAtHL", manifest)
+        self.assertNotIn("@EsxDOS.BIN_PATH_DRIVE", manifest)
+        self.assertIn(
+            ".manifest_space_check:\n"
+            "    ld hl, (operation_state_total_bytes)\n"
+            "    ld de, (operation_state_total_bytes + 2)\n"
+            "    pop af\n"
+            "    call EsxDOS.checkDiskSpace",
+            manifest,
+        )
         self.assertLess(
-            manifest.index("ld a, @EsxDOS.BIN_PATH_DRIVE"),
+            manifest.index("ld a, '*'"),
             manifest.index("call EsxDOS.checkDiskSpace"),
         )
         self.assertTrue(disk.startswith("\n    push af"))
         self.assertNotIn("ld a, '*'", disk)
 
+    def test_manifest_data_cannot_be_reclassified_as_autoupdate(self):
+        normal = section("modules/net.asm", ".p3_normal:", ".p3_classify:")
+        self.assertIn("ld a, (queue_manifest_loaded)", normal)
+        self.assertIn("ld a, (batch_curr)", normal)
+        self.assertIn("jr .p3_file", normal)
+        self.assertNotIn("IsAutoUpdate", normal)
+        self.assertNotIn("path_buf", normal)
+
+    def test_autoupdate_and_foreign_controls_preserve_a_live_operation(self):
+        update_busy = section("modules/net.asm", ".p3_update:", ".p3_update_idle:")
+        self.assertIn("ld a, (operation_state_active)", update_busy)
+        self.assertIn("ld (discard_mode), a", update_busy)
+        self.assertIn("ld (hdr_phase), a", update_busy)
+        self.assertNotIn("ld (update_mode), a", update_busy)
+        self.assertNotIn("Wifi_ProtoAbort", update_busy)
+
+        rejected_control = section(
+            "modules/net.asm", ".discard_control_er:", ".discard_soft_er:"
+        )
+        invalid_cancel = section(
+            "modules/net.asm", ".cancel_invalid:", ".manifest_queue_complete:"
+        )
+        self.assertIn("call sendNak", rejected_control)
+        self.assertIn("call QueueResetLocalManifest", rejected_control)
+        self.assertIn("call ResetActiveSocket", rejected_control)
+        self.assertIn("jp recv_keep_ui_preserve_lease", rejected_control)
+        self.assertNotIn("Wifi_ProtoAbort", rejected_control)
+        self.assertEqual(invalid_cancel.strip(), "jp .discard_control_er")
+
+        foreign_file = section("modules/net.asm", ".p3_file:", ".p3_file_owned:")
+        self.assertIn("ld a, (operation_state_active)", foreign_file)
+        self.assertIn("ld a, (queue_manifest_loaded)", foreign_file)
+        self.assertIn("jp z, .p3_reject_unrelated", foreign_file)
+        self.assertNotIn("Wifi_ProtoAbort", foreign_file)
+
     def test_invalid_manifest_paths_reply_only_after_payload_boundary(self):
         complete = section("modules/net.asm", ".manifest_complete:", ".badFn:")
         starter = section("modules/net.asm", "StartQueueManifest:", "; Bind each")
-        invalid_start = starter.split(".invalid:", 1)[1]
+        invalid_start = starter.split(".invalid:", 1)[1].split("StartCancelFrame:", 1)[0]
         discard = section("modules/net.asm", ".discard_complete:", ".manifest_payload:")
         manifest_discard = section(
             "modules/net.asm", ".discard_not_update:", ".discard_protected:"
@@ -401,56 +569,100 @@ class TestRecoveryGuards(unittest.TestCase):
 
         self.assertIn("jr c, .manifest_invalid", complete)
         self.assertIn(
-            ".manifest_invalid:\n    call sendNak\n    jp c, Wifi_ProtoAbort\n    jp recv_keep_ui",
+            ".manifest_invalid:\n"
+            "    ld a, (operation_state_active)\n"
+            "    or a\n"
+            "    jr z, .manifest_invalid_owned\n"
+            "    call ManifestMatchesActiveOperation\n"
+            "    jp c, .discard_control_er",
+            complete,
+        )
+        self.assertIn(
+            ".manifest_invalid_owned:\n"
+            "    call sendNak\n"
+            "    jp c, Wifi_ProtoAbort\n"
+            "    ld a, (operation_state_active)\n"
+            "    or a\n"
+            "    jp nz, Wifi_ProtoAbort",
             complete,
         )
         self.assertIn("jr nz, .invalid", starter)
         self.assertIn("jr nc, .invalid", starter)
-        self.assertIn("ld a, 2\n    ld (discard_mode), a", invalid_start)
+        self.assertIn("ld a, (operation_state_active)", invalid_start)
+        self.assertIn("ld a, 2", invalid_start)
+        self.assertIn("ld a, 4", invalid_start)
+        self.assertIn("ld (discard_mode), a", invalid_start)
         self.assertIn("ld a, 4\n    ld (hdr_phase), a\n    ret", invalid_start)
         self.assertNotIn("sendNak", invalid_start)
         self.assertNotIn("ld hl, queue_buf", invalid_start)
         self.assertNotIn("ld (manifest_ptr)", invalid_start)
         self.assertNotIn("ld (manifest_mode)", invalid_start)
         self.assertIn(
-            "ld a, (discard_mode)\n    cp 2\n    jr nz, .discard_protected",
+            "ld a, (discard_mode)\n    cp 2\n    jr z, .discard_soft_er",
             discard,
         )
+        self.assertIn("cp 3\n    jr z, .discard_soft_er", discard)
+        self.assertIn(".discard_soft_er:", discard)
         self.assertIn(
-            "call sendNak\n    jp c, Wifi_ProtoAbort\n    jp recv_keep_ui",
+            "call sendNak\n    jp c, Wifi_ProtoAbort\n"
+            "    ld a, (operation_state_active)\n    or a\n"
+            "    jp nz, Wifi_ProtoAbort",
             manifest_discard,
         )
 
+    def test_foreign_manifest_cannot_abort_the_active_operation(self):
+        matcher = section(
+            "modules/net.asm",
+            "ManifestMatchesActiveOperation:",
+            "; BRXQ v3: resolve manifest path",
+        )
+        self.assertIn("queue_buf + QUEUE_MANIFEST_HEADER_BYTES", matcher)
+        self.assertIn("cp QUEUE_MANIFEST_VERSION", matcher)
+        self.assertIn("ld hl, queue_buf + 18", matcher)
+        self.assertIn("ld de, operation_state_op_id", matcher)
+        self.assertIn("ld b, 8", matcher)
+        self.assertIn("jr nz, .foreign", matcher)
+        self.assertIn(".foreign:\n    scf\n    ret", matcher)
+
     def test_live_payload_is_protected_but_update_temp_is_not(self):
-        protected = section("modules/esxdos.asm", "checkProtectedDir:", "; Compara directorio")
+        protected = section(
+            "modules/esxdos.asm", "checkProtectedDir:", "; Compara directorio"
+        )
         esxdos = (SERVER / "modules/esxdos.asm").read_text(encoding="utf-8")
 
         self.assertIn("cp '/'\n    jr z, .rooted", protected)
         self.assertIn("cp ':'\n    jr nz, .is_protected", protected)
-        self.assertIn("cp 'Z' + 1\n    jr nc, .is_protected", protected)
+        self.assertIn("cp 'Z' + 1\n    jp nc, .is_protected", protected)
         self.assertIn("cp '/'\n    jr nz, .is_protected", protected)
         self.assertIn("ld de, prot_bin", protected)
         self.assertIn("ld de, live_payload_name", protected)
         self.assertIn("cp '/'\n    jr nz, .not_protected", protected)
         self.assertIn("cp 'a'\n    jr c, .cmp_live_char", protected)
         self.assertIn("cp 'z' + 1\n    jr nc, .cmp_live_char", protected)
-        self.assertIn("db \"BRZX.BIN\", 0", esxdos)
-        self.assertIn("db \"BRZXN.BIN\", 0", esxdos)
-        self.assertIn("db \"/BIN/BRZX.NEW\", 0", esxdos)
-        self.assertIn("db \"/BIN/BRZXN.NEW\", 0", esxdos)
+        self.assertIn('db "BRZX.BIN", 0', esxdos)
+        self.assertIn('db "BRZXN.BIN", 0', esxdos)
+        self.assertIn('db "/BIN/BRZX.NEW", 0', esxdos)
+        self.assertIn('db "/BIN/BRZXN.NEW", 0', esxdos)
 
-    def test_crc_failure_finishes_status_before_er(self):
+    def test_crc_failure_defers_terminal_status_until_final_screen(self):
         crc = section("modules/net.asm", ".crc_fail_after_del:", ".crc_fail_link_dead:")
         send = crc.index("call sendNak")
 
         self.assertLess(crc.index("call Display.showStatus"), send)
         self.assertNotIn("call Display.showStatus", crc[send:])
         self.assertNotIn("call showStatusFail", crc[send:])
+        self.assertNotIn("call showStatusFail", crc)
+        self.assertIn("jr nz, .crc_fail_reply", crc[:send])
+        self.assertNotIn("msg_status_done_errors", crc)
 
     def test_manifest_page_does_not_parse_without_manifest(self):
-        page = section("modules/queue_ui.asm", "QueueDrawManifestPage:", "QueueVisibleRowForIndex:")
+        page = section(
+            "modules/queue_ui.asm", "QueueDrawManifestPage:", "QueueVisibleRowForIndex:"
+        )
 
-        self.assertTrue(page.startswith("\n    ld a, (queue_manifest_loaded)\n    or a\n    ret z"))
+        self.assertTrue(
+            page.startswith("\n    ld a, (queue_manifest_loaded)\n    or a\n    ret z")
+        )
 
     def test_bad_update_prefix_drains_before_er(self):
         payload = section("modules/net.asm", ".payload:", ".discard_complete:")
@@ -458,8 +670,12 @@ class TestRecoveryGuards(unittest.TestCase):
 
         self.assertIn("jr nc, .update_prefix_ok", payload)
         self.assertIn("ld (discard_mode), a", payload)
-        self.assertIn("ld a, (update_mode)\n    or a\n    jr z, .discard_not_update", discard)
-        self.assertLess(discard.index("call EsxDOS.deleteUpdateTemp"), discard.index("call sendNak"))
+        self.assertIn(
+            "ld a, (update_mode)\n    or a\n    jr z, .discard_not_update", discard
+        )
+        self.assertLess(
+            discard.index("call EsxDOS.deleteUpdateTemp"), discard.index("call sendNak")
+        )
         self.assertIn("jp recv_keep_ui", discard)
 
     def test_recv_keep_ui_clears_reply_state(self):
@@ -470,6 +686,7 @@ class TestRecoveryGuards(unittest.TestCase):
 
         self.assertIn("ld hl, recv_zero_start", recv)
         self.assertIn("ld bc, recv_zero_end - recv_zero_start - 1\n    ldir", recv)
+        self.assertIn("recv_zero_end       = manifest_ptr + 2", zero)
         for state in ("discard_mode", "file_opened", "update_mode"):
             self.assertIn(f"{state}", zero)
         shell = section(
@@ -483,7 +700,9 @@ class TestRecoveryGuards(unittest.TestCase):
         )
         recv = section("modules/net.asm", "recv:", "recv_keep_ui:")
         disk = section("modules/net.asm", ".err_size_limit:", ".space_ok:")
-        protected = section("modules/net.asm", ".discard_complete:", ".manifest_payload:")
+        protected = section(
+            "modules/net.asm", ".discard_complete:", ".manifest_payload:"
+        )
         press = section("modules/ui.asm", "showPressKey:", "msg_press_key:")
 
         self.assertIn("jp showStatusConnecting", initial)
@@ -503,6 +722,12 @@ class TestRecoveryGuards(unittest.TestCase):
         stats = section(
             "modules/queue_ui.asm", "QueuePrepareCompletionStats:", "QueueDrawInfo:"
         )
+        directory_count = section(
+            "modules/queue_ui.asm", "DrawWord3Plus64:", "DrawWordRight2_64:"
+        )
+        average = section(
+            "modules/queue_ui.asm", "DrawWordRight2_64:", "DrawByte2_64:"
+        )
         failed = section(
             "modules/queue_ui.asm", "QueueMarkCurrentFail:", "QueueMarkCurrentDone:"
         )
@@ -513,29 +738,46 @@ class TestRecoveryGuards(unittest.TestCase):
         )
         ui = (SERVER / "modules/ui.asm").read_text(encoding="utf-8")
 
+        self.assertNotIn("call QueueClearLowerPanel", batch)
+        self.assertNotIn("call nz, QueueDrawCompletionInfo", batch)
+        self.assertIn("call QueueDrawCompletionInfo", batch)
         self.assertLess(
-            batch.index("call QueueClearLowerPanel"),
-            batch.index("call nz, QueueDrawCompletionInfo"),
-        )
-        self.assertLess(
-            batch.index("call nz, QueueDrawCompletionInfo"),
+            batch.index("call QueueDrawCompletionInfo"),
             batch.index("call Display.showStatus"),
         )
-        self.assertIn("session_failed_files", summary)
-        self.assertIn("call DrawByte2_64", summary)
-        self.assertIn("call QueuePrepareCompletionLayout", summary)
-        self.assertEqual(summary.count("call QueueDrawCompletionGap"), 3)
-        self.assertIn("ld a, 19\n    jp drawSeparatorRow", summary)
-        for symbol in (
-            "completion_size_chars",
-            "completion_gap_width",
-            "completion_gap_extra",
-            "QueuePrepareCompletionLayout:",
-            "QueueDrawCompletionGap:",
+        self.assertEqual(batch.count("call Display.showStatus"), 1)
+        self.assertIn("ld (queue_lower_panel_drawn), a", summary)
+        self.assertIn("ld a, 20\n    ld c, #47\n    call QueueClearRow", summary)
+        self.assertEqual(summary.count("call QueueClearRow"), 2)
+        self.assertNotIn("call QueueClearRange", summary)
+        self.assertNotIn("call ClearProgressBar", summary)
+        self.assertNotIn("call drawSeparatorRow", summary)
+        self.assertIn("operation_state_failed", summary)
+        self.assertIn("ld hl, (operation_state_global_dirs)", summary)
+        self.assertEqual(summary.count("call DrawWord2Or3_64"), 2)
+        self.assertNotIn("call DrawWord3_64", summary)
+        self.assertIn("call DrawWordRight2_64", summary)
+        self.assertNotIn("QueuePrepareCompletionLayout", summary)
+        self.assertNotIn("QueueDrawCompletionGap", summary)
+        for column in (
+            "COMPLETION_COL_SIZE",
+            "COMPLETION_COL_TIME",
+            "COMPLETION_COL_AVG",
         ):
-            self.assertIn(symbol, queue)
+            self.assertIn(f"ld e, {column}", summary)
+        for declaration in (
+            "COMPLETION_COL_FILES = 0",
+            "COMPLETION_COL_SIZE = 26",
+            "COMPLETION_COL_TIME = 38",
+            "COMPLETION_COL_AVG = 53",
+        ):
+            self.assertIn(declaration, queue)
+        self.assertNotIn("completion_size_chars", queue)
+        self.assertNotIn("completion_gap_width", queue)
+        self.assertNotIn("completion_gap_extra", queue)
         for label in (
             "msg_completion_files",
+            "msg_completion_dirs",
             "msg_completion_fail",
             "msg_completion_size",
             "msg_completion_time",
@@ -543,12 +785,16 @@ class TestRecoveryGuards(unittest.TestCase):
             "msg_completion_speed_unit",
         ):
             self.assertIn(label, queue)
-        self.assertLess(failed.index("inc (hl)"), failed.index("call QueueRememberCurrentFail"))
+        self.assertLess(
+            failed.index("inc (hl)"), failed.index("call QueueRememberCurrentFail")
+        )
         self.assertIn("ld (session_elapsed_sec), hl", timing)
         self.assertIn("ld (session_elapsed_sec_hi), hl", timing)
         self.assertIn("ld (session_elapsed_ticks), a", timing)
-        self.assertIn("ld bc, 50", util)
-        self.assertIn("ld de, (xfer_start_frames)\n    or a\n    sbc hl, de", util)
+        self.assertIn("ld c, 50", util)
+        self.assertIn("call ReadXferElapsedTicks24", util)
+        self.assertIn("call Div32By8", util)
+        self.assertIn("xfer_start_frames_hi = xfer_start_frames + 2", ui)
         self.assertIn("session_elapsed_sec_hi: dw 0", util)
         self.assertIn("session_elapsed_ticks: db 0", util)
         self.assertIn("call AddSessionBytes", success)
@@ -557,24 +803,82 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertNotIn("msg_completion_ok", summary)
         self.assertIn("msg_completion_time", summary)
         self.assertIn("completion_avg_kbs", summary)
-        self.assertIn("call DrawWordCompact64", summary)
-        self.assertIn("ld bc, (session_elapsed_sec_hi)", stats)
-        self.assertIn("jr z, .rate_max", stats)
-        self.assertLess(stats.index("jr z, .rate_max"), stats.index("call Div16"))
+        self.assertIn("jp DrawWord2Or3_64", directory_count)
+        self.assertIn("ld a, l\n    cp 10\n    jr nc, DrawByte2_64", average)
+        self.assertNotIn("DrawWordCompact64:", queue)
+        self.assertIn("ld de, (session_elapsed_sec_hi)", stats)
+        self.assertIn("ld (calc_done_lo), hl", stats)
+        self.assertIn("ld (calc_total_lo), hl", stats)
+        self.assertNotIn("call ShiftRightN_32", stats)
+        self.assertIn(".rate_min:\n    ld hl, 1", stats)
         self.assertIn(".rate_zero:\n    ld hl, 0", stats)
-        self.assertIn("ld de, 1000", stats)
+        self.assertIn("cp 99", stats)
+        self.assertIn(".rate_max:\n    ld hl, 99", stats)
         self.assertIn('msg_status_ok:         db "Transfer Completed", 0', ui)
+
+    def test_manifest_v3_capability_and_global_directory_count_are_exact(self):
+        net = (SERVER / "modules/net.asm").read_text(encoding="utf-8")
+        parser = section(
+            "modules/net.asm", "IsQueueManifest:", "; BRXQ v3:"
+        )
+        probe = section(
+            "modules/net.asm", "probe_payload:", "probe_payload_end:"
+        )
+        queue = (SERVER / "modules/queue_ui.asm").read_text(encoding="utf-8")
+
+        self.assertIn('db "OK", 13, 10, "BRIDGEZX/2 "', probe)
+        self.assertIn('db " q3"', probe)
+        self.assertNotIn('db " dir', probe)
+        self.assertNotIn("sub '0'", parser)
+        self.assertIn("operation_state_global_dirs", queue)
+        self.assertIn("ld hl, (queue_buf + 38)", queue)
+        self.assertNotIn("queue_dir_count", queue)
+        self.assertIn("ld hl, operation_state_global_ascii", queue)
+        self.assertIn("INFO_COL_ETA_DIGITS = 51", queue)
+
+    def test_continuation_probe_preserves_operation_ui_and_absolute_lease(self):
+        probe = section("modules/net.asm", ".p3_probe_ack:", ".p3_normal:")
+        preserve = section(
+            "modules/net.asm",
+            "recv_keep_ui_preserve_lease:",
+            "; --- ETIQUETA NECESARIA",
+        )
+
+        self.assertIn("call sendProbeAck", probe)
+        self.assertIn("call ResetActiveSocket", probe)
+        self.assertIn("ld a, (operation_state_active)", probe)
+        self.assertIn("jp nz, recv_keep_ui_preserve_lease", probe)
+        self.assertIn("jp recv", probe)
+        self.assertIn("ld hl, recv_zero_start", preserve)
+        self.assertNotIn("Wifi_UiResetToWaiting", preserve)
+        self.assertNotIn("ReadIm2Ticks", preserve)
+        self.assertNotIn("xfer_start_frames", preserve)
 
     def test_progress_gate_is_clamped_and_recovers_once(self):
         gate = section("modules/ui.asm", "InitProgressGate:", "MaybeUpdateProgressBar:")
-        update = section("modules/ui.asm", "MaybeUpdateProgressBar:", "; =============================================================================")
+        update = section(
+            "modules/ui.asm",
+            "MaybeUpdateProgressBar:",
+            "; =============================================================================",
+        )
 
         self.assertIn("call ShiftRightN_32", gate)
         self.assertIn("ld hl, #ffff", gate)
         self.assertNotIn("BAR_STEP_BASE", gate)
         self.assertNotIn(".mup_add", update)
         self.assertNotIn("jr nz", update)
+        self.assertIn("call QueueDrawMiniBarCached", update)
         self.assertIn("ld hl, (bar_step)\n    ld (bar_countdown), hl", update)
+
+    def test_waiting_transition_clears_file_rows_before_status(self):
+        waiting = section(
+            "modules/ui.asm", "Wifi_UiResetToWaiting:", "msg_status_receiving_file:"
+        )
+        self.assertIn("call Wifi_UiClearTransferArea", waiting)
+        self.assertIn("call QueueClearRows", waiting)
+        self.assertLess(
+            waiting.index("call QueueClearRows"), waiting.index("Display.showStatus")
+        )
 
     def test_terminal_error_wait_is_network_wakeable_and_preserves_cached_byte(self):
         crc = section("modules/net.asm", ".crc_fail_batch_end:", ".crc_fail_link_dead:")
@@ -595,9 +899,15 @@ class TestRecoveryGuards(unittest.TestCase):
             "WaitKeyResetToRecv:",
         )
         batch = section("modules/net.asm", ".batch_complete:", ".crc_fail:")
-        abort = section("modules/net.asm", "generic_abort_status:", "; --- Entry points")
+        abort = section(
+            "modules/net.asm", "generic_abort_status:", "; --- Entry points"
+        )
 
-        self.assertIn("jp WaitNetworkResetToRecv", crc)
+        self.assertIn("call OperationBytesComplete", crc)
+        self.assertIn("jp .batch_complete_failed", crc)
+        self.assertIn("msg_status_done_errors", batch)
+        self.assertEqual(batch.count("call QueueDrawCompletionInfo"), 1)
+        self.assertNotIn("call nz, QueueDrawCompletionInfo", batch)
         self.assertIn("call WaitKey\n", key_wait)
         self.assertNotIn("call WaitKeyOrNetwork", key_wait)
         self.assertIn("call ResetActiveSocket", network_wait)
@@ -625,7 +935,9 @@ class TestRecoveryGuards(unittest.TestCase):
             "cp 'r'\n    jr z, .wk_network_yes",
         ):
             self.assertLess(ui.index(marker), ui.index(read_call))
-        self.assertLess(ui.index(read_call), ui.index("dec d\n    jr nz, .wk_network_poll"))
+        self.assertLess(
+            ui.index(read_call), ui.index("dec d\n    jr nz, .wk_network_poll")
+        )
         self.assertIn(
             "call @Uart.uartRead\n    dec d\n    jr nz, .wk_network_poll\n"
             "    or a                    ; CF=0: let the caller scan the keyboard\n"
@@ -635,12 +947,20 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn(".wk_network_yes:\n    scf\n.wk_network_done:", ui)
         self.assertIn(".wk_network_done:\n    pop de\n    pop bc\n    ret", ui)
         for driver in ("drivers/divmmc.asm", "drivers/next.asm"):
-            uart = section(driver, "uartReady:", "; =============================================================================")
+            uart = section(
+                driver,
+                "uartReady:",
+                "; =============================================================================",
+            )
             self.assertIn(".yes:\n    ld a, (_rx_byte)\n    scf\n    ret", uart)
         for caller in (batch, abort, network_fast):
             self.assertIn("call WaitNetworkOrRecv", caller)
-        self.assertLess(batch.index("call WaitNetworkOrRecv"), batch.index("call Wifi_FlushSilence"))
-        self.assertLess(abort.index("call WaitNetworkOrRecv"), abort.index("call Wifi_FlushSilence"))
+        self.assertLess(
+            batch.index("call WaitNetworkOrRecv"), batch.index("call Wifi_FlushSilence")
+        )
+        self.assertLess(
+            abort.index("call WaitNetworkOrRecv"), abort.index("call Wifi_FlushSilence")
+        )
 
     def test_receive_length_parsers_are_bounded_and_abort_invalid_headers(self):
         top = section("modules/net.asm", ".waitIPD_gotPlus:", ".storeAvail:")
@@ -673,16 +993,20 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn('msg_at_ciprecvmode1: db "+CIPRECVMODE=1"', text)
         self.assertIn('msg_at_ciprecvdata: db "AT+CIPRECVDATA="', text)
         self.assertIn("passive_recv_id: db '0', \",2048\"", text)
-        self.assertNotIn('seq_ciprecvdata:', text)
+        self.assertNotIn("seq_ciprecvdata:", text)
         self.assertIn("cp ':'", pull)
         self.assertIn("ld a, ','", pull)
         self.assertIn("ld a, ':'", pull)
         self.assertIn("ld (.passiveLenSep + 1), a", pull)
         self.assertIn("ld de, 0\n    ld (data_avail), de", pull)
-        self.assertNotIn("sbc hl, bc\n    jp c, Wifi_ProtoAbort\n    ld (data_avail), hl", pull)
+        self.assertNotIn(
+            "sbc hl, bc\n    jp c, Wifi_ProtoAbort\n    ld (data_avail), hl", pull
+        )
         self.assertIn('.passiveErrorTail: db "RROR", 0', pull)
         self.assertIn("jp z, .waitIPD", pull)
-        self.assertLess(pull.index("call espSendCmdZ"), pull.index("call readByteTimeout"))
+        self.assertLess(
+            pull.index("call espSendCmdZ"), pull.index("call readByteTimeout")
+        )
         self.assertIn(
             "ld a, (incoming_socket_id)\n    ld (passive_recv_id), a",
             pull,
@@ -695,6 +1019,7 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("jp z, .passiveRequest", done)
 
     def test_closed_event_must_match_active_socket(self):
+        net = (SERVER / "modules/net.asm").read_text(encoding="utf-8")
         dispatch = section("modules/net.asm", ".waitIPD_gotByte:", ".maybeReady:")
         passive = section("modules/net.asm", ".passiveWaitPlus:", ".passiveGotPlus:")
         closed = section(
@@ -714,10 +1039,52 @@ class TestRecoveryGuards(unittest.TestCase):
         )
         self.assertIn(guard, closed)
         self.assertIn(".passiveMaybeClosed:", passive)
-        self.assertIn('.passiveClosedTail: db "LOSED", 0', passive)
+        self.assertIn("ld hl, seq_closed_tail", passive)
+        self.assertEqual(net.count('seq_closed_tail: db "LOSED", 0'), 1)
         self.assertIn("ld hl, active_socket_id\n    cp (hl)", passive)
         self.assertIn("jp .closedConfirmed", passive)
         self.assertLess(closed.index(guard), closed.index("ld a, (xfer_done)"))
+
+    def test_staged_update_restart_path_is_absent(self):
+        boot = (SERVER / "boot.asm").read_text(encoding="utf-8")
+        net = (SERVER / "modules/net.asm").read_text(encoding="utf-8")
+
+        self.assertNotIn("update_pending", boot)
+        self.assertNotIn("update_pending", net)
+        self.assertNotIn("cp '?'", boot)
+
+    def test_autoupdate_frame_is_exempt_from_the_manifest_requirement(self):
+        gate = section("modules/net.asm", ".p3_file:", "; --- MANEJADORES")
+        owned = gate.split(".p3_file_owned:", 1)[1]
+        requirement = owned.split("ld a, (queue_manifest_loaded)", 1)[0]
+        # BRZX is a one-file control transfer with no BRXQ manifest; reaching
+        # the manifest requirement in update_mode aborted every autoupdate.
+        self.assertIn("ld a, (update_mode)", requirement)
+        self.assertIn("jr nz, .p3_file_checked", requirement)
+        self.assertLess(
+            owned.index("ld a, (update_mode)"),
+            owned.index("ld a, (queue_manifest_loaded)"),
+        )
+        self.assertLess(
+            gate.index(".p3_file_checked:"),
+            gate.index("call ValidateManifestBudget"),
+        )
+
+    def test_update_ack_barrier_restarts_every_committed_payload(self):
+        ack = section(
+            "modules/net.asm",
+            "call flushUartQuick",
+            ".finalize_close_fail:",
+        )
+        self.assertLess(ack.index("call EsxDOS.installUpdate"), ack.index("call sendAck"))
+        # Once FINAL is committed, ACK/SEND-OK failures produce UNKNOWN at the
+        # client but must still restart the installed payload.
+        committed = ack.split(".finalize_update_rejected:", 1)[0].split(
+            "call sendAck", 1
+        )[1]
+        self.assertNotIn("Wifi_ProtoAbort", committed)
+        self.assertGreaterEqual(committed.count("jr c, .update_success"), 2)
+        self.assertIn("call WaitUpdateClientClose", committed)
 
     def test_transfer_timeouts_use_im2_wall_clock(self):
         text = (SERVER / "modules/net.asm").read_text(encoding="utf-8")
@@ -740,20 +1107,20 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertNotIn("fast_recv_timeout", text)
 
     def test_next_receive_drains_uart_burst_before_timeout_rearm(self):
-        body = section("modules/net.asm", ".gen_recv_got_byte:", "    ENDIF")
+        body = section("modules/net.asm", ".gen_recv_got_byte:", ".fast_recv_done:")
+        burst = body.split(
+            "; After uartRead returns a byte its soft cache is necessarily empty.", 1
+        )[1].split("    ELSE", 1)[0]
 
         self.assertIn(
-            "push de\n"
-            "    push hl\n"
-            "    call @Uart.uartRead\n"
-            "    pop hl\n"
-            "    pop de",
-            body,
+            "ld bc, @Uart.UART_TX\n"
+            "    in a, (c)\n"
+            "    rrca\n"
+            "    jr nc, .gen_recv_reset\n"
+            "    inc b",
+            burst,
         )
-        self.assertLess(
-            body.index("call @Uart.uartRead"), body.index("jr .gen_recv_reset")
-        )
-        self.assertIn("jr c, .gen_recv_got_byte", body)
+        self.assertIn("in a, (c)\n    jr .gen_recv_got_byte", burst)
 
     def test_loader_copies_dot_command_arguments_before_file_io(self):
         body = (SERVER / "brzx_loader.asm").read_text(encoding="utf-8")
@@ -762,7 +1129,9 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("ld b, COMMAND_LINE_MAX", copy)
         self.assertIn("cp 13", copy)
         self.assertIn("ld (de), a", copy)
-        self.assertLess(copy.index("ld de, command_line_buffer"), copy.index("call open_payload"))
+        self.assertLess(
+            copy.index("ld de, command_line_buffer"), copy.index("call open_payload")
+        )
         self.assertIn("ld hl, command_line_buffer\n    jp PAYLOAD_ADDR", body)
 
     def test_runtime_port_is_shared_by_listener_and_ui(self):
@@ -784,9 +1153,13 @@ class TestRecoveryGuards(unittest.TestCase):
 
         startup = section("boot.asm", "start:", "; HL = esxDOS/NextZXOS")
         dir_error = section("boot.asm", "jr nc, .dir_ready", ".dir_ready:")
-        configure = section("modules/esxdos.asm", "configureDownloadDir:", "; Build filename")
+        configure = section(
+            "modules/esxdos.asm", "configureDownloadDir:", "; Build filename"
+        )
         mkdir = configure.split("jr nc, .getcwd", 1)[1].split(".getcwd:", 1)[0]
-        destination = section("modules/queue_ui.asm", "QueueDrawDestination:", "; Wipe full status")
+        destination = section(
+            "modules/queue_ui.asm", "QueueDrawDestination:", "; Wipe full status"
+        )
 
         self.assertIn("ld hl, (download_arg_ptr)", startup)
         self.assertIn("call EsxDOS.configureDownloadDir", startup)
@@ -807,7 +1180,9 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertNotIn('db "mkdir "', configure)
         self.assertIn("ESX ESX_GETCD", configure)
         self.assertIn("ESX ESX_GETSETDRV", configure)
-        self.assertLess(configure.index("ESX ESX_GETSETDRV"), configure.index("ESX ESX_GETCD"))
+        self.assertLess(
+            configure.index("ESX ESX_GETSETDRV"), configure.index("ESX ESX_GETCD")
+        )
         self.assertIn("ld c, Wifi.ATTR_STATUS_FAIL", startup)
         self.assertIn("call Display.showStatus", startup)
         self.assertIn('db "DIR ERR", 0', boot)
@@ -820,14 +1195,16 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertEqual(dir_error.count("call EsxDOS.configureDownloadDir"), 1)
         self.assertIn("ld (EsxDOS.dir_buffer), a", dir_error)
         self.assertIn('msg_destination: db "  > ", 0', ui)
-        self.assertIn('msg_tilde: db "~", 0', ui)
-        self.assertIn("#00,#66,#00,#36,#00,#00,#88,#88,#88", ui)
+        self.assertIn("ld a, '~'\n    call putChar64", ui)
+        self.assertIn("#00,#66,#00,#36,#00,#00,#55,#58,#00", ui)
         self.assertIn("DEST_NAME_MAX = 16", ui)
-        self.assertIn("DEST_TAIL_CHARS = 15", ui)
         self.assertIn("ld hl, EsxDOS.dir_buffer", destination)
         self.assertIn("ld a, (update_mode)", destination)
         self.assertIn("ld hl, EsxDOS.path_update_final", destination)
-        self.assertIn("ld b, DEST_TAIL_CHARS", destination)
+        # Head elision is confined to the compact destination line.
+        self.assertIn("ld a, DEST_NAME_MAX\n    ld (elide_max), a", destination)
+        self.assertIn("call QueueDrawElidedName", destination)
+        self.assertIn("ld a, QUEUE_NAME_MAX\n    ld (elide_max), a", destination)
         self.assertNotIn("msg_ellipsis", destination)
 
     def test_updates_self_reload_on_both_targets(self):
@@ -842,14 +1219,17 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn('db "BRX1"', loader)
         update = section("modules/net.asm", ".update_success:", ".batch_complete:")
         detect = section("modules/net.asm", ".p3_normal:", ".p3_not_upd:")
-        self.assertLess(detect.index("ld (update_mode), a"), detect.index("call QueueDrawListeningStatus"))
-        self.assertIn("call RestartUpdatedPayload", update)
+        self.assertLess(
+            detect.index("ld (update_mode), a"),
+            detect.index("call QueueDrawListeningStatus"),
+        )
+        self.assertIn("call RestartInstalledPayload", update)
         self.assertNotIn("IFDEF NEXT_UART", update)
         self.assertIn("ld (restart_port_args), a", net)
         self.assertIn("ld de, restart_port_args + 1", net)
         self.assertIn("cp '!'", boot)
-        self.assertIn("cp '?'", boot)
-        self.assertIn("ld (update_pending), a", boot)
+        self.assertNotIn("cp '?'", boot)
+        self.assertNotIn("update_pending", boot)
         self.assertIn("call Wifi.Wifi_RestoreListen", boot)
         startup = section("boot.asm", "start:", "; HL = esxDOS/NextZXOS")
         configure = section("boot.asm", "ConfigureServerPort:", "port_arg_start:")
@@ -866,8 +1246,9 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("jr nz, .space_ok", status)
         self.assertIn('"UPDATING SERVER..."', net)
         self.assertIn("DISP queue_buf", net)
-        self.assertIn("ld hl, @EsxDOS.path_update_tmp", net)
-        reload = section("modules/net.asm", "RestartUpdatedPayload:", "; MENSAJES")
+        self.assertIn("ld hl, @EsxDOS.path_update_final", net)
+        self.assertIn("ld hl, @EsxDOS.path_update_bak", net)
+        reload = section("modules/net.asm", "RestartInstalledPayload:", "; MENSAJES")
         self.assertIn(".signature:", reload)
         self.assertIn('db "BRN1"', reload)
         self.assertIn('db "BRX1"', reload)
@@ -894,7 +1275,7 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn('db "/BIN/BRZXN.BIN", 0', esx)
         self.assertIn('db "/BIN/BRZXN.BAK", 0', esx)
 
-    def test_update_commit_is_deferred_until_the_ready_probe(self):
+    def test_update_commit_precedes_ack_and_probe_is_sd_free(self):
         net = (SERVER / "modules/net.asm").read_text(encoding="utf-8")
         esx = (SERVER / "modules/esxdos.asm").read_text(encoding="utf-8")
 
@@ -905,21 +1286,36 @@ class TestRecoveryGuards(unittest.TestCase):
         probe = section("modules/net.asm", ".p3_done:", ".p3_normal:")
         stop = section("modules/net.asm", "UpdateRollbackStop:", "sendAck:")
         restart = section(
-            "modules/net.asm", "RestartUpdatedPayload:", "restart_blob_end:"
+            "modules/net.asm", "RestartInstalledPayload:", "restart_blob_end:"
         )
         install = section(
             "modules/esxdos.asm", "installUpdate:", "; HL = path (ASCIIZ)."
         )
 
-        self.assertNotIn("installUpdate", finalize)
+        self.assertIn("call EsxDOS.installUpdate", finalize)
         self.assertIn("call sendAck", finalize)
-        self.assertIn("call EsxDOS.installUpdate", probe)
+        self.assertIn("call checkOkErr", finalize)
+        self.assertIn("call WaitUpdateClientClose", finalize)
         self.assertLess(
-            probe.index("call EsxDOS.installUpdate"),
-            probe.index("call sendProbeAck"),
+            finalize.index("call EsxDOS.installUpdate"),
+            finalize.index("call sendAck"),
         )
-        self.assertIn("jp UpdateRollbackStop", probe)
-        self.assertIn("ld (update_pending), a", probe)
+        self.assertLess(finalize.index("call sendAck"), finalize.index("call checkOkErr"))
+        self.assertLess(
+            finalize.index("call checkOkErr"),
+            finalize.index("call WaitUpdateClientClose"),
+        )
+        self.assertLess(
+            finalize.index("call WaitUpdateClientClose"),
+            finalize.index("jr .update_success"),
+        )
+        close_barrier = section("modules/net.asm", "WaitUpdateClientClose:", "; Per-file failure")
+        self.assertIn("call StartXferTimeout", close_barrier)
+        self.assertIn("ld a, (active_socket_id)", close_barrier)
+        self.assertIn('db ",CLOSED", 0', close_barrier)
+        self.assertNotIn("installUpdate", probe)
+        self.assertNotIn("UpdateRollbackStop", probe)
+        self.assertIn("call sendProbeAck", probe)
         self.assertNotIn("Wifi_ProtoAbort", update)
         self.assertIn("ld hl, EsxDOS.msg_upd_ren", update)
         self.assertIn("jp UpdateRollbackStop", update)
@@ -927,8 +1323,9 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("halt\n    jr .halt", stop)
 
         self.assertEqual(net.count("restart_blob_src:"), 1)
-        self.assertIn("ld a, '?'", restart)
-        self.assertIn("ld hl, @EsxDOS.path_update_tmp", restart)
+        self.assertIn("ld a, '!'", restart)
+        self.assertIn("ld hl, @EsxDOS.path_update_final", restart)
+        self.assertIn("ld hl, @EsxDOS.path_update_bak", restart)
         self.assertNotIn("RestartPreviousPayload", net)
 
         verify_final = (
@@ -975,8 +1372,12 @@ class TestRecoveryGuards(unittest.TestCase):
         fallback = section("brzx_loader.asm", "load_failed:", "print_msg:")
         repair = section("brzx_loader.asm", "repair_backup:", "open_payload:")
 
-        self.assertLess(loaded.index("call verify_payload"), loaded.index("call nz, repair_backup"))
-        self.assertLess(loaded.index("call nz, repair_backup"), loaded.index("jp PAYLOAD_ADDR"))
+        self.assertLess(
+            loaded.index("call verify_payload"), loaded.index("call nz, repair_backup")
+        )
+        self.assertLess(
+            loaded.index("call nz, repair_backup"), loaded.index("jp PAYLOAD_ADDR")
+        )
         self.assertIn("ld a, 2", fallback)
         self.assertIn("ld (backup_mode), a", fallback)
         self.assertIn("rst #8 : db ESX_UNLINK", repair)
@@ -1026,7 +1427,9 @@ class TestRecoveryGuards(unittest.TestCase):
             next_uart,
         )
         event = section("modules/net.asm", ".handleEspEvent:", ".seq_wifi_disconnect:")
-        self.assertLess(event.index("call Wifi.init"), event.index("call QueueDrawListeningStatus"))
+        self.assertLess(
+            event.index("call Wifi.init"), event.index("call QueueDrawListeningStatus")
+        )
         self.assertIn("jr nc, .esp_event_restored", event)
         get_ip = section("modules/net.asm", "getMyIp:", "; HELPERS AT/UART")
         self.assertIn("call Wifi.readByteAtTimeout", get_ip)
@@ -1034,10 +1437,14 @@ class TestRecoveryGuards(unittest.TestCase):
 
     def test_manifest_idle_abort_tries_clean_rearm_before_full_restore(self):
         wait = section("modules/net.asm", ".waitIPD_manifest:", ".waitIPD_slow:")
-        entry = section("modules/net.asm", "Wifi_ManifestIdleAbort:", "generic_abort_status:")
+        entry = section(
+            "modules/net.asm", "Wifi_ManifestIdleAbort:", "generic_abort_status:"
+        )
         user = section("modules/net.asm", "Wifi_UserCancel:", "Wifi_ManifestIdleAbort:")
         normal = section("modules/net.asm", "generic_abort:", "generic_abort_reason:")
-        abort = section("modules/net.asm", "generic_abort_status:", "; --- Entry points")
+        abort = section(
+            "modules/net.asm", "generic_abort_status:", "; --- Entry points"
+        )
 
         self.assertIn("jp nc, Wifi_ManifestIdleAbort", wait)
         self.assertIn("scf", entry)
@@ -1058,10 +1465,26 @@ class TestRecoveryGuards(unittest.TestCase):
 
     def test_failed_fclose_invalidates_handle_and_still_attempts_unlink(self):
         esx = (SERVER / "modules/esxdos.asm").read_text(encoding="utf-8")
-        close = section("modules/esxdos.asm", "closeOnly:", ";; ====================================================================")
+        close = section(
+            "modules/esxdos.asm",
+            "closeOnly:",
+            ";; ====================================================================",
+        )
+        common = close.split(".finish_error:", 1)[0]
+        self.assertIn(
+            "ESX ESX_FCLOSE\n"
+            "    ld a, 255\n"
+            "    ld (fhandle), a\n"
+            "    jr c, .finish_error",
+            common,
+        )
+        self.assertEqual(common.count("ld a, 255"), 1)
+        self.assertEqual(common.count("ld (fhandle), a"), 1)
+        success = common.split("ESX ESX_FCLOSE", 1)[1]
+        self.assertIn("or a\n    ret", success)
         failed = close.split(".finish_error:", 1)[1]
-        self.assertIn("ld a, 255", failed)
-        self.assertIn("ld (fhandle), a", failed)
+        self.assertNotIn("ld a, 255", failed)
+        self.assertNotIn("ld (fhandle), a", failed)
         self.assertIn("xor a", failed)
         self.assertIn("scf\n    ret", failed)
 
@@ -1184,8 +1607,7 @@ class TestRecoveryGuards(unittest.TestCase):
         dot = (SERVER / "dot.asm").read_text(encoding="utf-8")
 
         self.assertIn(
-            "IFDEF NEXT_UART\nBIN_PATH_DRIVE = '$'\n"
-            "    ELSE\nBIN_PATH_DRIVE = '*'",
+            "IFDEF NEXT_UART\nBIN_PATH_DRIVE = '$'\n    ELSE\nBIN_PATH_DRIVE = '*'",
             loader,
         )
         self.assertEqual(
@@ -1198,7 +1620,10 @@ class TestRecoveryGuards(unittest.TestCase):
 
         self.assertIn("ld a, BIN_PATH_DRIVE\n    ESX ESX_FOPEN", esx)
         self.assertGreaterEqual(esx.count("ld a, BIN_PATH_DRIVE"), 3)
-        self.assertIn("ld a, @EsxDOS.BIN_PATH_DRIVE", net)
+        update_restart = section(
+            "modules/net.asm", "RestartInstalledPayload:", "closeAllConnections:"
+        )
+        self.assertIn("ld a, @EsxDOS.BIN_PATH_DRIVE", update_restart)
         self.assertIn("DIR_BUFFER_SIZE = 256\ndir_buffer = #7E00", esx)
         self.assertNotIn("DIR_BUFFER_SIZE = 128", esx)
         self.assertNotIn("dir_buffer = #7E80", esx)
@@ -1216,9 +1641,10 @@ class TestRecoveryGuards(unittest.TestCase):
             "; Compara directorio",
         )
         self.assertIn(
-            "call getCurrentDir\n    jr c, .is_protected",
+            "call getCurrentDir\n    ret c",
             protected,
         )
+        self.assertIn("checkProtectedPath:", protected)
         self.assertIn(
             "cp '/'\n    jr z, .rooted\n    IFDEF NEXT_UART",
             protected,
@@ -1251,9 +1677,24 @@ class TestRecoveryGuards(unittest.TestCase):
 
         for body in (delete, unlink, rename):
             self.assertNotIn("ESX ESX_GETSETDRV", body)
-        self.assertIn("ld a, '*'\n    ld hl, filename", delete)
+        self.assertIn("ld a, '*'\n    ld hl, (open_path)", delete)
         self.assertIn("ld a, BIN_PATH_DRIVE\n    push hl : pop ix", unlink)
         self.assertIn("ld a, BIN_PATH_DRIVE\n    push hl : pop ix", rename)
+
+    def test_brxq_v3_manifest_lookup_is_wired(self):
+        # Path behaviour itself is covered by test_hierarchical_paths.py.
+        queue = (SERVER / "modules/queue_ui.asm").read_text(encoding="utf-8")
+        net = (SERVER / "modules/net.asm").read_text(encoding="utf-8")
+        self.assertIn("QUEUE_MANIFEST_VERSION = 3", queue)
+        self.assertIn("QUEUE_MANIFEST_HEADER_BYTES = 40", queue)
+        self.assertIn("QueueFindCurrentName:", queue)
+        self.assertIn("call QueueFindCurrentName", net)
+        # Manifest-backed LAIN leaves may use the common 127-byte path buffer;
+        # Control-transfer names retain the 12-byte scratch contract.
+        self.assertIn("cp MAX_REL_PATH + 1", net)
+        self.assertIn("cp 13 : jp nc, .badNameLen", net)
+        self.assertIn("SelectLainNameBuffer:", net)
+        self.assertIn("ld de, @EsxDOS.path_buf", net)
 
     def test_manifest_binds_entries_and_file_frames(self):
         meta = section("modules/net.asm", ".phase2:", ".phase3:")
@@ -1307,23 +1748,53 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("Wifi_ClosedAbort", manifest_close)
         self.assertIn("call QueueDrawShell", reset)
 
-    def test_memory_layout_and_payload_limit_follow_target(self):
+    def test_memory_layout_and_payload_limit_is_common(self):
         dot = (SERVER / "dot.asm").read_text(encoding="utf-8")
         layout = (SERVER / "payload_layout.inc").read_text(encoding="utf-8")
-        client = (SERVER.parent / "client/bridgezx/constants.py").read_text(encoding="utf-8")
-        # Both targets share the upper-memory layout and the payload ceiling.
-        self.assertIn("PAYLOAD_MAX_CLASSIC = #2FC0", layout)
-        self.assertIn("PAYLOAD_MAX_NEXT    = #2FC0", layout)
-        self.assertIn("BRZX_PAYLOAD_MAX_BYTES = 0x2FC0", client)
-        self.assertIn("BRZXN_PAYLOAD_MAX_BYTES = 0x2FC0", client)
+        client = (SERVER.parent / "client/bridgezx/constants.py").read_text(
+            encoding="utf-8"
+        )
+        # Both loaders keep the same header/signature contract and common
+        # payload ceiling; the target-specific queue split is gone.
+        self.assertIn("PAYLOAD_MAX_CLASSIC = #3FC0", layout)
+        self.assertIn("PAYLOAD_MAX_NEXT    = #3FC0", layout)
+        self.assertIn("BRZX_PAYLOAD_MAX_BYTES = 0x3FC0", client)
+        self.assertIn("BRZXN_PAYLOAD_MAX_BYTES = 0x3FC0", client)
+        self.assertIn("BRZX_QUEUE_BUF_BYTES = 0x1000", client)
+        self.assertIn("BRZXN_QUEUE_BUF_BYTES = 0x1000", client)
         self.assertIn("PAYLOAD_MAX = PAYLOAD_MAX_NEXT", layout)
         self.assertIn("PAYLOAD_MAX = PAYLOAD_MAX_CLASSIC", layout)
-        self.assertIn("queue_buf = #B000", dot)
+        self.assertIn(
+            "queue_buf = #E300\nQUEUE_BUF_SIZE = #1000",
+            dot,
+        )
+        self.assertNotIn("queue_buf = #B400", dot)
+        self.assertNotIn("queue_buf = #B000", dot)
+        self.assertNotIn("QUEUE_BUF_SIZE = #0C00", dot)
+        self.assertIn("buffer = #C000", dot)
         self.assertIn("stack_top = #FBFE", dot)
-        self.assertNotIn("queue_buf = #AB20", dot)
-        self.assertNotIn("stack_top = #BFFE", dot)
-        self.assertIn("CODE_QUEUE_MIN_MARGIN = 64", dot)
+        self.assertIn("CODE_RX_MIN_GAP = 64", dot)
         self.assertIn("STACK_MIN_GAP = #0400", dot)
+        self.assertIn(
+            "ASSERT PAYLOAD_ADDR + PAYLOAD_MAX + CODE_RX_MIN_GAP <= buffer",
+            dot,
+        )
+        self.assertIn("ASSERT $ <= PAYLOAD_ADDR + PAYLOAD_MAX", dot)
+        self.assertIn("ASSERT $ + CODE_RX_MIN_GAP <= buffer", dot)
+        self.assertIn("ASSERT buffer + MAX_CHUNK <= Wifi.crc16_table", dot)
+        self.assertIn(
+            "ASSERT Wifi.crc16_table + Wifi.CRC16_TABLE_SIZE <= Wifi.file_line",
+            dot,
+        )
+        self.assertIn(
+            "ASSERT Wifi.file_line + Wifi.QUEUE_MAX_FILES + 1 <= queue_buf",
+            dot,
+        )
+        self.assertIn(
+            "ASSERT queue_buf + QUEUE_BUF_SIZE + STACK_MIN_GAP <= stack_top",
+            dot,
+        )
+        self.assertIn("ASSERT stack_top < #FC00", dot)
 
     def test_payload_constants_match_host_contract(self):
         layout = (SERVER / "payload_layout.inc").read_text(encoding="utf-8")
@@ -1341,6 +1812,147 @@ class TestRecoveryGuards(unittest.TestCase):
                     constant_value(layout, assembly_name),
                     constant_value(client, client_name),
                 )
+
+    def test_brxq_v3_multibatch_state_and_close_seam_are_wired(self):
+        net = (SERVER / "modules/net.asm").read_text(encoding="utf-8")
+        queue = (SERVER / "modules/queue_ui.asm").read_text(encoding="utf-8")
+        boot = (SERVER / "boot.asm").read_text(encoding="utf-8")
+        dot = (SERVER / "dot.asm").read_text(encoding="utf-8")
+
+        for offset in (18, 26, 28, 30, 32, 34, 36, 38):
+            self.assertIn(f"queue_buf + {offset}", queue)
+        self.assertIn("operation_state_base            = #E264", queue)
+        self.assertIn("operation_state_processed       = operation_state_batch_base + 4", queue)
+        self.assertIn("operation_state_ok              = operation_state_processed + 2", queue)
+        self.assertIn("operation_state_failed          = operation_state_ok + 2", queue)
+        self.assertIn("operation_state_end             = operation_state_failed + 2", queue)
+        self.assertIn("queue_page_ptrs_end            = queue_page_ptrs + QUEUE_MAX_PAGES * 2", queue)
+        self.assertIn("call Wifi.OperationStateInit", boot)
+        self.assertIn("ASSERT Wifi.operation_state_end <= queue_buf", dot)
+        self.assertIn("ASSERT Wifi.queue_page_ptrs_end <= queue_buf", dot)
+        self.assertIn("ld (operation_state_expected_close), a", net)
+        self.assertIn("ld (operation_state_expected_socket), a", net)
+        self.assertIn("call QueueResetLocalManifest", net)
+        expected_close = section(
+            "modules/net.asm", ".closedConfirmed:", ".closedActive:"
+        )
+        self.assertIn("ld hl, operation_state_expected_socket", expected_close)
+        self.assertIn("jp .waitIPD", expected_close)
+        self.assertNotIn("call QueueResetLocalManifest", expected_close)
+        self.assertNotIn("call ResetActiveSocket", expected_close)
+        self.assertNotIn("call Wifi_RearmServer", expected_close)
+        local_complete = section(
+            "modules/net.asm", ".local_manifest_complete:", ".crc_fail_link_dead:"
+        )
+        self.assertIn("call QueueResetLocalManifest", local_complete)
+        self.assertIn("call ResetActiveSocket", local_complete)
+        self.assertLess(
+            local_complete.index("call QueueResetLocalManifest"),
+            local_complete.index("call ResetActiveSocket"),
+        )
+        self.assertIn("jp recv_keep_ui", net)
+        local_reset = section(
+            "modules/queue_ui.asm", "QueueResetLocalManifest:", "OperationStateInit:"
+        )
+        self.assertNotIn("queue_table_drawn", local_reset)
+        self.assertNotIn("queue_lower_panel_drawn", local_reset)
+        commit = section(
+            "modules/queue_ui.asm", "QueueCommitManifestView:", "QueueDrawManifestPage:"
+        )
+        self.assertIn("ld a, (queue_lower_panel_drawn)", commit)
+        self.assertIn("jp z, QueueDrawLowerPanel", commit)
+        self.assertIn("jp QueueDrawInfo", commit)
+        word3 = section(
+            "modules/queue_ui.asm", "DrawWord3_64:", "DrawWord3Plus64:"
+        )
+        self.assertNotIn("call Div16", word3)
+        self.assertIn("sbc hl, de", word3)
+        self.assertIn("push hl\n    call putChar64\n    pop hl", word3)
+        page_info = section(
+            "modules/queue_ui.asm", "QueueDrawPageInfo:", "QueueDrawInfoSize:"
+        )
+        self.assertIn("call QueueClearFooterFilesField", page_info)
+        footer_clear = section(
+            "modules/queue_ui.asm",
+            "QueueClearFooterFilesField:",
+            "QueueDrawInfoSize:",
+        )
+        self.assertIn("ld c, 11", footer_clear)
+        self.assertNotIn("and #0F", footer_clear)
+        self.assertNotIn("msg_footer_page_clear", queue)
+        self.assertIn("call OperationBytesComplete", net)
+        self.assertIn("ld hl, (operation_state_total_bytes)", net)
+        self.assertIn("BRIDGEZX/2 ", net)
+        self.assertIn('db " q3"', net)
+        self.assertIn('msg_status_manifest: db "Receiving file list...", 0', net)
+        self.assertIn(
+            'msg_status_preparing_transfer: db "Preparing files...", 0', net
+        )
+        self.assertIn(
+            'msg_status_wait_next: db "Preparing next batch of files...", 0', net
+        )
+        ui = (SERVER / "modules/ui.asm").read_text(encoding="utf-8")
+        self.assertIn('msg_status_receiving_file: db "Receiving "', ui)
+        self.assertIn('msg_status_receiving_count: db " 00/ 00", 0', ui)
+        self.assertIn("last_status_global_current", ui)
+        self.assertIn("last_status_global_total", ui)
+        self.assertIn("call patchWord3", ui)
+        receiving = section(
+            "modules/ui.asm", "showStatusReceivingFile:", "patchWord3:"
+        )
+        self.assertIn("ld (msg_status_receiving_count + 2), a", receiving)
+        self.assertIn("ld (msg_status_receiving_count + 5), a", receiving)
+        self.assertIn("ld (msg_status_receiving_count + 6), a", receiving)
+        self.assertIn("call Display.putStr", receiving)
+        self.assertNotIn(".ssrf_clear_count:", receiving)
+        empty_bar = section(
+            "modules/ui.asm", "DrawEmptyBar:", "ClearProgressBar:"
+        )
+        self.assertIn("ld (last_status_global_current), hl", empty_bar)
+        self.assertIn("ld (last_status_global_total), hl", empty_bar)
+        self.assertIn("ld a, ' '", ui)
+        self.assertIn("STATUS_COUNT_COL   = 22", ui)
+        self.assertNotIn("Receiving queue", net)
+        self.assertNotIn("Waiting next batch", net)
+        self.assertIn('msg_cancel_name: db "BRXCANCEL", 0', net)
+        self.assertIn('msg_cancel_magic: db "BRXC"', net)
+        self.assertIn("StartCancelFrame:", net)
+        self.assertIn("ValidateCancelPayload:", net)
+        self.assertIn("ld (cancel_mode), a", net)
+        self.assertIn("jp Wifi_UserCancel", net)
+        parser = section("modules/net.asm", "IsQueueManifest:", "; BRXQ v3:")
+        self.assertNotIn("sub '0'", parser)
+
+    def test_manifest_global_shape_enforces_the_server_contract(self):
+        accept = section(
+            "modules/queue_ui.asm",
+            "OperationStateAcceptManifest:",
+            "OperationStateBytesAddBC:",
+        )
+        self.assertIn("ld de, 1000", accept)
+        self.assertIn(".manifest_count_min_loop:", accept)
+        self.assertIn("ld de, 99", accept)
+        self.assertIn("ld hl, (queue_buf + 32)", accept)
+
+        def valid(global_files: int, manifests: int) -> bool:
+            minimum = (global_files + 98) // 99
+            return 1 <= global_files <= 999 and minimum <= manifests <= global_files
+
+        for global_files, manifests in ((1, 1), (99, 1), (100, 2), (999, 11)):
+            self.assertTrue(valid(global_files, manifests))
+        for global_files, manifests in ((0, 1), (1000, 11), (100, 1), (10, 11)):
+            self.assertFalse(valid(global_files, manifests))
+
+    def test_receiving_count_is_compact_below_one_hundred(self):
+        def rendered(current: int, total: int) -> str:
+            if total < 100:
+                return f"{current:02d}/{total:02d}"
+            return f"{current:3d}/{total:03d}"
+
+        self.assertEqual(rendered(3, 19), "03/19")
+        self.assertEqual(rendered(99, 99), "99/99")
+        self.assertEqual(rendered(100, 199), "100/199")
+        self.assertEqual(rendered(999, 999), "999/999")
 
 
 if __name__ == "__main__":

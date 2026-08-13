@@ -32,31 +32,29 @@ text
     ENDIF
 
 ; Uninit RAM buffers (#7E00-#7F8F) — see modules (net/ui/esxdos/display)
-; Main receive buffer lives above the stack and below IM2 work RAM.
+; Main receive buffer occupies #C000-#DFFF; CRC and queue work RAM follow it.
 ; Runtime read cap and reserved buffer size must match (see Wifi.haveData).
 ; CRC-16 table (Wifi.crc16_table) sits at #E000, after the 8K RX buffer.
 MAX_CHUNK = 8192       ; #2000 bytes per UART chunk into buffer
 buffer = #C000
-
-; Both targets keep the stack above RX/CRC work RAM and the manifest at #B000.
-; The 6.6 KB between the CRC table and the IM2 area was free on Classic too; it
-; only kept the older layout to protect installed loaders.
-stack_top = #FBFE
-queue_buf = #B000
+queue_buf = #E300
 QUEUE_BUF_SIZE = #1000
-; Keep headroom so modest feature growth cannot silently hit the manifest.
-CODE_QUEUE_MIN_MARGIN = 64
+
+; Both targets share the same high-memory map. The payload ceiling ends at
+; #BFC0, leaving 64 bytes before the receive buffer at #C000.
+stack_top = #FBFE
+CODE_RX_MIN_GAP = 64
 STACK_MIN_GAP = #0400
 
-    ASSERT PAYLOAD_ADDR + PAYLOAD_MAX <= queue_buf, "Loader payload limit overlaps queue manifest buffer!"
-    ASSERT $ <= PAYLOAD_ADDR + PAYLOAD_MAX, "Payload exceeds target loader limit!"
-    ASSERT $ <= queue_buf, "Code overlaps queue manifest buffer! Current: ", $
-    ASSERT queue_buf - $ >= CODE_QUEUE_MIN_MARGIN, "Code-queue margin too small! Current gap: ", queue_buf - $
-    ASSERT queue_buf + QUEUE_BUF_SIZE <= buffer, "Queue manifest buffer overlaps receive buffer!"
-    ASSERT buffer + MAX_CHUNK <= #FC00, "Receive buffer overlaps IM2 area!"
-    ASSERT buffer + MAX_CHUNK <= Wifi.crc16_table, "Receive buffer overlaps CRC table!"
-    ASSERT Wifi.crc16_table + Wifi.CRC16_TABLE_SIZE <= #FC00, "CRC table overlaps IM2 area!"
-    ASSERT Wifi.crc16_table + Wifi.CRC16_TABLE_SIZE + STACK_MIN_GAP <= stack_top, "Stack gap too small!"
+    ASSERT PAYLOAD_ADDR + PAYLOAD_MAX + CODE_RX_MIN_GAP <= buffer, "Payload max must end at #BFC0 with a 64-byte RX gap!"
+    ASSERT $ <= PAYLOAD_ADDR + PAYLOAD_MAX, "Payload exceeds common loader limit!"
+    ASSERT $ + CODE_RX_MIN_GAP <= buffer, "Code leaves no 64-byte RX gap! Current: ", $
+    ASSERT buffer + MAX_CHUNK <= Wifi.crc16_table, "RX buffer must occupy #C000-#DFFF!"
+    ASSERT Wifi.crc16_table + Wifi.CRC16_TABLE_SIZE <= Wifi.file_line, "CRC table must occupy #E000-#E1FF!"
+    ASSERT Wifi.file_line + Wifi.QUEUE_MAX_FILES + 1 <= queue_buf, "Queue line table overlaps queue buffer!"
+    ASSERT Wifi.operation_state_end <= queue_buf, "BRXQ v3 operation state overlaps queue buffer!"
+    ASSERT Wifi.queue_page_ptrs_end <= queue_buf, "Queue page pointer cache overlaps queue buffer!"
+    ASSERT queue_buf + QUEUE_BUF_SIZE + STACK_MIN_GAP <= stack_top, "Queue end leaves no stack gap!"
     ASSERT stack_top < #FC00, "Stack overlaps IM2 area!"
     ASSERT EsxDOS.dir_buffer + EsxDOS.DIR_BUFFER_SIZE <= Display.glyph_buf, "dir_buffer overlaps #7F00 scratch!"
     ASSERT Display.glyph_buf + 8 <= Wifi.hdr_buf, "glyph_buf overlaps hdr_buf!"

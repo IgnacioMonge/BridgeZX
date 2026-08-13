@@ -53,13 +53,9 @@ attrRowBase:
 putStr:
     ld a, (hl) : inc hl : and a : ret z
     cp 32 : jr nc, .isChar       ; >= 32 = printable
-    cp 13 : jr z, .isCR
+    cp 13 : jr z, .isChar
     cp 16 : jr z, .handleINK
     jr putStr                    ; unsupported controls: ignore byte
-.isCR:
-    push hl
-    call putC
-    pop hl : jr putStr
 .isChar:
     push hl
     call putC
@@ -553,6 +549,8 @@ draw_hline_only:
 ; showStatus - Display centered double-height status on rows 22-23
 ; Input: HL = pointer to null-terminated string
 ;        C = attribute byte for both rows
+; Contract: strings are at most 42 characters; enables interrupts and returns
+; with them enabled. EI/HALT supplies the frame synchronization even to DI callers.
 ; Destroys: AF, BC, DE, HL
 ; ============================================
 last_status_ptr: dw 0
@@ -571,19 +569,14 @@ showStatus:
     ld (.ss_col), a
     pop hl
     pop bc
-    ; 2. Full status changes sync to a frame (cleaner wipe).
+    ; 2. Full status changes sync to a frame (cleaner wipe). Row 21 is the
+    ; persistent separator owned by the shell/progress renderer.
     ei : halt : di
     push hl : push bc
-    ld a, 21 : ld c, #47
-    call setAttr
-    ld hl, #50A0
-    call clearRow
     ld hl, #50C0
     call clearRow
     ld hl, #50E0
     call clearRow
-    ld a, 21 : ld e, 5
-    call draw_hline_only
     pop bc : pop hl
     push bc
     ; Hide the single-height source while the slow font renderer builds it.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import io
 import socket
+import stat
 import struct
 import sys
 import tempfile
@@ -21,36 +22,57 @@ if str(ROOT) not in sys.path:
 from bridgezx import constants as C
 from bridgezx import cli
 from bridgezx.cli import _build_parser, cmd_send
-from bridgezx.config import load_config, remember_ip, save_config
+from bridgezx.config import load_config, remember_browse_dir, remember_ip, save_config
 from bridgezx.crc import crc16_ccitt_bytes, crc16_ccitt_file, crc16_ccitt_update
-from bridgezx.names import normalize_filename, resolve_filename_collisions
+from bridgezx.names import (
+    adapt_remote_component,
+    adapt_remote_path,
+    is_brzx_autoupdate_name,
+    leaf_of,
+    materialize_remote_paths,
+    normalize_filename,
+    resolve_filename_collisions,
+    resolve_remote_path_collisions,
+    validate_remote_path,
+)
 from bridgezx.protocol import (
     QUEUE_MANIFEST_SIZE_BYTES,
     QUEUE_MANIFEST_VERSION,
+    build_cancel_frame,
     build_file_frame,
+    build_queue_manifest_header,
     build_queue_manifest_payload,
     build_manifest_frame,
+    count_remote_directories,
+    encode_brxq_name,
     is_lain_ack,
     is_lain_file_error,
     lain_data_header,
     lain_handshake_packet,
+    queue_manifest_payload_size,
+    validate_queue_manifest_payload,
 )
 from bridgezx.transfer import (
     ProbeResult,
     ProbeStatus,
+    ProgressSnapshot,
     TransferResult,
     _abort_socket,
     _connect,
+    _notify_operation_cancel,
     _parse_probe_reply,
     _recv_probe_reply,
     _recv_reply,
     _send_file_payload,
-    collect_paths,
+    _validated_queue_sizes,
+    build_remote_path_map,
+    group_by_remote_dir,
+    remote_dir_of,
     send_queue,
+    _partition_queue,
     _connect_failure,
     probe,
     validate_port,
-    validate_queue,
     validate_server_payload,
     validate_transfer_plan,
     wait_until_ready,
@@ -78,6 +100,32 @@ class TestCrc(unittest.TestCase):
         finally:
             Path(path).unlink(missing_ok=True)
 
+    def test_expected_file_size_rejects_growth_and_shrinkage(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "data.bin"
+            path.write_bytes(b"ABC")
+            self.assertEqual(
+                crc16_ccitt_file(path, expected_size=3),
+                crc16_ccitt_bytes(b"ABC"),
+            )
+            with self.assertRaisesRegex(OSError, "changed while preparing"):
+                crc16_ccitt_file(path, expected_size=2)
+            with self.assertRaisesRegex(OSError, "changed while preparing"):
+                crc16_ccitt_file(path, expected_size=4)
+
+    def test_file_progress_reports_chunks_and_honours_cancel(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "data.bin"
+            path.write_bytes(b"A" * 10)
+            chunks = []
+            self.assertEqual(
+                crc16_ccitt_file(path, chunk_size=4, on_chunk=chunks.append),
+                crc16_ccitt_bytes(path.read_bytes()),
+            )
+            self.assertEqual(chunks, [4, 4, 2])
+            with self.assertRaisesRegex(InterruptedError, "cancelled"):
+                crc16_ccitt_file(path, cancel=lambda: True)
+
 
 class TestNames(unittest.TestCase):
     def test_normalize(self):
@@ -101,8 +149,8 @@ class TestNames(unittest.TestCase):
 
     def test_accents(self):
         paths = ["/tmp/FOO.É", "/tmp/FOO.È"]
-        names = resolve_filename_collisions(paths)
-        self.assertNotEqual(names[paths[0]], names[paths[1]])
+        with self.assertRaisesRegex(ValueError, "ASCII"):
+            resolve_filename_collisions(paths)
 
     def test_extension_and_base_edges(self):
         self.assertEqual(normalize_filename("/tmp/   "), "FILE")
@@ -110,54 +158,941 @@ class TestNames(unittest.TestCase):
         self.assertEqual(normalize_filename("disk.abcdef"), "DISK.ABC")
         self.assertEqual(normalize_filename("123456789.tap", 12), "12345612.TAP")
 
+    def test_materialize_remote_paths_is_target_aware_and_order_independent(self):
+        logical = ["Foo/a.tap", "foo/b.tap", "Foo/A.TAP"]
+        classic = materialize_remote_paths(logical, "classic")
+        reordered = materialize_remote_paths(list(reversed(logical)), "classic")
+        self.assertEqual(
+            dict(zip(logical, classic)),
+            dict(zip(reversed(logical), reordered)),
+        )
+        self.assertEqual(classic, ["FOO/A1.TAP", "FOO1/B.TAP", "FOO/A.TAP"])
+        next_identity = ["Foo/a.tap", "bar/b.tap", "Foo/C.TAP"]
+        self.assertEqual(materialize_remote_paths(next_identity, "next"), next_identity)
+        next_collision = ["Foo/A", "foo/B", "Foo/a"]
+        self.assertEqual(
+            materialize_remote_paths(next_collision, "next"),
+            ["Foo/A", "foo1/B", "Foo/a1"],
+        )
+        with self.assertRaisesRegex(ValueError, "Unknown"):
+            materialize_remote_paths(logical, None)
+
+    def test_unicode_names_are_adapted_before_target_materialization(self):
+        logical = [
+            "Prueba - copia/Prueba más largo/Dustín con nombre largo.tap",
+            "Prueba - copia/Málaga/Narco Police.TAP",
+        ]
+        self.assertEqual(adapt_remote_component("más Łódź"), "mas Lodz")
+        self.assertEqual(adapt_remote_path("Málaga/Dustín.tap"), "Malaga/Dustin.tap")
+        self.assertEqual(
+            materialize_remote_paths(logical, "next"),
+            [
+                "Prueba - copia/Prueba mas largo/Dustin con nombre largo.tap",
+                "Prueba - copia/Malaga/Narco Police.TAP",
+            ],
+        )
+        self.assertEqual(
+            materialize_remote_paths(logical, "classic"),
+            ["PRUEBA__/PRUEBA_M/DUSTIN_C.TAP", "PRUEBA__/MALAGA/NARCO_PO.TAP"],
+        )
+
+    def test_backtick_is_adapted_before_next_collision_planning(self):
+        logical = ["Dir`name/File`.tap", "Dir_name/File_.tap"]
+        self.assertEqual(adapt_remote_component("File`.tap"), "File_.tap")
+        self.assertEqual(
+            materialize_remote_paths(logical, "next"),
+            ["Dir_name1/File_.tap", "Dir_name/File_.tap"],
+        )
+
+    def test_unicode_adaptation_collisions_are_stable(self):
+        logical = ["Málaga/A.tap", "Malaga/B.tap"]
+        forward = materialize_remote_paths(logical, "next")
+        reverse = materialize_remote_paths(list(reversed(logical)), "next")
+        self.assertEqual(dict(zip(logical, forward)), dict(zip(reversed(logical), reverse)))
+        self.assertEqual(len({path.casefold() for path in forward}), 2)
+
+    def test_materializer_aliases_casefold_and_dir_file_siblings(self):
+        logical = ["x/item/a.tap", "x/item", "FOO/A.TAP", "foo/a.tap"]
+        actual = materialize_remote_paths(logical, "classic")
+        self.assertEqual(actual[0], "X/ITEM/A.TAP")
+        self.assertEqual(actual[1], "X/ITEM1")
+        self.assertEqual(actual[2], "FOO/A.TAP")
+        self.assertEqual(actual[3], "FOO1/A.TAP")
+        self.assertEqual(
+            dict(zip(logical, actual)),
+            dict(
+                zip(
+                    reversed(logical),
+                    materialize_remote_paths(list(reversed(logical)), "classic"),
+                )
+            ),
+        )
+
+
+    def test_classic_materializer_matches_reference_for_large_collision_batch(self):
+        logical = [f"root/samebase{index:03d}.tap" for index in range(999)]
+        expected: dict[str, str] = {}
+        used_fold: set[str] = set()
+        for raw in sorted(
+            (path.rsplit("/", 1)[-1] for path in logical),
+            key=lambda value: (value.casefold(), value),
+        ):
+            suffix = 0
+            alias = normalize_filename(raw, suffix)
+            while alias.casefold() in used_fold:
+                suffix += 1
+                alias = normalize_filename(raw, suffix)
+            used_fold.add(alias.casefold())
+            expected[f"root/{raw}"] = f"ROOT/{alias}"
+
+        with patch(
+            "bridgezx.names.normalize_filename", wraps=normalize_filename
+        ) as norm:
+            actual = materialize_remote_paths(logical, "classic")
+
+        self.assertEqual(actual, [expected[path] for path in logical])
+        self.assertEqual(len({path.casefold() for path in actual}), 999)
+        # The old restart-from-zero allocator performs ~500k normalizations;
+        # the cursor should stay linear in entries plus allocated suffixes.
+        self.assertLess(norm.call_count, 3_000)
+
+    def test_classic_materializer_keeps_cross_family_used_namespace(self):
+        logical = ["root/AB.TAP", "root/AB.tap", "root/AB1.TAP"]
+        actual = materialize_remote_paths(logical, "classic")
+        self.assertEqual(actual, ["ROOT/AB.TAP", "ROOT/AB1.TAP", "ROOT/AB11.TAP"])
+
 
 class TestLocalInputs(unittest.TestCase):
-    def test_collect_paths_expands_file_and_directory_and_rejects_missing(self):
+    def test_queue_size_capture_stats_each_entry_once(self):
+        entries = [Mock(spec=Path), Mock(spec=Path)]
+        for index, entry in enumerate(entries, start=1):
+            entry.stat.return_value = SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644,
+                st_size=index,
+            )
+
+        self.assertEqual(_validated_queue_sizes(entries), [1, 2])
+        for entry in entries:
+            entry.stat.assert_called_once_with()
+            entry.is_file.assert_not_called()
+
+class TestHierarchicalPaths(unittest.TestCase):
+    def test_build_remote_path_map_files_and_dirs(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            direct = root / "direct.tap"
-            direct.write_bytes(b"D")
-            folder = root / "folder"
-            nested = folder / "nested"
+            top = root / "game.tap"
+            top.write_bytes(b"G")
+            src = root / "src"
+            nested = src / "lib"
             nested.mkdir(parents=True)
-            first = folder / "a.tap"
-            second = nested / "b.tap"
-            first.write_bytes(b"A")
-            second.write_bytes(b"B")
+            main = src / "main.bas"
+            util = nested / "util.bas"
+            main.write_bytes(b"M")
+            util.write_bytes(b"U")
+
+            planned = build_remote_path_map([top, src])
+            by_local = {path: remote for path, remote in planned}
+            self.assertEqual(by_local[top.resolve()], "game.tap")
+            self.assertEqual(by_local[main.resolve()], "src/main.bas")
+            self.assertEqual(by_local[util.resolve()], "src/lib/util.bas")
+
+    def test_send_destination_prefix_is_materialized_for_both_targets(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "My Game.tap"
+            path.write_bytes(b"G")
+
+            for target, expected in (
+                ("classic", "GAMES/ARCADE/MY_GAME.TAP"),
+                ("next", "Games/Arcade/My Game.tap"),
+            ):
+                with self.subTest(target=target):
+                    with (
+                        patch(
+                            "bridgezx.transfer.materialize_remote_paths",
+                            wraps=materialize_remote_paths,
+                        ) as materialize,
+                        patch(
+                            "bridgezx.transfer._handshake",
+                            return_value=frozenset({"q3"}),
+                        ),
+                        patch("bridgezx.transfer._connect", return_value=Mock()),
+                        patch("bridgezx.transfer._send_all"),
+                        patch("bridgezx.transfer._send_file_payload"),
+                        patch(
+                            "bridgezx.transfer._recv_reply",
+                            side_effect=("ok", "ok"),
+                        ),
+                    ):
+                        result = send_queue(
+                            "192.0.2.1",
+                            [path],
+                            destination="Games/Arcade",
+                            target=target,
+                        )
+
+                self.assertTrue(result.ok)
+                materialize.assert_called_once_with(
+                    ["Games/Arcade/My Game.tap"], target
+                )
+                self.assertEqual(
+                    materialize_remote_paths(
+                        ["Games/Arcade/My Game.tap"], target
+                    ),
+                    [expected],
+                )
+
+    def test_send_destination_prefix_keeps_directory_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / "Bundle"
+            folder.mkdir()
+            (folder / "game.tap").write_bytes(b"G")
+            with patch(
+                "bridgezx.transfer.materialize_remote_paths",
+                side_effect=ValueError("stop after planning"),
+            ) as materialize:
+                result = send_queue(
+                    "192.0.2.1",
+                    [folder],
+                    destination="Library",
+                    target="next",
+                )
+
+            self.assertFalse(result.ok)
+            materialize.assert_called_once_with(
+                ["Library/Bundle/game.tap"], "next"
+            )
+
+    def test_send_destination_rejects_absolute_or_overlong_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "game.tap"
+            path.write_bytes(b"G")
+            for destination in ("/GAMES", "A" * (C.MAX_REL_PATH_LEN + 1)):
+                with self.subTest(destination=destination), patch(
+                    "bridgezx.transfer.probe"
+                ) as probe:
+                    result = send_queue(
+                        "192.0.2.1",
+                        [path],
+                        destination=destination,
+                    )
+                    self.assertFalse(result.ok)
+                    self.assertTrue(result.queue_invalid)
+                    probe.assert_not_called()
+
+    def test_destination_alias_growth_is_validated_after_target_probe(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = [root / "a-.tap", root / "a_.tap"]
+            for path in paths:
+                path.write_bytes(b"G")
+            destination = "ABCDEFGH/" * 13 + "ABC"
+            self.assertEqual(len(destination), 120)
+
+            for target in ("classic", "next"):
+                with (
+                    self.subTest(target=target),
+                    patch(
+                        "bridgezx.transfer.probe",
+                        return_value=ProbeResult(
+                            ProbeStatus.READY,
+                            "Ready",
+                            target=target,
+                        ),
+                    ) as probe,
+                    patch(
+                        "bridgezx.transfer._handshake",
+                        return_value=frozenset({"q3"}),
+                    ),
+                    patch(
+                        "bridgezx.transfer._connect",
+                        return_value=Mock(),
+                    ) as connect,
+                    patch("bridgezx.transfer._send_all"),
+                    patch("bridgezx.transfer._send_file_payload"),
+                    patch(
+                        "bridgezx.transfer._recv_reply",
+                        side_effect=("ok", "ok", "ok"),
+                    ),
+                ):
+                    result = send_queue(
+                        "192.0.2.1",
+                        paths,
+                        destination=destination,
+                    )
+
+                probe.assert_called_once()
+                if target == "classic":
+                    self.assertFalse(result.ok)
+                    self.assertTrue(result.queue_invalid)
+                    self.assertIn("exceeds 127 bytes", result.message)
+                    connect.assert_not_called()
+                else:
+                    self.assertTrue(result.ok)
+                    connect.assert_called_once()
+
+    def test_every_remote_dir_is_contiguous(self):
+        # The ZX opens a directory header whenever an entry's directory
+        # differs from the previous entry's, so a split directory draws its
+        # header twice. Mixing loose files with folders used to split them.
+        def dirs(planned):
+            return [remote_dir_of(remote) for _local, remote in planned]
+
+        def contiguous(seq):
+            seen, prev = set(), object()
+            for d in seq:
+                if d != prev:
+                    if d in seen:
+                        return False
+                    seen.add(d)
+                    prev = d
+            return True
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            one = root / "one.tap"
+            two = root / "two.tap"
+            one.write_bytes(b"1")
+            two.write_bytes(b"2")
+            game = root / "MyGame"
+            (game / "src").mkdir(parents=True)
+            (game / "a.asm").write_bytes(b"A")
+            (game / "src" / "e.asm").write_bytes(b"E")
+
+            planned = build_remote_path_map([one, game, two])
+            self.assertFalse(contiguous(["A", "B", "A"]), "guard sanity")
+            self.assertTrue(contiguous(dirs(planned)), dirs(planned))
+
+            # group_by_remote_dir also fixes a queue assembled drop by drop,
+            # which is what the GUI hands to send_queue.
+            drop_by_drop = [
+                ("x", "ONE.TAP"),
+                ("y", "MYGAME/A.ASM"),
+                ("z", "TWO.TAP"),
+                ("w", "MYGAME/SRC/E.ASM"),
+            ]
+            grouped = group_by_remote_dir(drop_by_drop)
+            self.assertTrue(contiguous([remote_dir_of(r) for _l, r in grouped]))
+            # Order inside a directory is preserved.
+            self.assertEqual(
+                [r for _l, r in grouped if remote_dir_of(r) == ""],
+                ["ONE.TAP", "TWO.TAP"],
+            )
+
+    def test_remote_tree_order_is_files_first_natural_and_deterministic(self):
+        scrambled = [
+            ("deep10", "Game/Code 10/deep10.tap"),
+            ("root10", "root10.tap"),
+            ("code10", "Game/Code 10/file10.tap"),
+            ("root2", "root2.tap"),
+            ("code2", "Game/Code 2/file2.tap"),
+            ("game10", "Game/game10.tap"),
+            ("game2", "Game/game2.tap"),
+            ("deep2", "Game/Code 10/deep2.tap"),
+        ]
+        expected = [
+            "root2.tap",
+            "root10.tap",
+            "Game/game2.tap",
+            "Game/game10.tap",
+            "Game/Code 2/file2.tap",
+            "Game/Code 10/deep2.tap",
+            "Game/Code 10/deep10.tap",
+            "Game/Code 10/file10.tap",
+        ]
+        self.assertEqual([r for _l, r in group_by_remote_dir(scrambled)], expected)
+        self.assertEqual(
+            group_by_remote_dir(list(reversed(scrambled))),
+            group_by_remote_dir(scrambled),
+        )
+
+    def test_build_remote_path_map_skips_git_and_overlong(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            root.mkdir()
+            keep = root / "ok.tap"
+            keep.write_bytes(b"K")
+            git_obj = root / ".git" / "objects" / "ab"
+            git_obj.mkdir(parents=True)
+            (git_obj / "deadbeef").write_bytes(b"G")
+            backup = root / ".backup-a-plus-20260624-131545"
+            backup.mkdir()
+            for index in range(5):
+                (backup / f"file{index}.md").write_bytes(b"B")
+            # Long components still exceed the common path cap when deep.
+            deep = root
+            for i in range(16):
+                deep = deep / f"lev{i:04d}"
+            deep.mkdir(parents=True)
+            (deep / "toolong.bas").write_bytes(b"T")
+            skipped: list[str] = []
+            planned = build_remote_path_map([root], skipped=skipped)
+            remotes = {remote for _p, remote in planned}
+            self.assertIn("proj/ok.tap", remotes)
+            self.assertTrue(all(".git" not in r and "git/" not in r for r in remotes))
+            self.assertTrue(any(s == "tooling" for s in skipped))
+            self.assertTrue(
+                any("exceeds" in s.lower() and "toolong.bas" in s for s in skipped)
+            )
+            backup_skips = [s for s in skipped if backup.name in s]
+            self.assertEqual(len(backup_skips), 1)
+            self.assertTrue(backup_skips[0].startswith("Skipped folder "))
+
+    def test_gui_planning_skips_empty_and_hidden_files_but_strict_callers_reject(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "drop"
+            root.mkdir()
+            keep = root / "game.tap"
+            empty = root / "PARTY VERSION - NOT FOR RELEASE!"
+            hidden = root / ".DS_Store"
+            keep.write_bytes(b"K")
+            empty.write_bytes(b"")
+            hidden.write_bytes(b"metadata")
+
+            skipped: list[str] = []
+            planned = build_remote_path_map([root], skipped=skipped)
 
             self.assertEqual(
-                collect_paths([direct, folder]),
-                [direct.resolve(), first.resolve(), second.resolve()],
+                [(path.name, remote) for path, remote in planned],
+                [("game.tap", "drop/game.tap")],
             )
-            with self.assertRaisesRegex(FileNotFoundError, "missing.tap"):
-                collect_paths([root / "missing.tap"])
+            self.assertTrue(
+                any(
+                    empty.name in reason and "empty or unavailable" in reason
+                    for reason in skipped
+                )
+            )
+            self.assertTrue(any(hidden.name in reason for reason in skipped))
 
-    def test_validate_queue_boundaries(self):
-        with self.assertRaisesRegex(ValueError, "No files"):
-            validate_queue([])
+            with self.assertRaisesRegex(ValueError, "empty or unavailable"):
+                build_remote_path_map([empty])
+
+            only_skipped: list[str] = []
+            self.assertEqual(
+                build_remote_path_map([empty, hidden], skipped=only_skipped),
+                [],
+            )
+            self.assertEqual(len(only_skipped), 2)
+
+            empty_folder = Path(td) / "empty-folder"
+            empty_folder.mkdir()
+            with self.assertRaisesRegex(ValueError, "No transferable files"):
+                build_remote_path_map([empty_folder], skipped=[])
+
+    def test_send_queue_rejects_overlong_child_before_network(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "file.bin"
-            path.write_bytes(b"A")
-            validate_queue([path] * C.MAX_QUEUE_FILES)
-            with self.assertRaisesRegex(ValueError, "Queue limit"):
-                validate_queue([path] * (C.MAX_QUEUE_FILES + 1))
+            root = Path(td) / "proj"
+            root.mkdir()
+            (root / "ok.tap").write_bytes(b"K")
+            deep = root
+            for i in range(16):
+                deep = deep / f"lev{i:04d}"
+            deep.mkdir(parents=True)
+            (deep / "toolong.bas").write_bytes(b"T")
 
-            path.write_bytes(b"")
-            with self.assertRaisesRegex(ValueError, "empty"):
-                validate_queue([path])
+            with (
+                patch("bridgezx.transfer._handshake") as handshake,
+                patch("bridgezx.transfer._connect") as connect,
+            ):
+                result = send_queue("192.0.2.1", [root], target="classic")
 
-            two_mib = 2 * 1024 * 1024
-            self.assertEqual(C.MAX_SINGLE_FILE_BYTES, two_mib)
-            with path.open("wb") as stream:
-                stream.truncate(two_mib)
-            validate_queue([path])
-            with path.open("wb") as stream:
-                stream.truncate(two_mib + 1)
-            with self.assertRaisesRegex(ValueError, "2 MB limit"):
-                validate_queue([path])
+            self.assertFalse(result.ok)
+            self.assertIn("toolong.bas", result.message)
+            self.assertIn("exceeds", result.message.lower())
+            handshake.assert_not_called()
+            connect.assert_not_called()
+
+    def test_same_local_dir_keeps_one_remote_dir(self):
+        entries = [
+            ("/a/game/main.tap", ["game", "main.tap"]),
+            ("/b/demo/main.tap", ["demo", "main.tap"]),
+            ("/a/game/other.tap", ["game", "other.tap"]),
+        ]
+        names = resolve_remote_path_collisions(entries)
+        self.assertEqual(names["/a/game/main.tap"], "game/main.tap")
+        self.assertEqual(names["/b/demo/main.tap"], "demo/main.tap")
+        self.assertEqual(names["/a/game/other.tap"], "game/other.tap")
+
+    def test_two_local_folders_with_same_name_do_not_merge(self):
+        # Distinct projects with an exact remote collision get one suffix.
+        entries = [
+            ("/a/MyGame/x.tap", ["MyGame", "x.tap"]),
+            ("/b/MyGame/y.tap", ["MyGame", "y.tap"]),
+        ]
+        names = resolve_remote_path_collisions(entries)
+        self.assertEqual(names["/a/MyGame/x.tap"], "MyGame/x.tap")
+        self.assertEqual(names["/b/MyGame/y.tap"], "MyGame1/y.tap")
+
+    def test_nested_dirs_disambiguate_per_remote_parent(self):
+        # DATA under two different roots keeps its name: different parents.
+        entries = [
+            ("/a/game/data/l.bin", ["game", "data", "l.bin"]),
+            ("/b/demo/data/l.bin", ["demo", "data", "l.bin"]),
+        ]
+        names = resolve_remote_path_collisions(entries)
+        self.assertEqual(names["/a/game/data/l.bin"], "game/data/l.bin")
+        self.assertEqual(names["/b/demo/data/l.bin"], "demo/data/l.bin")
+
+    def test_same_leaf_in_same_dir_still_suffixes_the_leaf(self):
+        entries = [
+            ("/a/game/source-a", ["game", "main.tap"]),
+            ("/a/game/source-b", ["game", "main.tap"]),
+        ]
+        names = resolve_remote_path_collisions(entries)
+        self.assertEqual(names["/a/game/source-a"], "game/main.tap")
+        self.assertEqual(names["/a/game/source-b"], "game/main1.tap")
+
+    def test_long_names_keep_case_spaces_and_old_83_prefixes(self):
+        entries = [
+            ("/a/Long Game Name.tap", ["Long Game Name.tap"]),
+            ("/a/Long Game Notes.tap", ["Long Game Notes.tap"]),
+        ]
+        names = resolve_remote_path_collisions(entries)
+        self.assertEqual(names[entries[0][0]], "Long Game Name.tap")
+        self.assertEqual(names[entries[1][0]], "Long Game Notes.tap")
+        self.assertNotEqual(names[entries[0][0]], names[entries[1][0]])
+
+    def test_remote_path_validation_and_brzx_leaf(self):
+        validate_remote_path("SRC/MAIN.BAS")
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            validate_remote_path("A" * (C.MAX_REL_PATH_LEN + 1))
+        with self.assertRaisesRegex(ValueError, "Empty"):
+            validate_remote_path("SRC//MAIN.BAS")
+        with self.assertRaisesRegex(ValueError, "Empty"):
+            validate_remote_path("SRC/   /MAIN.BAS")
+        with self.assertRaisesRegex(ValueError, "Invalid"):
+            validate_remote_path("SRC/.hidden")
+        with self.assertRaisesRegex(ValueError, "ASCII"):
+            validate_remote_path("Juegos/Málaga.tap")
+        with self.assertRaisesRegex(ValueError, "Absolute or dotted"):
+            validate_remote_path("/MAIN.TAP")
+        self.assertTrue(is_brzx_autoupdate_name("BRZX"))
+        self.assertFalse(is_brzx_autoupdate_name("SRC/BRZX"))
+        self.assertFalse(is_brzx_autoupdate_name("BRZX.BIN"))
+        with tempfile.TemporaryDirectory() as td:
+            other = Path(td) / "a.tap"
+            other.write_bytes(b"A")
+            # Hierarchical BRZX must not force multi-file autoupdate rules.
+            validate_transfer_plan([other], {str(other): "SRC/BRZX"})
+
+    def test_leaf_of_remote_path(self):
+        self.assertEqual(leaf_of("GAME.TAP"), "GAME.TAP")
+        self.assertEqual(leaf_of("SRC/MAIN.BAS"), "MAIN.BAS")
+        self.assertEqual(leaf_of("A/B/C.BIN"), "C.BIN")
+        self.assertEqual(leaf_of(""), "")
+
+    def test_brxq_manifest_always_version_3(self):
+        """Flat and hierarchical queues both use the self-contained v3 body."""
+        self.assertEqual(QUEUE_MANIFEST_VERSION, 3)
+        flat = build_queue_manifest_payload(["GAME.TAP", "DEMO.BAS"], 10, sizes=[4, 6])
+        self.assertEqual(flat[4], QUEUE_MANIFEST_VERSION)
+        self.assertEqual(flat[5], 2)
+        # Entry 1 name GAME.TAP at offset 40+8=48 after name_len byte at 47.
+        self.assertEqual(flat[47], 8)
+        self.assertEqual(flat[48:56], b"GAME.TAP")
+
+        hier = build_queue_manifest_payload(
+            ["GAME.TAP", "SRC/MAIN.BAS"], 10, sizes=[4, 6]
+        )
+        self.assertEqual(hier[4], QUEUE_MANIFEST_VERSION)
+        # First entry still leaf
+        self.assertEqual(hier[47], 8)
+        self.assertEqual(hier[48:56], b"GAME.TAP")
+        # Second entry: index(1)+size(6)+name_len(1)+name
+        off = 40 + (1 + 6 + 1 + 8)  # header + entry1 GAME.TAP
+        self.assertEqual(hier[off], 2)  # index 2
+        name_len = hier[off + 7]
+        self.assertEqual(name_len, len(b"SRC/MAIN.BAS"))
+        self.assertEqual(hier[off + 8 : off + 8 + name_len], b"SRC/MAIN.BAS")
+        # Never silent-flatten hierarchical path in encode
+        self.assertEqual(encode_brxq_name("SRC/MAIN.BAS"), b"SRC/MAIN.BAS")
+
+    def test_brxq_path_and_manifest_boundaries(self):
+        path127 = "AAAAAAAA/" * 13 + "BBBBBB.TAP"
+        path128 = "AAAAAAAA/" * 13 + "BBBBBBB.TAP"
+        self.assertEqual(len(path127), 127)
+        self.assertEqual(encode_brxq_name(path127), path127.encode("ascii"))
+        with self.assertRaisesRegex(ValueError, "127"):
+            encode_brxq_name(path128)
+
+        exact = ["A" * 33] * 98 + ["B" * 30]
+        self.assertEqual(
+            len(build_queue_manifest_payload(exact, 99, sizes=[1] * 99)),
+            C.BRZX_QUEUE_BUF_BYTES,
+        )
+        self.assertEqual(queue_manifest_payload_size(exact), C.BRZX_QUEUE_BUF_BYTES)
+        exact_unique = [f"{index:02d}" + "A" * 31 for index in range(98)] + [
+            "B" * 30
+        ]
+        self.assertEqual(
+            queue_manifest_payload_size(
+                materialize_remote_paths(exact_unique, "next")
+            ),
+            C.BRZX_QUEUE_BUF_BYTES,
+        )
+        with self.assertRaisesRegex(ValueError, "4097"):
+            build_queue_manifest_payload(
+                ["A" * 33] * 98 + ["B" * 31], 99, sizes=[1] * 99
+            )
+
+    def test_queue_partition_is_greedy_minimal_and_ordered(self):
+        exact = ["A" * 33] * 98 + ["B" * 30]
+        self.assertEqual(_partition_queue(exact), [(0, 99)])
+
+        over = ["A" * 33] * 98 + ["B" * 31]
+        self.assertEqual(_partition_queue(over), [(0, 98), (98, 99)])
+
+        long_names = ["A" * 127] * 61
+        self.assertEqual(
+            _partition_queue(long_names),
+            [(0, 30), (30, 60), (60, 61)],
+        )
+
+        self.assertEqual(
+            _partition_queue([f"FILE{index:03d}.TAP" for index in range(100)]),
+            [(0, 99), (99, 100)],
+        )
+        self.assertEqual(
+            _partition_queue([f"FILE{index:03d}.TAP" for index in range(198)]),
+            [(0, 99), (99, 198)],
+        )
+        self.assertEqual(
+            _partition_queue([f"FILE{index:03d}.TAP" for index in range(199)]),
+            [(0, 99), (99, 198), (198, 199)],
+        )
+
+    def test_manifest_wire_limit_is_independent_from_logical_queue_limit(self):
+        names = [f"FILE{index:03d}.TAP" for index in range(100)]
+        with self.assertRaisesRegex(ValueError, "1..99"):
+            build_queue_manifest_payload(names, 100, sizes=[1] * 100)
+        with self.assertRaisesRegex(ValueError, "1..99"):
+            build_queue_manifest_header(b"x", 100)
+        with self.assertRaisesRegex(ValueError, "1..99"):
+            queue_manifest_payload_size(names)
+
+    def test_global_collision_materialization_crosses_wire_frontier_once(self):
+        logical = [f"COLLIDE{chr(0xE000 + index)}.tap" for index in range(100)]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            files = []
+            for index in range(100):
+                path = root / f"file{index:03d}.tap"
+                path.write_bytes(b"X")
+                files.append(path)
+
+            def complete_payload(
+                _sock, _path, *, expected_size, on_chunk, **_kwargs
+            ):
+                on_chunk(expected_size)
+
+            for target in ("classic", "next"):
+                with self.subTest(target=target):
+                    with (
+                        patch(
+                            "bridgezx.transfer.materialize_remote_paths",
+                            wraps=materialize_remote_paths,
+                        ) as materialize,
+                        patch("bridgezx.transfer._handshake", return_value=frozenset({"q3"})),
+                        patch("bridgezx.transfer._connect", return_value=Mock()),
+                        patch("bridgezx.transfer._send_all"),
+                        patch(
+                            "bridgezx.transfer._send_file_payload",
+                            side_effect=complete_payload,
+                        ),
+                        patch(
+                            "bridgezx.transfer._recv_reply",
+                            side_effect=["ok"] * 102,
+                        ),
+                    ):
+                        result = send_queue(
+                            "192.0.2.1",
+                            files,
+                            remote_names=logical,
+                            target=target,
+                        )
+
+                    actual = materialize_remote_paths(logical, target)
+                    self.assertTrue(result.ok)
+                    self.assertEqual(materialize.call_count, 1)
+                    self.assertEqual(len({name.casefold() for name in actual}), 100)
+                    self.assertEqual(
+                        _partition_queue(actual), [(0, 99), (99, 100)]
+                    )
+
+    def test_oversize_queue_keeps_all_files_and_uses_fresh_sessions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            files = []
+            remotes = []
+            for index in range(31):
+                path = root / f"f{index:02d}.tap"
+                path.write_bytes(b"X")
+                files.append(path)
+                remotes.append(f"{index:02d}" + "A" * 125)
+            sockets = [Mock(), Mock()]
+            replies = ["ok"] * 33  # two setup ACKs plus 31 file ACKs
+
+            def complete(_sock, _path, *, expected_size, on_chunk, **_kwargs):
+                on_chunk(expected_size)
+
+            with (
+                patch("bridgezx.transfer._handshake", return_value=frozenset({"q3"})) as handshake,
+                patch("bridgezx.transfer._connect", side_effect=sockets) as connect,
+                patch("bridgezx.transfer._send_all") as send_all,
+                patch("bridgezx.transfer._send_file_payload", side_effect=complete),
+                patch("bridgezx.transfer._recv_reply", side_effect=replies),
+            ):
+                result = send_queue(
+                    "192.0.2.1",
+                    files,
+                    remote_names=remotes,
+                    target="next",
+                )
+
+            self.assertTrue(result.ok)
+            self.assertEqual(result.files_sent, 31)
+            self.assertEqual(result.bytes_sent, 31)
+            self.assertEqual(handshake.call_count, 2)
+            self.assertEqual(connect.call_count, 2)
+            self.assertTrue(all(sock.close.called for sock in sockets))
+            sent_frames = [item.args[1] for item in send_all.call_args_list]
+            self.assertEqual((sent_frames[0][12], sent_frames[0][13]), (0, 30))
+            self.assertEqual((sent_frames[1][12], sent_frames[1][13]), (1, 30))
+            self.assertEqual((sent_frames[30][12], sent_frames[30][13]), (30, 30))
+            self.assertEqual((sent_frames[31][12], sent_frames[31][13]), (0, 1))
+            self.assertEqual((sent_frames[32][12], sent_frames[32][13]), (1, 1))
+
+    def test_100_file_queue_repeats_op_id_and_global_offsets_across_sessions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            files = []
+            remotes = []
+            for index in range(100):
+                path = root / f"f{index:03d}.tap"
+                path.write_bytes(b"X")
+                files.append(path)
+                remotes.append(f"FILE{index:03d}.TAP")
+            sockets = [Mock(), Mock()]
+
+            def complete(_sock, _path, *, expected_size, on_chunk, **_kwargs):
+                on_chunk(expected_size)
+
+            with (
+                patch("bridgezx.transfer.secrets.randbits", side_effect=[0, 0x102030405060708]),
+                patch("bridgezx.transfer._handshake", return_value=frozenset({"q3"})) as handshake,
+                patch("bridgezx.transfer._connect", side_effect=sockets) as connect,
+                patch("bridgezx.transfer._send_all") as send_all,
+                patch("bridgezx.transfer._send_file_payload", side_effect=complete),
+                patch("bridgezx.transfer._recv_reply", side_effect=["ok"] * 102),
+            ):
+                result = send_queue(
+                    "192.0.2.1", files, remote_names=remotes, target="next"
+                )
+
+            self.assertTrue(result.ok)
+            self.assertEqual(result.files_sent, 100)
+            self.assertEqual(handshake.call_count, 2)
+            self.assertEqual(connect.call_count, 2)
+            manifests = [
+                call_args.args[1]
+                for call_args in send_all.call_args_list
+                if call_args.args[1][12] == 0
+            ]
+            self.assertEqual(len(manifests), 2)
+            bodies = [frame[23:] for frame in manifests]
+            self.assertEqual(struct.unpack_from("<Q", bodies[0], 18)[0], 0x102030405060708)
+            self.assertEqual(struct.unpack_from("<Q", bodies[1], 18)[0], 0x102030405060708)
+            self.assertEqual((bodies[0][5], bodies[1][5]), (99, 1))
+            self.assertEqual(struct.unpack_from("<HHH", bodies[0], 26), (100, 0, 1))
+            self.assertEqual(struct.unpack_from("<HHH", bodies[1], 26), (100, 99, 2))
+            self.assertEqual(struct.unpack_from("<H", bodies[0], 32)[0], 2)
+            self.assertEqual(struct.unpack_from("<H", bodies[1], 32)[0], 2)
+
+    def test_interbatch_acquisition_retries_before_manifest_bytes_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            files = []
+            remotes = []
+            for index in range(100):
+                path = root / f"f{index:03d}.tap"
+                path.write_bytes(b"X")
+                files.append(path)
+                remotes.append(f"FILE{index:03d}.TAP")
+            sockets = [Mock(), Mock()]
+            handshake_results = [frozenset({"q3"}), TimeoutError("acquire"), frozenset({"q3"})]
+            sent_manifests = 0
+
+            def complete(_sock, _path, *, expected_size, on_chunk, **_kwargs):
+                on_chunk(expected_size)
+
+            with (
+                patch("bridgezx.transfer._handshake", side_effect=handshake_results) as handshake,
+                patch("bridgezx.transfer._connect", side_effect=sockets) as connect,
+                patch("bridgezx.transfer._send_all"),
+                patch("bridgezx.transfer._send_file_payload", side_effect=complete),
+                patch("bridgezx.transfer._recv_reply", side_effect=["ok"] * 102),
+                patch("bridgezx.transfer.time.sleep"),
+            ):
+                result = send_queue(
+                    "192.0.2.1", files, remote_names=remotes, target="next"
+                )
+
+            self.assertTrue(result.ok)
+            self.assertEqual(handshake.call_count, 3)
+            self.assertEqual(connect.call_count, 2)
+
+    def test_interbatch_failure_after_manifest_byte_is_not_retried(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            files = []
+            remotes = []
+            for index in range(100):
+                path = root / f"f{index:03d}.tap"
+                path.write_bytes(b"X")
+                files.append(path)
+                remotes.append(f"FILE{index:03d}.TAP")
+            sockets = [Mock(), Mock()]
+            manifests = []
+
+            def complete(_sock, _path, *, expected_size, on_chunk, **_kwargs):
+                on_chunk(expected_size)
+
+            def send_frame(_sock, frame, **_kwargs):
+                if frame[12] == 0:
+                    manifests.append(frame)
+                    if len(manifests) == 2:
+                        raise OSError("manifest send failed")
+
+            with (
+                patch("bridgezx.transfer._handshake", return_value=frozenset({"q3"})) as handshake,
+                patch("bridgezx.transfer._connect", side_effect=sockets) as connect,
+                patch("bridgezx.transfer._send_all", side_effect=send_frame),
+                patch("bridgezx.transfer._send_file_payload", side_effect=complete),
+                patch("bridgezx.transfer._recv_reply", side_effect=["ok"] * 100),
+            ):
+                result = send_queue(
+                    "192.0.2.1", files, remote_names=remotes, target="next"
+                )
+
+            self.assertFalse(result.ok)
+            self.assertEqual(len(manifests), 2)
+            self.assertEqual(handshake.call_count, 2)
+            self.assertEqual(connect.call_count, 2)
+
+    def test_all_batch_bodies_are_validated_before_any_crc(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            files = []
+            remotes = []
+            for index in range(31):
+                path = root / f"f{index:02d}.tap"
+                path.write_bytes(b"X")
+                files.append(path)
+                remotes.append(f"{index:02d}" + "A" * 125)
+            events: list[str] = []
+
+            def body(*args, **kwargs):
+                events.append("body")
+                return build_queue_manifest_payload(*args, **kwargs)
+
+            def frame(*args, **kwargs):
+                events.append("crc")
+                return build_file_frame(*args, **kwargs)
+
+            with (
+                patch("bridgezx.transfer.build_queue_manifest_payload", side_effect=body),
+                patch("bridgezx.transfer.build_file_frame", side_effect=frame),
+                patch("bridgezx.transfer._handshake", return_value=frozenset({"q3"})),
+                patch("bridgezx.transfer._connect", return_value=Mock()),
+                patch("bridgezx.transfer._send_all"),
+                patch(
+                    "bridgezx.transfer._send_file_payload",
+                    side_effect=lambda _sock, _path, *, expected_size, on_chunk, **_kw: on_chunk(expected_size),
+                ),
+                patch("bridgezx.transfer._recv_reply", side_effect=["ok"] * 33),
+            ):
+                result = send_queue(
+                    "192.0.2.1",
+                    files,
+                    remote_names=remotes,
+                    target="next",
+                )
+
+            self.assertTrue(result.queue_invalid is False)
+            self.assertEqual(events[:2], ["body", "body"])
+            self.assertEqual(events.count("body"), 2)
+            self.assertEqual(events.count("crc"), 31)
+
+    def test_known_target_skips_probe_and_rejects_expected_mismatch_before_planning(self):
+        with (
+            patch("bridgezx.transfer.probe") as identity,
+            patch("bridgezx.transfer._handshake") as handshake,
+            patch("bridgezx.transfer._connect") as connect,
+        ):
+            result = send_queue(
+                "192.0.2.1",
+                [],
+                target="classic",
+                expected_target="next",
+            )
+        self.assertFalse(result.ok)
+        self.assertIn("target mismatch", result.message.lower())
+        identity.assert_not_called()
+        handshake.assert_not_called()
+        connect.assert_not_called()
+
+    def test_lain_leaf_and_brxq_path_preserve_exact_long_name(self):
+        """LAIN FN is the exact leaf; BRXQ carries the exact full path."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            src.mkdir()
+            main = src / "main.bas"
+            main.write_bytes(b"MAINDATA")
+            planned = build_remote_path_map([src])
+            self.assertEqual(len(planned), 1)
+            local, remote = planned[0]
+            self.assertEqual(remote, "src/main.bas")
+            self.assertEqual(leaf_of(remote), "main.bas")
+
+            body = build_queue_manifest_payload([remote], 8, sizes=[8])
+            self.assertEqual(body[4], QUEUE_MANIFEST_VERSION)
+            self.assertEqual(body[47], len(b"src/main.bas"))
+            self.assertEqual(body[48 : 48 + 12], b"src/main.bas")
+
+            fhdr, plen, _crc = build_file_frame(
+                local,
+                spectrum_name=leaf_of(remote),
+                index=1,
+                total=1,
+            )
+            self.assertEqual(plen, 8)
+            nlen = fhdr[14]
+            self.assertEqual(nlen, len(b"MAIN.BAS"))
+            self.assertEqual(fhdr[15 : 15 + nlen], b"main.bas")
+            self.assertNotIn(b"/", fhdr[15 : 15 + nlen])
+            self.assertLessEqual(nlen, 12)
 
 
 class TestConfigAndCli(unittest.TestCase):
+    def test_send_destination_parser_and_help(self):
+        parser = _build_parser()
+        args = parser.parse_args(
+            [
+                "send",
+                "192.0.2.1",
+                "game.tap",
+                "--destination",
+                "GAMES/ARCADE",
+            ]
+        )
+        self.assertEqual(args.destination, "GAMES/ARCADE")
+
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["send", "--help"])
+        self.assertIn("--destination REMOTE_PATH", output.getvalue())
+
     def test_update_target_parser_defaults_choices_and_help(self):
         parser = _build_parser()
         self.assertEqual(parser.parse_args(["update", "192.0.2.1"]).target, "classic")
@@ -183,8 +1118,11 @@ class TestConfigAndCli(unittest.TestCase):
             source.write_bytes(payload)
             sent = {}
 
-            def capture_send(ip, paths, port, *, quiet):
+            def capture_send(
+                ip, paths, port, *, quiet, target, expected_target
+            ):
                 sent.update(ip=ip, path=Path(paths[0]), port=port, quiet=quiet)
+                sent.update(target=target, expected_target=expected_target)
                 sent["bytes"] = sent["path"].read_bytes()
                 return 0
 
@@ -197,7 +1135,12 @@ class TestConfigAndCli(unittest.TestCase):
 
             validate.assert_called_once_with(source.resolve())
             send.assert_called_once_with(
-                "192.0.2.1", [str(sent["path"])], 7000, quiet=False
+                "192.0.2.1",
+                [str(sent["path"])],
+                7000,
+                quiet=False,
+                target="classic",
+                expected_target="classic",
             )
             self.assertEqual(sent["path"].name, "BRZX")
             self.assertEqual(sent["bytes"], payload)
@@ -217,9 +1160,13 @@ class TestConfigAndCli(unittest.TestCase):
                     sent["source"] = Path(source)
                     Path(destination).write_bytes(payload)
 
-                def capture_send(_ip, paths, _port, *, quiet):
+                def capture_send(
+                    _ip, paths, _port, *, quiet, target, expected_target
+                ):
                     sent["path"] = Path(paths[0])
                     sent["bytes"] = sent["path"].read_bytes()
+                    sent["target"] = target
+                    sent["expected_target"] = expected_target
                     self.assertFalse(quiet)
                     return 0
 
@@ -241,19 +1188,25 @@ class TestConfigAndCli(unittest.TestCase):
                 self.assertEqual(sent["source"], expected)
                 self.assertEqual(sent["path"].name, "BRZX")
                 self.assertEqual(sent["bytes"], payload)
+                self.assertEqual(sent["target"], target)
+                self.assertEqual(sent["expected_target"], target)
 
     def test_save_config_replaces_atomically_and_cleans_temporary(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(
-            "os.environ", {"XDG_CONFIG_HOME": td}
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.dict("os.environ", {"XDG_CONFIG_HOME": td}),
         ):
             save_config({"last_ip": "192.0.2.9", "ip_history": []})
             path = Path(td) / "bridgezx" / "config.json"
             self.assertEqual(load_config()["last_ip"], "192.0.2.9")
-            self.assertFalse(any(item.name.endswith(".tmp") for item in path.parent.iterdir()))
+            self.assertFalse(
+                any(item.name.endswith(".tmp") for item in path.parent.iterdir())
+            )
 
     def test_save_config_failure_preserves_old_file_and_cleans_temporary(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(
-            "os.environ", {"XDG_CONFIG_HOME": td}
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.dict("os.environ", {"XDG_CONFIG_HOME": td}),
         ):
             path = Path(td) / "bridgezx" / "config.json"
             path.parent.mkdir(parents=True)
@@ -262,11 +1215,14 @@ class TestConfigAndCli(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "replace"):
                     save_config({"last_ip": "new", "ip_history": []})
             self.assertEqual(path.read_text(encoding="utf-8"), '{"last_ip": "old"}\n')
-            self.assertFalse(any(item.name.endswith(".tmp") for item in path.parent.iterdir()))
+            self.assertFalse(
+                any(item.name.endswith(".tmp") for item in path.parent.iterdir())
+            )
 
     def test_remember_ip_deduplicates_caps_history_and_updates_last_ip(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(
-            "os.environ", {"XDG_CONFIG_HOME": td}
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.dict("os.environ", {"XDG_CONFIG_HOME": td}),
         ):
             for final_octet in range(1, 7):
                 remember_ip(f"192.0.2.{final_octet}")
@@ -279,16 +1235,32 @@ class TestConfigAndCli(unittest.TestCase):
         )
         self.assertEqual(cfg["last_ip"], "192.0.2.4")
 
+    def test_config_defaults_and_remembers_last_browse_directory(self):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.dict("os.environ", {"XDG_CONFIG_HOME": td}),
+        ):
+            self.assertEqual(load_config()["last_browse_dir"], "")
+            selected = Path(td) / "selected"
+            remember_browse_dir(selected)
+            cfg = load_config()
+
+        self.assertEqual(cfg["last_browse_dir"], str(selected))
+
     def test_ip_from_history_prefers_last_then_first_and_rejects_empty(self):
         cases = (
             ({"last_ip": " 192.0.2.1 ", "ip_history": ["192.0.2.2"]}, "192.0.2.1"),
             ({"last_ip": "", "ip_history": [" 192.0.2.2 "]}, "192.0.2.2"),
         )
         for cfg, expected in cases:
-            with self.subTest(cfg=cfg), patch.object(cli, "load_config", return_value=cfg):
+            with (
+                self.subTest(cfg=cfg),
+                patch.object(cli, "load_config", return_value=cfg),
+            ):
                 self.assertEqual(cli._ip_from_history(), expected)
-        with patch.object(cli, "load_config", return_value={}), self.assertRaisesRegex(
-            SystemExit, "No IP given"
+        with (
+            patch.object(cli, "load_config", return_value={}),
+            self.assertRaisesRegex(SystemExit, "No IP given"),
         ):
             cli._ip_from_history()
 
@@ -366,6 +1338,13 @@ class TestConfigAndCli(unittest.TestCase):
 
 
 class TestProtocol(unittest.TestCase):
+    def setUp(self):
+        self._handshake_patcher = patch(
+            "bridgezx.transfer._handshake", return_value=frozenset({"q3"})
+        )
+        self._handshake_patcher.start()
+        self.addCleanup(self._handshake_patcher.stop)
+
     def test_handshake(self):
         pkt = lain_handshake_packet("PING")
         self.assertEqual(pkt[:4], b"LAIN")
@@ -403,22 +1382,96 @@ class TestProtocol(unittest.TestCase):
             self.assertEqual(body[:4], b"BRXQ")
             self.assertEqual(body[4], QUEUE_MANIFEST_VERSION)
             self.assertEqual(body[5], 2)
-            self.assertEqual(body[19 : 19 + QUEUE_MANIFEST_SIZE_BYTES], b"4B    ")
-            self.assertEqual(struct.unpack_from("<H", hdr, 8)[0], crc16_ccitt_bytes(body))
-            fhdr, plen, crc = build_file_frame(p1, spectrum_name="A.TAP", index=1, total=2)
+            self.assertEqual(body[41 : 41 + QUEUE_MANIFEST_SIZE_BYTES], b"4B    ")
+            self.assertEqual(
+                struct.unpack_from("<H", hdr, 8)[0], crc16_ccitt_bytes(body)
+            )
+            fhdr, plen, crc = build_file_frame(
+                p1, spectrum_name="A.TAP", index=1, total=2
+            )
             self.assertEqual(plen, 4)
             self.assertEqual(struct.unpack_from("<H", fhdr, 8)[0], crc)
 
-    def test_manifest_blank_filename_uses_fallback(self):
-        body = build_queue_manifest_payload([Path("   ")], 1, sizes=[1])
-        self.assertEqual(body[25], 4)
-        self.assertEqual(body[26:30], b"FILE")
+    def test_brxq_v3_fixed_header_is_little_endian_and_self_contained(self):
+        body = build_queue_manifest_payload(
+            ["A.TAP", "DIR/B.TAP"],
+            10,
+            sizes=[4, 6],
+            op_id=0x0102030405060708,
+            global_files=100,
+            global_offset=7,
+            ordinal=2,
+            total_manifests=3,
+            global_bytes=0x01020304,
+            global_unique_dirs=0x1234,
+        )
+        self.assertEqual(len(body), 40 + (8 + 5) + (8 + 9))
+        self.assertEqual(body[:4], b"BRXQ")
+        self.assertEqual(body[4:6], b"\x03\x02")
+        self.assertEqual(struct.unpack_from("<I", body, 6)[0], 10)
+        self.assertEqual(struct.unpack_from("<Q", body, 18)[0], 0x0102030405060708)
+        self.assertEqual(
+            struct.unpack_from("<HHHHIH", body, 26),
+            (100, 7, 2, 3, 0x01020304, 0x1234),
+        )
+        self.assertEqual(body[40], 1)
+        self.assertEqual(body[47], 5)
+        self.assertEqual(body[48:53], b"A.TAP")
+        self.assertEqual(body[53], 2)
+        self.assertEqual(body[60], 9)
+        validate_queue_manifest_payload(
+            body,
+            expected_local_bytes=10,
+            expected_op_id=0x0102030405060708,
+            expected_global_files=100,
+            expected_global_bytes=0x01020304,
+            expected_global_unique_dirs=0x1234,
+            expected_offset=7,
+            expected_ordinal=2,
+            expected_total_manifests=3,
+        )
+        header = build_queue_manifest_header(body, 2)
+        self.assertEqual(header[12:15], b"\x00\x02\x08")
+        self.assertEqual(header[15:23], b"BRXQUEUE")
+
+    def test_brxq_v3_rejects_zero_op_id(self):
+        with self.assertRaisesRegex(ValueError, "nonzero"):
+            build_queue_manifest_payload(["A.TAP"], 1, sizes=[1], op_id=0)
+
+    def test_brx_cancel_is_correlated_and_little_endian(self):
+        frame = build_cancel_frame(0x0102030405060708)
+        self.assertEqual(frame[12:15], b"\x00\x01\x09")
+        self.assertEqual(frame[15:24], b"BRXCANCEL")
+        self.assertEqual(frame[24:28], b"BRXC")
+        self.assertEqual(frame[28:36], b"\x08\x07\x06\x05\x04\x03\x02\x01")
+        with self.assertRaisesRegex(ValueError, "nonzero"):
+            build_cancel_frame(0)
+
+    def test_manifest_can_report_unique_directory_count(self):
+        paths = [
+            "ROOT/A/ONE.TAP",
+            "ROOT/A/TWO.TAP",
+            "ROOT/B/THREE.TAP",
+        ]
+        self.assertEqual(count_remote_directories(paths), 3)
+        body = build_queue_manifest_payload(paths, 3, sizes=[1, 1, 1])
+        header = build_queue_manifest_header(body, 3)
+        self.assertEqual(header[14], 8)
+        self.assertEqual(header[15:23], b"BRXQUEUE")
+
+    def test_manifest_directory_count_is_global_and_exact(self):
+        paths = [f"D{i:03d}/FILE.TAP" for i in range(100)]
+        self.assertEqual(count_remote_directories(paths), 100)
+
+    def test_manifest_rejects_blank_filename(self):
+        with self.assertRaisesRegex(ValueError, "Empty"):
+            build_queue_manifest_payload([Path("   ")], 1, sizes=[1])
 
     def test_manifest_accepts_captured_sizes_without_statting_paths(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "missing.tap"
             body = build_queue_manifest_payload([path], 7, sizes=[7])
-            self.assertEqual(body[19:25], b"7B    ")
+            self.assertEqual(body[41:47], b"7B    ")
             with self.assertRaisesRegex(ValueError, "sizes"):
                 build_queue_manifest_payload([path], 7, sizes=[])
 
@@ -446,40 +1499,94 @@ class TestProtocol(unittest.TestCase):
             def recv(self, _size):
                 return next(self.chunks, b"")
 
-        expected = (True, "classic", "1.2.3")
+        expected = (True, "classic", "1.2.3", frozenset())
         self.assertEqual(
             _recv_probe_reply(
-                ReplySocket([b"OK\r\nBRI", b"DGEZX/1 classic 1.2.3\r\n"]), 1.0
+                ReplySocket([b"OK\r\nBRI", b"DGEZX/2 classic 1.2.3\r\n"]), 1.0
             ),
             expected,
         )
-        self.assertEqual(_parse_probe_reply(b"OK\r\n"), (True, None, None))
         self.assertEqual(
-            _parse_probe_reply(b"OK\r\nBRIDGEZX/1 next 2.0.0\r\n"),
-            (True, "next", "2.0.0"),
+            _parse_probe_reply(b"OK\r\n"),
+            (False, None, None, frozenset({"manual-install"})),
         )
         self.assertEqual(
-            _parse_probe_reply(b"OK\r\nBRIDGEZX/1 classic bad\r\n"),
-            (False, None, None),
+            _parse_probe_reply(b"OK\r\nBRIDGEZX/2 next 2.0.0\r\n"),
+            (True, "next", "2.0.0", frozenset()),
         )
+        self.assertEqual(
+            _parse_probe_reply(
+                b"OK\r\nBRIDGEZX/2 classic 1.2.3 q3,queue2\r\n"
+            ),
+            (True, "classic", "1.2.3", frozenset({"q3", "queue2"})),
+        )
+        self.assertEqual(
+            _parse_probe_reply(b"OK\r\nBRIDGEZX/1 classic 1.2.3\r\n"),
+            (False, None, None, frozenset({"manual-install"})),
+        )
+        self.assertEqual(
+            _parse_probe_reply(b"OK\r\nBRIDGEZX/2 classic bad\r\n"),
+            (False, None, None, frozenset()),
+        )
+
+    def test_q3_peer_receives_exact_manifest_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "A.TAP"
+            path.write_bytes(b"A")
+            sock = Mock()
+            with (
+                patch(
+                    "bridgezx.transfer._handshake",
+                    return_value=frozenset({"q3"}),
+                ) as handshake,
+                patch("bridgezx.transfer._connect", return_value=sock),
+                patch("bridgezx.transfer._send_all") as send_all,
+                patch("bridgezx.transfer._send_file_payload"),
+                patch("bridgezx.transfer._recv_reply", side_effect=("ok", "ok")),
+            ):
+                result = send_queue(
+                    "192.0.2.1",
+                    [path],
+                    remote_names=["ROOT/A.TAP"],
+                    target="classic",
+                    expected_version="1.2.3",
+                )
+
+            self.assertTrue(result.ok)
+            manifest_frame = send_all.call_args_list[0].args[1]
+            self.assertEqual(manifest_frame[14], 8)
+            self.assertEqual(manifest_frame[15:23], b"BRXQUEUE")
+            self.assertEqual(handshake.call_args.kwargs["expected_version"], "1.2.3")
 
     def test_manifest_er_is_not_reported_as_timeout(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
             sock = Mock()
             with (
                 patch("bridgezx.transfer._connect", return_value=sock),
                 patch("bridgezx.transfer._send_all"),
-                patch("bridgezx.transfer._recv_reply", side_effect=("ok", "er")),
+                patch("bridgezx.transfer._recv_reply", return_value="er"),
             ):
-                result = send_queue("192.0.2.1", [path])
+                result = send_queue("192.0.2.1", [path], target="classic")
             self.assertFalse(result.ok)
-            self.assertEqual(result.message, "Manifest rejected by Spectrum")
+            self.assertIn("Server rejected the transfer setup", result.message)
+            self.assertNotIn("BRXQ", result.message)
+
+    def test_manifest_er_message_hides_wire_details(self):
+        from bridgezx.transfer import _manifest_rejected_message
+
+        small = _manifest_rejected_message(b"x" * C.BRZXN_QUEUE_BUF_BYTES)
+        self.assertIn("transfer setup", small)
+        self.assertNotIn("BRXQ", small)
+
+        big = _manifest_rejected_message(b"x" * (C.BRZXN_QUEUE_BUF_BYTES + 1))
+        self.assertEqual(big, small)
+        self.assertNotIn("4096", big)
 
     def test_file_er_makes_completed_queue_fail(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
             sock = Mock()
             with (
@@ -488,10 +1595,10 @@ class TestProtocol(unittest.TestCase):
                 patch("bridgezx.transfer._send_file_payload"),
                 patch(
                     "bridgezx.transfer._recv_reply",
-                    side_effect=("ok", "ok", "er"),
+                    side_effect=("ok", "er"),
                 ),
             ):
-                result = send_queue("192.0.2.1", [path])
+                result = send_queue("192.0.2.1", [path], target="classic")
             self.assertFalse(result.ok)
             self.assertEqual(result.files_sent, 0)
             self.assertEqual(result.files_failed, 1)
@@ -500,7 +1607,7 @@ class TestProtocol(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             paths = []
             for index in range(4):
-                path = Path(td) / f"file{index}.tap"
+                path = Path(td) / f"FILE{index}.TAP"
                 path.write_bytes(bytes([index + 1]))
                 paths.append(path)
             sock = Mock()
@@ -513,19 +1620,19 @@ class TestProtocol(unittest.TestCase):
                 ),
                 patch(
                     "bridgezx.transfer._recv_reply",
-                    side_effect=("ok", "ok", "er", "er", "er", "ok"),
+                    side_effect=("ok", "ok", "er", "er", "er"),
                 ),
             ):
-                result = send_queue("192.0.2.1", paths)
+                result = send_queue("192.0.2.1", paths, target="classic")
 
             self.assertFalse(result.ok)
             self.assertEqual(result.files_failed, 3)
             self.assertEqual(result.files_sent, 1)
             self.assertEqual(result.bytes_sent, 4)
 
-    def test_prepared_size_is_used_when_file_changes_before_manifest(self):
+    def test_prepared_size_rejects_file_change_before_manifest_send(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
             sock = Mock()
             prepared = build_file_frame
@@ -538,29 +1645,36 @@ class TestProtocol(unittest.TestCase):
                 return frame
 
             def manifest(*args, **kwargs):
-                captured["frame"] = build_manifest_frame(*args, **kwargs)
-                return captured["frame"]
+                captured["body"] = build_queue_manifest_payload(*args, **kwargs)
+                return captured["body"]
 
             with (
                 patch("bridgezx.transfer.build_file_frame", side_effect=prepare),
-                patch("bridgezx.transfer.build_manifest_frame", side_effect=manifest),
+                patch(
+                    "bridgezx.transfer.build_queue_manifest_payload",
+                    side_effect=manifest,
+                ),
                 patch("bridgezx.transfer._connect", return_value=sock),
-                patch("bridgezx.transfer._send_all"),
-                patch("bridgezx.transfer._send_file_payload"),
+                patch("bridgezx.transfer._send_all") as send_all,
+                patch("bridgezx.transfer._send_file_payload") as send_payload,
+                patch("bridgezx.transfer._notify_operation_cancel"),
                 patch(
                     "bridgezx.transfer._recv_reply",
-                    side_effect=("ok", "ok", "ok"),
+                    side_effect=("ok", "ok"),
                 ),
             ):
-                result = send_queue("192.0.2.1", [path])
+                result = send_queue("192.0.2.1", [path], target="classic")
 
-            self.assertTrue(result.ok)
-            _header, body = captured["frame"]
-            self.assertEqual(body[19:25], b"1B    ")
+            self.assertFalse(result.ok)
+            self.assertIn("changed before transfer", result.message)
+            body = captured["body"]
+            self.assertEqual(body[41:47], b"1B    ")
+            self.assertEqual(send_all.call_count, 1)
+            send_payload.assert_not_called()
 
-    def test_file_headers_are_prepared_before_handshake(self):
+    def test_handshake_starts_before_file_headers_are_prepared(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
             sock = Mock()
             events = []
@@ -573,7 +1687,9 @@ class TestProtocol(unittest.TestCase):
                 patch("bridgezx.transfer.build_file_frame", side_effect=prepare),
                 patch(
                     "bridgezx.transfer._handshake",
-                    side_effect=lambda *args, **kwargs: events.append("handshake"),
+                    side_effect=lambda *args, **kwargs: (
+                        events.append("handshake") or frozenset({"q3"})
+                    ),
                 ),
                 patch("bridgezx.transfer._connect", return_value=sock),
                 patch("bridgezx.transfer._send_all"),
@@ -583,14 +1699,48 @@ class TestProtocol(unittest.TestCase):
                     side_effect=("ok", "ok"),
                 ),
             ):
-                result = send_queue("192.0.2.1", [path])
+                result = send_queue("192.0.2.1", [path], target="classic")
 
             self.assertTrue(result.ok)
-            self.assertLess(events.index("prepare"), events.index("handshake"))
+            self.assertLess(events.index("handshake"), events.index("prepare"))
+
+    def test_size_change_after_validation_cancels_the_accepted_manifest(self):
+        for captured_size, current_bytes in ((1, b"AB"), (2, b"A")):
+            with (
+                self.subTest(captured_size=captured_size),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                path = Path(td) / "A.TAP"
+                path.write_bytes(current_bytes)
+                with (
+                    patch(
+                        "bridgezx.transfer._validated_queue_sizes",
+                        return_value=[captured_size],
+                    ),
+                    patch(
+                        "bridgezx.transfer._handshake",
+                        return_value=frozenset({"q3"}),
+                    ) as handshake,
+                    patch("bridgezx.transfer._connect", return_value=Mock()),
+                    patch("bridgezx.transfer._send_all"),
+                    patch("bridgezx.transfer._recv_reply", return_value="ok"),
+                    patch("bridgezx.transfer._notify_operation_cancel") as notify,
+                ):
+                    result = send_queue(
+                        "192.0.2.1",
+                        [path],
+                        target="classic",
+                    )
+
+                self.assertFalse(result.ok)
+                self.assertTrue(result.queue_invalid)
+                self.assertIn("changed while preparing", result.message)
+                handshake.assert_called_once()
+                notify.assert_called_once()
 
     def test_header_preparation_remains_cancellable(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
             cancelled = False
 
@@ -600,18 +1750,29 @@ class TestProtocol(unittest.TestCase):
                 cancelled = True
                 return result
 
+            def send_frame(*_args, cancel=None, **_kwargs):
+                if cancel and cancel():
+                    raise InterruptedError("Transfer cancelled")
+
             with (
                 patch("bridgezx.transfer.build_file_frame", side_effect=prepare),
-                patch("bridgezx.transfer._handshake") as handshake,
+                patch(
+                    "bridgezx.transfer._handshake",
+                    return_value=frozenset({"q3"}),
+                ) as handshake,
+                patch("bridgezx.transfer._connect", return_value=Mock()),
+                patch("bridgezx.transfer._send_all", side_effect=send_frame),
+                patch("bridgezx.transfer._recv_reply", return_value="ok"),
                 self.assertRaisesRegex(InterruptedError, "cancelled"),
             ):
                 send_queue(
                     "192.0.2.1",
                     [path],
+                    target="classic",
                     cancel=lambda: cancelled,
                 )
 
-            handshake.assert_not_called()
+            handshake.assert_called_once()
 
     @staticmethod
     def _complete_payload(_sock, _path, *, expected_size, on_chunk, **_kwargs):
@@ -619,7 +1780,7 @@ class TestProtocol(unittest.TestCase):
 
     def test_missing_file_ack_is_an_unknown_outcome(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
             sock = Mock()
             with (
@@ -631,10 +1792,10 @@ class TestProtocol(unittest.TestCase):
                 ),
                 patch(
                     "bridgezx.transfer._recv_reply",
-                    side_effect=("ok", "ok", None),
+                    side_effect=("ok", None),
                 ),
             ):
-                result = send_queue("192.0.2.1", [path])
+                result = send_queue("192.0.2.1", [path], target="classic")
 
             self.assertFalse(result.ok)
             self.assertTrue(result.outcome_unknown)
@@ -643,7 +1804,7 @@ class TestProtocol(unittest.TestCase):
     def test_file_reply_link_failures_are_unknown_after_complete_payload(self):
         for status in ("timeout", "eof", "oserror"):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as td:
-                path = Path(td) / "a.tap"
+                path = Path(td) / "A.TAP"
                 path.write_bytes(b"A")
                 sock = Mock()
                 with (
@@ -655,35 +1816,42 @@ class TestProtocol(unittest.TestCase):
                     ),
                     patch(
                         "bridgezx.transfer._recv_reply",
-                        side_effect=("ok", "ok", status),
+                        side_effect=("ok", status),
                     ),
                 ):
-                    result = send_queue("192.0.2.1", [path])
+                    result = send_queue("192.0.2.1", [path], target="classic")
                 self.assertFalse(result.ok)
                 self.assertTrue(result.outcome_unknown)
 
     def test_keyboard_interrupt_before_payload_propagates_without_install_claim(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
+            sock = Mock()
             with (
                 patch(
                     "bridgezx.transfer.build_file_frame",
                     side_effect=KeyboardInterrupt,
                 ),
-                patch("bridgezx.transfer._handshake") as handshake,
+                patch(
+                    "bridgezx.transfer._handshake",
+                    return_value=frozenset({"q3"}),
+                ) as handshake,
+                patch("bridgezx.transfer._connect", return_value=sock),
+                patch("bridgezx.transfer._send_all"),
+                patch("bridgezx.transfer._recv_reply", return_value="ok"),
                 self.assertRaises(KeyboardInterrupt),
             ):
-                send_queue("192.0.2.1", [path])
-            handshake.assert_not_called()
+                send_queue("192.0.2.1", [path], target="classic")
+            handshake.assert_called_once()
 
     def test_keyboard_interrupt_during_header_aborts_socket(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
             sock = Mock()
             with (
-                patch("bridgezx.transfer._handshake"),
+                patch("bridgezx.transfer._handshake", return_value=frozenset({"q3"})),
                 patch("bridgezx.transfer._connect", return_value=sock),
                 patch(
                     "bridgezx.transfer._send_all",
@@ -692,19 +1860,21 @@ class TestProtocol(unittest.TestCase):
                 patch("bridgezx.transfer._recv_reply", return_value="ok"),
                 self.assertRaises(KeyboardInterrupt),
             ):
-                send_queue("192.0.2.1", [path])
+                send_queue("192.0.2.1", [path], target="classic")
             self.assertTrue(
-                any(call_args.args[:2] == (socket.SOL_SOCKET, socket.SO_LINGER)
-                    for call_args in sock.setsockopt.call_args_list)
+                any(
+                    call_args.args[:2] == (socket.SOL_SOCKET, socket.SO_LINGER)
+                    for call_args in sock.setsockopt.call_args_list
+                )
             )
 
     def test_keyboard_interrupt_during_partial_payload_aborts_socket(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
             sock = Mock()
             with (
-                patch("bridgezx.transfer._handshake"),
+                patch("bridgezx.transfer._handshake", return_value=frozenset({"q3"})),
                 patch("bridgezx.transfer._connect", return_value=sock),
                 patch("bridgezx.transfer._send_all"),
                 patch("bridgezx.transfer._recv_reply", return_value="ok"),
@@ -714,19 +1884,21 @@ class TestProtocol(unittest.TestCase):
                 ),
                 self.assertRaises(KeyboardInterrupt),
             ):
-                send_queue("192.0.2.1", [path])
+                send_queue("192.0.2.1", [path], target="classic")
             self.assertTrue(
-                any(call_args.args[:2] == (socket.SOL_SOCKET, socket.SO_LINGER)
-                    for call_args in sock.setsockopt.call_args_list)
+                any(
+                    call_args.args[:2] == (socket.SOL_SOCKET, socket.SO_LINGER)
+                    for call_args in sock.setsockopt.call_args_list
+                )
             )
 
     def test_keyboard_interrupt_after_payload_is_unknown_and_aborts_socket(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
             sock = Mock()
             with (
-                patch("bridgezx.transfer._handshake"),
+                patch("bridgezx.transfer._handshake", return_value=frozenset({"q3"})),
                 patch("bridgezx.transfer._connect", return_value=sock),
                 patch("bridgezx.transfer._send_all"),
                 patch(
@@ -739,15 +1911,17 @@ class TestProtocol(unittest.TestCase):
                 ),
                 self.assertRaisesRegex(KeyboardInterrupt, "Outcome unknown"),
             ):
-                send_queue("192.0.2.1", [path])
+                send_queue("192.0.2.1", [path], target="classic")
             self.assertTrue(
-                any(call_args.args[:2] == (socket.SOL_SOCKET, socket.SO_LINGER)
-                    for call_args in sock.setsockopt.call_args_list)
+                any(
+                    call_args.args[:2] == (socket.SOL_SOCKET, socket.SO_LINGER)
+                    for call_args in sock.setsockopt.call_args_list
+                )
             )
 
     def test_cancel_while_waiting_for_file_ack_is_unknown(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
             sock = Mock()
             with (
@@ -761,19 +1935,18 @@ class TestProtocol(unittest.TestCase):
                     "bridgezx.transfer._recv_reply",
                     side_effect=(
                         "ok",
-                        "ok",
                         InterruptedError("Transfer cancelled"),
                     ),
                 ),
             ):
-                result = send_queue("192.0.2.1", [path])
+                result = send_queue("192.0.2.1", [path], target="classic")
 
             self.assertFalse(result.ok)
             self.assertTrue(result.outcome_unknown)
 
     def test_cancel_from_final_progress_callback_is_unknown(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
             sock = Mock()
             sock.send.side_effect = lambda data: len(data)
@@ -793,6 +1966,7 @@ class TestProtocol(unittest.TestCase):
                 result = send_queue(
                     "192.0.2.1",
                     [path],
+                    target="classic",
                     progress_info=cancel_after_final_send,
                 )
 
@@ -801,7 +1975,7 @@ class TestProtocol(unittest.TestCase):
 
     def test_cancel_after_ack_does_not_overwrite_success(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "a.tap"
+            path = Path(td) / "A.TAP"
             path.write_bytes(b"A")
             sock = Mock()
 
@@ -818,28 +1992,271 @@ class TestProtocol(unittest.TestCase):
                 ),
                 patch(
                     "bridgezx.transfer._recv_reply",
-                    side_effect=("ok", "ok", "ok"),
+                    side_effect=("ok", "ok"),
                 ),
             ):
                 result = send_queue(
                     "192.0.2.1",
                     [path],
+                    target="classic",
                     progress_info=cancel_after_ack,
                 )
 
             self.assertTrue(result.ok)
             self.assertFalse(result.outcome_unknown)
 
+    @staticmethod
+    def _split_queue_fixture(root: Path) -> tuple[list[Path], list[str]]:
+        files = []
+        remotes = []
+        for index in range(31):
+            path = root / f"f{index:02d}.tap"
+            path.write_bytes(b"X")
+            files.append(path)
+            remotes.append(f"{index:02d}" + "A" * 125)
+        return files, remotes
+
+    def test_global_progress_has_one_done_and_no_wire_terms(self):
+        with tempfile.TemporaryDirectory() as td:
+            files, remotes = self._split_queue_fixture(Path(td))
+            snapshots: list[ProgressSnapshot] = []
+            sockets = [Mock(), Mock()]
+
+            with (
+                patch("bridgezx.transfer._handshake", return_value=frozenset({"q3"})),
+                patch("bridgezx.transfer._connect", side_effect=sockets),
+                patch("bridgezx.transfer._send_all"),
+                patch("bridgezx.transfer._send_file_payload", side_effect=self._complete_payload),
+                patch("bridgezx.transfer._recv_reply", side_effect=["ok"] * 33),
+            ):
+                result = send_queue(
+                    "192.0.2.1",
+                    files,
+                    remote_names=remotes,
+                    target="next",
+                    progress_info=snapshots.append,
+                )
+
+            self.assertTrue(result.ok)
+            self.assertEqual(result.files_sent, 31)
+            self.assertEqual(result.bytes_sent, 31)
+            planning = [s for s in snapshots if s.phase == "planning"]
+            self.assertEqual(len(planning), 31)
+            self.assertEqual(planning[-1].bytes_prepared, 31)
+            self.assertEqual(planning[0].bytes_sent, 0)
+            self.assertEqual(planning[-1].bytes_sent, 30)
+            self.assertEqual(planning[-1].percent, 100)
+            first_handshake = next(
+                index
+                for index, snapshot in enumerate(snapshots)
+                if snapshot.phase == "handshaking"
+            )
+            first_planning = next(
+                index
+                for index, snapshot in enumerate(snapshots)
+                if snapshot.phase == "planning"
+            )
+            self.assertLess(first_handshake, first_planning)
+            self.assertEqual(sum(s.phase == "done" for s in snapshots), 1)
+            self.assertEqual(snapshots[-1].percent, 100)
+            self.assertTrue(all(s.file_total == 31 for s in snapshots))
+            self.assertGreaterEqual(max(s.file_index for s in snapshots), 31)
+            forbidden = ("manifest", "brxq", "batch", "4096")
+            self.assertTrue(
+                all(not any(word in s.message.lower() for word in forbidden) for s in snapshots)
+            )
+
+    def test_second_batch_failure_aggregates_first_and_stops(self):
+        with tempfile.TemporaryDirectory() as td:
+            files, remotes = self._split_queue_fixture(Path(td))
+            attempts = 0
+
+            def fail_continuation(*_args, **_kwargs):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    return frozenset({"q3"})
+                raise TimeoutError("second session")
+
+            with (
+                patch(
+                    "bridgezx.transfer._handshake",
+                    side_effect=fail_continuation,
+                ) as handshake,
+                patch("bridgezx.transfer._connect", return_value=Mock()) as connect,
+                patch("bridgezx.transfer.C.INTERBATCH_ACQUIRE_DEADLINE_MS", 0),
+                patch("bridgezx.transfer._send_all"),
+                patch("bridgezx.transfer._send_file_payload", side_effect=self._complete_payload),
+                patch("bridgezx.transfer._recv_reply", side_effect=["ok"] * 31),
+            ):
+                result = send_queue(
+                    "192.0.2.1", files, remote_names=remotes, target="next"
+                )
+
+            self.assertFalse(result.ok)
+            self.assertEqual(result.files_sent, 30)
+            self.assertEqual(result.files_failed, 0)
+            self.assertEqual(result.bytes_sent, 30)
+            self.assertFalse(result.completed_with_errors)
+            self.assertFalse(result.outcome_unknown)
+            self.assertGreaterEqual(handshake.call_count, 2)
+            self.assertEqual(connect.call_count, 1)
+
+    def test_later_hard_failure_dominates_prior_file_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            files, remotes = self._split_queue_fixture(Path(td))
+            attempts = 0
+
+            def fail_continuation(*_args, **_kwargs):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    return frozenset({"q3"})
+                raise TimeoutError("second session")
+
+            with (
+                patch(
+                    "bridgezx.transfer._handshake",
+                    side_effect=fail_continuation,
+                ) as handshake,
+                patch("bridgezx.transfer._connect", return_value=Mock()) as connect,
+                patch("bridgezx.transfer.C.INTERBATCH_ACQUIRE_DEADLINE_MS", 0),
+                patch("bridgezx.transfer._send_all"),
+                patch(
+                    "bridgezx.transfer._send_file_payload",
+                    side_effect=self._complete_payload,
+                ),
+                patch(
+                    "bridgezx.transfer._recv_reply",
+                    side_effect=["ok", "er"] + ["ok"] * 29,
+                ),
+            ):
+                result = send_queue(
+                    "192.0.2.1", files, remote_names=remotes, target="next"
+                )
+
+            self.assertFalse(result.ok)
+            self.assertEqual(result.files_sent, 29)
+            self.assertEqual(result.files_failed, 1)
+            self.assertEqual(result.bytes_sent, 30)
+            self.assertFalse(result.completed_with_errors)
+            self.assertFalse(result.outcome_unknown)
+            self.assertGreaterEqual(handshake.call_count, 2)
+            self.assertEqual(connect.call_count, 1)
+
+    def test_second_batch_unknown_aggregates_first_and_stops(self):
+        with tempfile.TemporaryDirectory() as td:
+            files, remotes = self._split_queue_fixture(Path(td))
+            with (
+                patch("bridgezx.transfer._handshake", return_value=frozenset({"q3"})),
+                patch("bridgezx.transfer._connect", side_effect=[Mock(), Mock()]) as connect,
+                patch("bridgezx.transfer._send_all"),
+                patch("bridgezx.transfer._send_file_payload", side_effect=self._complete_payload),
+                patch(
+                    "bridgezx.transfer._recv_reply",
+                    side_effect=["ok"] * 31 + ["ok", "timeout"],
+                ),
+            ):
+                result = send_queue(
+                    "192.0.2.1", files, remote_names=remotes, target="next"
+                )
+
+            self.assertFalse(result.ok)
+            self.assertTrue(result.outcome_unknown)
+            self.assertEqual(result.files_sent, 30)
+            self.assertEqual(result.bytes_sent, 31)
+            self.assertEqual(connect.call_count, 2)
+
+    def test_file_error_completes_first_batch_and_continues_later_batch(self):
+        with tempfile.TemporaryDirectory() as td:
+            files, remotes = self._split_queue_fixture(Path(td))
+            snapshots = []
+            with (
+                patch("bridgezx.transfer._handshake", return_value=frozenset({"q3"})) as handshake,
+                patch("bridgezx.transfer._connect", return_value=Mock()) as connect,
+                patch("bridgezx.transfer._send_all"),
+                patch("bridgezx.transfer._send_file_payload", side_effect=self._complete_payload),
+                patch(
+                    "bridgezx.transfer._recv_reply",
+                    side_effect=["ok", "er"] + ["ok"] * 29 + ["ok", "ok"],
+                ),
+            ):
+                result = send_queue(
+                    "192.0.2.1",
+                    files,
+                    remote_names=remotes,
+                    target="next",
+                    progress_info=snapshots.append,
+                )
+
+            self.assertFalse(result.ok)
+            self.assertEqual(result.files_failed, 1)
+            self.assertEqual(result.files_sent, 30)
+            self.assertTrue(result.completed_with_errors)
+            self.assertFalse(result.outcome_unknown)
+            self.assertEqual(result.files_sent + result.files_failed, 31)
+            self.assertIn("31 file(s) processed", result.message)
+            self.assertEqual(handshake.call_count, 2)
+            self.assertEqual(connect.call_count, 2)
+            terminal = [snapshot for snapshot in snapshots if snapshot.phase == "done"]
+            self.assertEqual(len(terminal), 1)
+            self.assertEqual(
+                (terminal[0].percent, terminal[0].file_index, terminal[0].file_total),
+                (100, 31, 31),
+            )
+
+    def test_cancellation_after_first_batch_prevents_next_session(self):
+        with tempfile.TemporaryDirectory() as td:
+            files, remotes = self._split_queue_fixture(Path(td))
+            cancelled = False
+            snapshots = []
+
+            def on_info(snapshot):
+                nonlocal cancelled
+                snapshots.append(snapshot)
+                if snapshot.file_status == "ok" and snapshot.file_index == 30:
+                    cancelled = True
+
+            with (
+                patch("bridgezx.transfer._handshake", return_value=frozenset({"q3"})) as handshake,
+                patch("bridgezx.transfer._connect", return_value=Mock()) as connect,
+                patch("bridgezx.transfer._send_all") as send_all,
+                patch("bridgezx.transfer._send_file_payload", side_effect=self._complete_payload),
+                patch("bridgezx.transfer._recv_reply", side_effect=["ok"] * 32),
+                self.assertRaisesRegex(InterruptedError, "cancelled"),
+            ):
+                send_queue(
+                    "192.0.2.1",
+                    files,
+                    remote_names=remotes,
+                    target="next",
+                    cancel=lambda: cancelled,
+                    progress_info=on_info,
+                )
+
+            self.assertEqual(handshake.call_count, 1)
+            self.assertEqual(connect.call_count, 2)
+            cancel_frame = send_all.call_args_list[-1].args[1]
+            self.assertEqual(cancel_frame[15:24], b"BRXCANCEL")
+            self.assertEqual(cancel_frame[24:28], b"BRXC")
+
 
 class TestUpdateActivation(unittest.TestCase):
+    def setUp(self):
+        self._handshake_patcher = patch(
+            "bridgezx.transfer._handshake", return_value=frozenset({"q3"})
+        )
+        self._handshake_patcher.start()
+        self.addCleanup(self._handshake_patcher.stop)
+
     @staticmethod
     def _write_update(path: Path) -> Path:
         size = 32
         data = bytearray(size)
         data[0] = 0xC3
-        data[1:3] = (
-            C.BRZX_PAYLOAD_ADDRESS + C.BRZX_PAYLOAD_HEADER_BYTES
-        ).to_bytes(2, "little")
+        data[1:3] = (C.BRZX_PAYLOAD_ADDRESS + C.BRZX_PAYLOAD_HEADER_BYTES).to_bytes(
+            2, "little"
+        )
         data[3:7] = b"BRX1"
         data[7:9] = size.to_bytes(2, "little")
         path.write_bytes(data)
@@ -855,6 +2272,7 @@ class TestUpdateActivation(unittest.TestCase):
         *,
         expected_target: str | None = None,
         expected_version: str | None = None,
+        expected_capabilities: frozenset[str] = frozenset({"q3"}),
     ) -> tuple[TransferResult, Mock]:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -869,7 +2287,7 @@ class TestUpdateActivation(unittest.TestCase):
             ),
             patch(
                 "bridgezx.transfer._recv_reply",
-                side_effect=("ok", "ok", "ok"),
+                return_value="ok",
             ),
             patch(
                 "bridgezx.transfer.wait_until_ready",
@@ -880,8 +2298,10 @@ class TestUpdateActivation(unittest.TestCase):
                 "192.0.2.1",
                 [path],
                 port=7000,
+                target="classic",
                 expected_target=expected_target,
                 expected_version=expected_version,
+                expected_capabilities=expected_capabilities,
             )
         return result, wait
 
@@ -896,6 +2316,23 @@ class TestUpdateActivation(unittest.TestCase):
             port=7000,
             initial_delay_ms=C.UPDATE_RESTART_GRACE_MS,
             cancel=None,
+            required_capabilities=frozenset({"q3"}),
+        )
+
+    def test_update_waits_for_every_expected_capability(self):
+        expected = frozenset({"q3", "q4"})
+        result, wait = self._send_update(
+            ProbeResult(
+                ProbeStatus.READY,
+                "Ready",
+                capabilities=expected,
+            ),
+            expected_capabilities=expected,
+        )
+        self.assertTrue(result.ok)
+        self.assertEqual(
+            wait.call_args.kwargs["required_capabilities"],
+            expected,
         )
 
     def test_update_without_post_reload_probe_is_unconfirmed(self):
@@ -943,21 +2380,26 @@ class TestUpdateActivation(unittest.TestCase):
         sock = Mock()
         with (
             patch("bridgezx.transfer._connect", return_value=sock),
-            patch("bridgezx.transfer._send_all"),
+            patch("bridgezx.transfer._send_all") as send_all,
             patch(
                 "bridgezx.transfer._send_file_payload",
                 side_effect=self._complete_payload,
             ),
             patch(
                 "bridgezx.transfer._recv_reply",
-                side_effect=("ok", "ok", "er"),
+                return_value="er",
             ),
             patch("bridgezx.transfer.wait_until_ready") as wait,
         ):
-            result = send_queue("192.0.2.1", [path])
+            result = send_queue("192.0.2.1", [path], target="classic")
         self.assertFalse(result.ok)
         self.assertEqual(result.files_failed, 1)
+        self.assertTrue(result.completed_with_errors)
+        self.assertFalse(result.outcome_unknown)
+        self.assertIn("payload update", result.message)
+        self.assertIn("existing server is still running and available", result.message)
         self.assertNotIn("Update delivered", result.message)
+        self.assertTrue(all(b"BRXQ" not in call.args[1] for call in send_all.call_args_list))
         wait.assert_not_called()
 
 
@@ -1060,7 +2502,7 @@ class TestServerPayloadValidation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "BRZX"
             path.write_bytes(b"not an update")
-            result = send_queue("192.0.2.1", [path])
+            result = send_queue("192.0.2.1", [path], target="classic")
             self.assertFalse(result.ok)
             self.assertIn("BridgeZX/BridgeNext", result.message)
 
@@ -1100,7 +2542,9 @@ class TestProbeStatus(unittest.TestCase):
         for port in (-1, 0, 65536):
             with self.subTest(port=port):
                 self.assertFalse(validate_port(port))
-                self.assertEqual(probe("127.0.0.1", port=port).status, ProbeStatus.ERROR)
+                self.assertEqual(
+                    probe("127.0.0.1", port=port).status, ProbeStatus.ERROR
+                )
                 self.assertFalse(send_queue("127.0.0.1", [], port=port).ok)
 
     def test_recovery_retries_until_server_is_ready(self):
@@ -1141,9 +2585,7 @@ class TestProbeStatus(unittest.TestCase):
                 side_effect=lambda _seconds: events.append("sleep"),
             ),
         ):
-            result = wait_until_ready(
-                "192.0.2.1", attempts=1, initial_delay_ms=50
-            )
+            result = wait_until_ready("192.0.2.1", attempts=1, initial_delay_ms=50)
         self.assertIs(result, ready)
         self.assertEqual(events, ["sleep", "probe"])
 
@@ -1174,7 +2616,10 @@ class TestSocketAbort(unittest.TestCase):
         sock.getsockopt.return_value = 0
         active = []
         with (
-            patch("bridgezx.transfer.socket.getaddrinfo", return_value=self._address_info()),
+            patch(
+                "bridgezx.transfer.socket.getaddrinfo",
+                return_value=self._address_info(),
+            ),
             patch("bridgezx.transfer.socket.socket", return_value=sock),
             patch("bridgezx.transfer.select.select", return_value=([], [sock], [])),
         ):
@@ -1232,6 +2677,7 @@ class TestSocketAbort(unittest.TestCase):
         fallback.shutdown.assert_called_once_with(socket.SHUT_RDWR)
         fallback.close.assert_called_once_with()
 
+
 class TestPayloadSend(unittest.TestCase):
     class Socket:
         def __init__(self):
@@ -1252,6 +2698,43 @@ class TestPayloadSend(unittest.TestCase):
             _send_file_payload(sock, path, expected_size=3, stall_timeout_s=1.0)
             self.assertEqual(bytes(sock.data), b"abc")
 
+    def test_queue_restats_before_file_header_and_rejects_growth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "growing.bin"
+            path.write_bytes(b"abc")
+            sock = Mock()
+
+            def connect_after_growth(*_args, **_kwargs):
+                path.write_bytes(b"abcdef")
+                return sock
+
+            with (
+                patch(
+                    "bridgezx.transfer._handshake",
+                    return_value=frozenset({"q3"}),
+                ),
+                patch(
+                    "bridgezx.transfer._connect",
+                    side_effect=connect_after_growth,
+                ),
+                patch("bridgezx.transfer._send_all") as send_all,
+                patch("bridgezx.transfer._recv_reply", return_value="ok"),
+                patch("bridgezx.transfer._send_file_payload") as send_payload,
+                patch("bridgezx.transfer._notify_operation_cancel"),
+            ):
+                result = send_queue(
+                    "192.0.2.1",
+                    [path],
+                    remote_names=["GROWING.BIN"],
+                    target="classic",
+                )
+
+            self.assertFalse(result.ok)
+            self.assertFalse(result.outcome_unknown)
+            self.assertIn("changed while preparing", result.message)
+            self.assertEqual(send_all.call_count, 1)  # manifest only
+            send_payload.assert_not_called()
+
     def test_rejects_eof_before_declared_size(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "short.bin"
@@ -1261,16 +2744,52 @@ class TestPayloadSend(unittest.TestCase):
                     self.Socket(), path, expected_size=4, stall_timeout_s=1.0
                 )
 
+    def test_cancel_notification_retries_after_an_unanswered_attempt(self):
+        sockets = [Mock(), Mock()]
+        with (
+            patch("bridgezx.transfer._connect", side_effect=sockets) as connect,
+            patch("bridgezx.transfer._send_all") as send_all,
+            patch(
+                "bridgezx.transfer._recv_reply", side_effect=["timeout", "ok"]
+            ) as recv_reply,
+            patch("bridgezx.transfer.time.sleep"),
+        ):
+            _notify_operation_cancel("192.0.2.1", C.LAIN_PORT, 0x10203040)
+
+        self.assertEqual(connect.call_count, 2)
+        self.assertEqual(send_all.call_count, 2)
+        self.assertEqual(recv_reply.call_count, 2)
+        for sock in sockets:
+            sock.close.assert_called_once_with()
+
 
 class TestDeveloperCommands(unittest.TestCase):
+    def test_cli_forwards_destination_to_transfer_engine(self):
+        with (
+            patch(
+                "bridgezx.cli.send_queue",
+                return_value=TransferResult(True, "sent"),
+            ) as send,
+            patch("bridgezx.cli.remember_ip"),
+            patch("builtins.print"),
+        ):
+            exit_code = cmd_send(
+                "192.0.2.1",
+                ["a.tap"],
+                C.LAIN_PORT,
+                quiet=True,
+                destination="GAMES/ARCADE",
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(send.call_args.kwargs["destination"], "GAMES/ARCADE")
+
     def test_cli_keyboard_interrupt_returns_130_without_traceback(self):
         with (
             patch("bridgezx.cli.send_queue", side_effect=KeyboardInterrupt),
             patch("builtins.print") as output,
         ):
-            exit_code = cmd_send(
-                "192.0.2.1", ["a.tap"], C.LAIN_PORT, quiet=True
-            )
+            exit_code = cmd_send("192.0.2.1", ["a.tap"], C.LAIN_PORT, quiet=True)
 
         self.assertEqual(exit_code, 130)
         output.assert_called_once_with(
@@ -1285,9 +2804,7 @@ class TestDeveloperCommands(unittest.TestCase):
             ),
             patch("builtins.print") as output,
         ):
-            exit_code = cmd_send(
-                "192.0.2.1", ["a.tap"], C.LAIN_PORT, quiet=True
-            )
+            exit_code = cmd_send("192.0.2.1", ["a.tap"], C.LAIN_PORT, quiet=True)
 
         self.assertEqual(exit_code, 130)
         output.assert_called_once_with(
@@ -1304,9 +2821,7 @@ class TestDeveloperCommands(unittest.TestCase):
             patch("bridgezx.cli.send_queue", return_value=result),
             patch("builtins.print") as output,
         ):
-            exit_code = cmd_send(
-                "192.0.2.1", ["a.tap"], C.LAIN_PORT, quiet=True
-            )
+            exit_code = cmd_send("192.0.2.1", ["a.tap"], C.LAIN_PORT, quiet=True)
 
         self.assertEqual(exit_code, 1)
         output.assert_called_once_with(
@@ -1318,7 +2833,21 @@ class TestDeveloperCommands(unittest.TestCase):
         root_help = parser.format_help()
         self.assertIn("update", root_help)
         self.assertIn("Update server payload", root_help)
-        self.assertEqual(parser.parse_args(["update", "192.0.2.1", "server.bin"]).cmd, "update")
+        self.assertEqual(
+            parser.parse_args(["update", "192.0.2.1", "server.bin"]).cmd, "update"
+        )
+
+    def test_mac_bundle_is_resigned_after_version_metadata_changes(self):
+        script = (ROOT / "scripts/build.py").read_text(encoding="utf-8")
+        metadata = script.index("def _set_macos_bundle_version")
+        resign = script.index('"codesign", "--force"')
+        verify = script.index('"codesign", "--verify"')
+        install = script.rindex("_install_macos_bundle(root, bundle)")
+
+        self.assertLess(metadata, resign)
+        self.assertLess(resign, verify)
+        self.assertLess(verify, install)
+        self.assertIn('"encodings.idna"', script)
 
 
 if __name__ == "__main__":

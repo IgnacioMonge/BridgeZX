@@ -11,6 +11,11 @@ UTIL_SOURCE = (
 QUEUE_UI_SOURCE = (
     Path(__file__).resolve().parents[1] / "modules" / "queue_ui.asm"
 ).read_text(encoding="utf-8")
+UI_SOURCE = (
+    Path(__file__).resolve().parents[1] / "modules" / "ui.asm"
+).read_text(encoding="utf-8")
+
+ETA_MAX_SECONDS = 99 * 3600 + 59 * 60 + 59
 
 
 def disk_blocks_z80(byte_count: int) -> int:
@@ -23,10 +28,22 @@ def disk_blocks_z80(byte_count: int) -> int:
 def eta_seconds_z80(
     total_bytes: int, done_bytes: int, speed_kbs: int
 ) -> Optional[int]:
-    """Model the server's integer remaining-KB / average-KB/s ETA."""
+    """Model the server's bounded global remaining-KiB / live-KiB/s ETA."""
     if speed_kbs <= 0:
         return None
-    return ((total_bytes >> 10) - (done_bytes >> 10)) // speed_kbs
+    remaining_kb = max(0, total_bytes - done_bytes) >> 10
+    return min(remaining_kb // speed_kbs, ETA_MAX_SECONDS)
+
+
+def eta_hms_z80(
+    total_bytes: int, done_bytes: int, speed_kbs: int
+) -> Optional[tuple[int, int, int]]:
+    seconds = eta_seconds_z80(total_bytes, done_bytes, speed_kbs)
+    if seconds is None:
+        return None
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return hours, minutes, seconds
 
 
 def manifest_step_valid(
@@ -53,19 +70,32 @@ def progress_gate_z80(total_bytes: int) -> int:
 
 
 def session_elapsed_z80(
-    files: list[tuple[int, int]], initial_seconds: int = 0
+    files: list[tuple[int, int]], initial_seconds: int = 0, tick_hz: int = 50
 ) -> tuple[int, int, int]:
-    """Model 32-bit session seconds plus the carried 0..49 tick remainder."""
+    """Model 24-bit file ticks and the session's carried fractional ticks."""
     seconds = initial_seconds
     ticks = 0
     for start, end in files:
-        whole_seconds, remainder = divmod((end - start) & 0xFFFF, 50)
+        whole_seconds, remainder = divmod((end - start) & 0xFFFFFF, tick_hz)
         seconds = (seconds + whole_seconds) & 0xFFFFFFFF
         ticks += remainder
-        if ticks >= 50:
+        if ticks >= tick_hz:
             seconds = (seconds + 1) & 0xFFFFFFFF
-            ticks -= 50
+            ticks -= tick_hz
     return seconds & 0xFFFF, seconds >> 16, ticks
+
+
+def transfer_speed_z80(
+    bytes_done: int, elapsed_ticks: int, tick_hz: int
+) -> Optional[tuple[int, bool]]:
+    """Model the exact-byte live rate: (stored display value, render-as-<1)."""
+    if bytes_done <= 0 or elapsed_ticks <= 0:
+        return None
+    numerator = bytes_done * (tick_hz // 2)
+    denominator = elapsed_ticks * 512
+    if numerator < denominator:
+        return 0, True
+    return min(99, (numerator + denominator // 2) // denominator), False
 
 
 def decimal_length_z80(text: str, max_digits: int, max_value: int) -> Optional[int]:
@@ -95,38 +125,115 @@ def div16_z80(dividend: int, divisor: int) -> tuple[int, int]:
     return quotient, remainder
 
 
+def div32_by8_z80(dividend: int, divisor: int) -> tuple[int, int]:
+    """Model Div32By8's restoring quotient register and byte remainder."""
+    if not 0 < divisor < 128:
+        raise ValueError("divisor must fit the routine's bounded byte contract")
+    quotient = dividend & 0xFFFFFFFF
+    remainder = 0
+    for _ in range(32):
+        remainder = (remainder << 1) | (quotient >> 31)
+        quotient = (quotient << 1) & 0xFFFFFFFF
+        if remainder >= divisor:
+            remainder -= divisor
+            quotient |= 1
+    return quotient, remainder
+
+
 def completion_row_z80(
-    files: int, errors: int, size: str, seconds: int, average_kbs: int
+    files: int,
+    directories: int,
+    errors: int,
+    size: str,
+    seconds: int,
+    average_kbs: int,
 ) -> str:
-    """Model the compact groups justified across the 64-column summary."""
+    """Model the fixed four-field, 64-column completion summary."""
+    count3 = lambda value: f"{value:02d}" if value < 100 else f"{value:03d}"
     hours, remainder = divmod(min(seconds, 99 * 3600 + 59 * 60 + 59), 3600)
     minutes, seconds = divmod(remainder, 60)
-    groups = (
-        f"FILES {files:02d} ERR {errors:02d}",
-        f"SIZE {size[:8].rstrip()}",
-        f"TIME {hours:02d}:{minutes:02d}:{seconds:02d}",
-        f"AVG {min(average_kbs, 999)} KB/s",
-    )
-    gap, extra = divmod(64 - sum(map(len, groups)), 3)
-    gaps = tuple(" " * (gap + (index < extra)) for index in range(3))
-    return gaps[0].join(groups[:2]) + gaps[1] + groups[2] + gaps[2] + groups[3]
+    dirs = count3(directories) if directories < 1000 else "999+"
+    fields = [" "] * 64
+
+    def place(column: int, text: str) -> None:
+        fields[column : column + len(text)] = text
+
+    place(0, f"FILES {count3(files)} DIR {dirs} ERR {count3(errors)}")
+    place(26, f"SIZE {size[:7].rstrip()}")
+    place(38, f"TIME {hours:02d}:{minutes:02d}:{seconds:02d}")
+    place(53, f"AVG {min(average_kbs, 99):>2} KB/s")
+    return "".join(fields)
+
+
+def completion_average_z80(
+    total_bytes: int, total_seconds: int, ticks: int = 0, tick_hz: int = 50
+) -> int:
+    """Model the completion average, including display saturation."""
+    if total_bytes <= 0:
+        return 0
+    denominator = total_seconds * 1024
+    if ticks:
+        denominator += (ticks * 1024 + tick_hz - 1) // tick_hz
+    if denominator <= 0:
+        return 99
+    return max(1, min(99, total_bytes // denominator))
 
 
 class TestServerArithmetic(unittest.TestCase):
-    def test_completion_row_justifies_compact_groups_and_saturates_time(self):
-        row = completion_row_z80(40, 8, "14.2M", 14 * 60 + 31, 16)
+    def test_completion_average_uses_total_bytes_without_early_kib_truncation(self):
+        self.assertEqual(completion_average_z80(512, 1), 1)
+        self.assertEqual(completion_average_z80(1536, 1), 1)
+        self.assertEqual(completion_average_z80(10 * 1024, 2), 5)
+        self.assertEqual(completion_average_z80(512, 0, 25), 1)
+        self.assertEqual(completion_average_z80(100 * 1024, 0, 25), 99)
+        self.assertEqual(completion_average_z80(2 * 1024 * 1024, 1), 99)
+        self.assertEqual(completion_average_z80(0, 1), 0)
+        stats = QUEUE_UI_SOURCE.split("QueuePrepareCompletionStats:", 1)[1].split(
+            "QueueDrawInfo:", 1
+        )[0]
+        self.assertNotIn("call ShiftRightN_32", stats)
+        self.assertIn("ld (calc_done_lo), hl", stats)
+        self.assertIn("ld (calc_total_lo), hl", stats)
+        self.assertIn(".rate_min:\n    ld hl, 1", stats)
+
+    def test_completion_row_is_operation_wide_and_saturates_time(self):
+        row = completion_row_z80(40, 6, 8, "14.2M", 14 * 60 + 31, 16)
         self.assertEqual(
             row,
-            "FILES 40 ERR 08     SIZE 14.2M     TIME 00:14:31     AVG 16 KB/s",
+            "FILES 40 DIR 06 ERR 08    SIZE 14.2M  TIME 00:14:31  AVG 16 KB/s",
         )
-        self.assertEqual((len(row), row[0], row[-1]), (64, "F", "s"))
-        wide = completion_row_z80(99, 99, "2048.0K", 0xFFFFFFFF, 999)
-        self.assertEqual(len(wide), 64)
+        self.assertTrue(row.startswith("FILES 40 DIR 06 ERR 08"))
+        self.assertEqual(len(row), 64)
+        wide = completion_row_z80(999, 1000, 999, "1998.0M", 0xFFFFFFFF, 999)
+        self.assertLessEqual(len(wide), 64)
+        self.assertEqual(
+            wide,
+            "FILES 999 DIR 999+ ERR 999SIZE 1998.0MTIME 99:59:59  AVG 99 KB/s",
+        )
+        self.assertTrue(wide.startswith("FILES 999 DIR 999+ ERR 999"))
         self.assertNotIn("|", wide)
         self.assertIn("ld de, (session_elapsed_sec_hi)", QUEUE_UI_SOURCE)
         self.assertIn("cp 100\n    jr nz, .hour_loop", QUEUE_UI_SOURCE)
         self.assertIn('msg_completion_time_max: db "99:59:59", 0', QUEUE_UI_SOURCE)
         self.assertIn("TIME 99:59:59", wide)
+
+    def test_completion_elements_keep_one_static_distribution(self):
+        cases = (
+            (50, 100, 2, "800B", 5, "AVG  5 KB/s"),
+            (600, 100, 20, "512K", 64, "AVG 64 KB/s"),
+            (999, 2, 0, "1.4M", 999, "AVG 99 KB/s"),
+        )
+        for files, directories, errors, size, average, avg_field in cases:
+            with self.subTest(files=files, directories=directories, size=size):
+                row = completion_row_z80(
+                    files, directories, errors, size, 14 * 60 + 31, average
+                )
+                self.assertEqual(len(row), 64)
+                self.assertEqual(row[0:5], "FILES")
+                self.assertEqual(row[26:30], "SIZE")
+                self.assertEqual(row[38:42], "TIME")
+                self.assertEqual(row[53:], avg_field)
+                self.assertTrue(row.endswith("KB/s"))
 
     def test_div16_handles_full_unsigned_divisor_range(self):
         for dividend, divisor in (
@@ -143,6 +250,21 @@ class TestServerArithmetic(unittest.TestCase):
         )[0]
         self.assertIn("adc hl, hl\n    jr c, .div_overflow", routine)
         self.assertIn(".div_overflow:\n", routine)
+
+    def test_div32_by8_covers_global_eta_range(self):
+        for dividend, divisor in (
+            (0, 1),
+            (1, 1),
+            (0xFFFF, 99),
+            (0x10000, 16),
+            (0x3FFFFF, 1),
+            (0xFFFFFFFF, 99),
+        ):
+            with self.subTest(dividend=dividend, divisor=divisor):
+                self.assertEqual(
+                    div32_by8_z80(dividend, divisor),
+                    divmod(dividend, divisor),
+                )
 
     def test_disk_blocks_round_up(self):
         for byte_count in (
@@ -163,10 +285,37 @@ class TestServerArithmetic(unittest.TestCase):
                     (byte_count + 511) // 512,
                 )
 
-    def test_eta_uses_average_speed_without_losing_high_bytes(self):
+    def test_eta_uses_global_remaining_bytes_and_saturates_hhmmss(self):
         self.assertEqual(eta_seconds_z80(1024 << 10, 512 << 10, 25), 20)
         self.assertEqual(eta_seconds_z80(2048 << 10, 256 << 10, 10), 179)
+        self.assertEqual(
+            eta_hms_z80(1 << 30, 512 << 20, 25),
+            (5, 49, 31),
+        )
+        self.assertEqual(eta_hms_z80(0xFFFFFFFF, 0, 1), (99, 59, 59))
+        self.assertEqual(eta_hms_z80(1024, 2048, 1), (0, 0, 0))
         self.assertIsNone(eta_seconds_z80(1024, 0, 0))
+
+        transfer = UI_SOURCE.split("UpdateTransferInfoAtTicks:", 1)[1].split(
+            ".paint:", 1
+        )[0]
+        self.assertIn("ld a, (queue_manifest_loaded)", transfer)
+        self.assertIn("ld hl, (operation_state_total_bytes)", transfer)
+        self.assertIn("ld hl, (session_bytes_lo)", transfer)
+        self.assertIn("ld bc, (done_lo)", transfer)
+        self.assertIn("call Div32By8", transfer)
+        self.assertIn("call StoreEtaSeconds32", transfer)
+        self.assertIn(".eta_file_remaining:", transfer)
+
+        divider = UI_SOURCE.split("Div32By8:", 1)[1].split(
+            "StoreEtaSeconds32:", 1
+        )[0]
+        self.assertIn("ld b, 32", divider)
+        self.assertIn("rla\n    cp c", divider)
+        renderer = QUEUE_UI_SOURCE.split("QueuePaintSpeedEta:", 1)[1].split(
+            "QueueDrawScrollIndicators:", 1
+        )[0]
+        self.assertIn("ld a, (xfer_eta_hour)", renderer)
 
     def test_manifest_step_binds_sequence_total_and_byte_budget(self):
         valid = (0, 3, 600, 0, 1, 3, 100)
@@ -194,8 +343,53 @@ class TestServerArithmetic(unittest.TestCase):
         self.assertEqual(session_elapsed_z80(((0, 49), (100, 101))), (1, 0, 0))
 
     def test_session_time_accumulates_across_tick_wrap_and_seconds_carry(self):
-        self.assertEqual(session_elapsed_z80(((0xFFF0, 0x0030),)), (1, 0, 14))
+        self.assertEqual(session_elapsed_z80(((0x00FFF0, 0x010030),)), (1, 0, 14))
         self.assertEqual(session_elapsed_z80(((0, 50),), 0xFFFF), (0, 1, 0))
+
+        elapsed = 0x10000 + 50
+        seconds, remainder = divmod(elapsed, 50)
+        self.assertEqual(
+            session_elapsed_z80(((0, elapsed),)),
+            (seconds & 0xFFFF, seconds >> 16, remainder),
+        )
+        self.assertEqual(
+            session_elapsed_z80(((0xFFFFF0, 0x000030),)),
+            (1, 0, 14),
+        )
+
+    def test_live_speed_uses_exact_bytes_and_marks_sub_one(self):
+        self.assertEqual(transfer_speed_z80(500, 10, 50), (2, False))
+        self.assertEqual(transfer_speed_z80(500, 10, 60), (3, False))
+        self.assertEqual(transfer_speed_z80(10, 50, 50), (0, True))
+        self.assertEqual(transfer_speed_z80(1, 1, 50), (0, True))
+        self.assertIsNone(transfer_speed_z80(500, 0, 50))
+
+    def test_live_speed_does_not_alias_at_the_16_bit_tick_wrap(self):
+        max_file = 2 * 1024 * 1024
+        self.assertEqual(transfer_speed_z80(max_file, 0x10000, 50), (2, False))
+        self.assertEqual(transfer_speed_z80(max_file, 0x10000, 60), (2, False))
+        self.assertEqual(transfer_speed_z80(max_file, 0x20000, 50), (0, True))
+
+        transfer = UI_SOURCE.split("UpdateTransferInfoAtTicks:", 1)[1].split(
+            ".paint:", 1
+        )[0]
+        self.assertIn(".saved_tick_hi", transfer)
+        self.assertIn("ld b, 9", transfer)
+        self.assertIn("jr c, .speed_subone", transfer)
+        self.assertNotIn("ld b, 10 : call ShiftRightN_32   ; HL = KB done", transfer)
+
+    def test_live_speed_accepts_short_samples_and_preserves_last_value(self):
+        transfer = UI_SOURCE.split("UpdateTransferInfoAtTicks:", 1)[1].split(
+            ".eta_file_remaining:", 1
+        )[0]
+        self.assertIn("or h : or l : ret z", transfer)
+        self.assertNotIn("cp 50", transfer)
+        self.assertNotIn("stats_tick_hz", transfer.split("push hl", 1)[0])
+        eta_paths = UI_SOURCE.split("UpdateTransferInfoAtTicks:", 1)[1].split(
+            ".paint:", 1
+        )[0]
+        self.assertGreaterEqual(eta_paths.count("or a : jr nz, .eta_"), 2)
+        self.assertIn('msg_speed_subone: db "<1", 0', QUEUE_UI_SOURCE)
 
     def test_active_ipd_length_accepts_only_bounded_decimal(self):
         self.assertEqual(decimal_length_z80("65535", 5, 65535), 65535)

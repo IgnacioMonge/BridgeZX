@@ -9,7 +9,7 @@ import sys
 import unittest
 from pathlib import Path
 from urllib.error import HTTPError
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -23,8 +23,10 @@ from bridgezx.updates import (
     ReleaseAsset,
     UpdateError,
     apply_update,
-    check_latest_release,
-    parse_release,
+    current_client_platform,
+    fetch_latest_release,
+    parse_update_manifest,
+    plan_updates,
     version_key,
 )
 
@@ -46,10 +48,10 @@ def asset(name: str, body: bytes) -> dict:
     }
 
 
-def release_json(version: str = "v1.2.3") -> tuple[bytes, bytes, bytes]:
+def legacy_release_json(version: str = "v1.2.3") -> bytes:
     classic = payload(b"BRX1")
     next_payload = payload(b"BRN1")
-    body = json.dumps(
+    return json.dumps(
         {
             "tag_name": version,
             "draft": False,
@@ -57,7 +59,52 @@ def release_json(version: str = "v1.2.3") -> tuple[bytes, bytes, bytes]:
             "assets": [asset("brzx.bin", classic), asset("brzxn.bin", next_payload)],
         }
     ).encode()
-    return body, classic, next_payload
+
+
+def component_release(
+    *,
+    release_version: str = "1.3",
+    client_version: str = "1.2",
+    server_version: str = "1.1",
+    protocol: str = "q3",
+) -> tuple[bytes, bytes, dict[str, bytes]]:
+    names = {
+        "windows-x64": f"BridgeZX-{client_version}-Windows-x64.zip",
+        "linux-x86_64": f"BridgeZX-{client_version}-Linux-x86_64.tar.gz",
+        "macos-arm64": f"BridgeZX-{client_version}-macOS-arm64.zip",
+        "macos-x86_64": f"BridgeZX-{client_version}-macOS-x86_64.zip",
+    }
+    server_names = {
+        "classic": f"brzx-{server_version}.bin",
+        "next": f"brzxn-{server_version}.bin",
+    }
+    manifest = json.dumps(
+        {
+            "schema": 1,
+            "release": release_version,
+            "protocol": protocol,
+            "client": {"version": client_version, "assets": names},
+            "servers": {
+                target: {"version": server_version, "asset": name}
+                for target, name in server_names.items()
+            },
+        }
+    ).encode()
+    blobs = {
+        **{name: f"archive:{name}".encode() for name in names.values()},
+        server_names["classic"]: payload(b"BRX1"),
+        server_names["next"]: payload(b"BRN1"),
+        "bridgezx-update.json": manifest,
+    }
+    index = json.dumps(
+        {
+            "tag_name": f"v{release_version}",
+            "draft": False,
+            "prerelease": False,
+            "assets": [asset(name, body) for name, body in blobs.items()],
+        }
+    ).encode()
+    return index, manifest, blobs
 
 
 class TestVersionsAndReleaseMetadata(unittest.TestCase):
@@ -65,12 +112,239 @@ class TestVersionsAndReleaseMetadata(unittest.TestCase):
         workflow = (ROOT.parent / ".github" / "workflows" / "release.yml").read_text(
             encoding="utf-8"
         )
-        for source, asset_name in (
-            ("server/build/brzx.bin", "brzx.bin"),
-            ("server/build/next/brzxn.bin", "brzxn.bin"),
+        self.assertIn('artifacts/brzx-${server_version}.bin', workflow)
+        self.assertIn('artifacts/brzxn-${server_version}.bin', workflow)
+        self.assertIn('if [[ "${release_version}" == "${server_version}" ]]', workflow)
+        self.assertIn("write-update-manifest.py", workflow)
+        self.assertIn("release-assets/bridgezx-update.json", workflow)
+        self.assertEqual(workflow.count("python scripts/build.py --archive"), 3)
+        self.assertIn('test -x "$verify_dir/BridgeZX/BridgeZX"', workflow)
+        self.assertNotIn('7z a -ttar "../artifacts/BridgeZX-${version}', workflow)
+        self.assertNotIn("Compress-Archive -Path dist/BridgeZX", workflow)
+
+    def test_component_manifest_and_fetch_are_digest_verified(self) -> None:
+        index, manifest, blobs = component_release()
+        parsed = parse_update_manifest(
+            manifest,
+            release_version="1.3",
+            assets={
+                item["name"]: ReleaseAsset(
+                    item["name"],
+                    item["browser_download_url"],
+                    item["size"],
+                    item["digest"].removeprefix("sha256:"),
+                )
+                for item in json.loads(index)["assets"]
+            },
+        )
+        self.assertEqual(parsed.client.version, "1.2")
+        self.assertEqual(parsed.servers["classic"].version, "1.1")
+        self.assertEqual(parsed.servers["next"].asset, "brzxn-1.1.bin")
+
+        routes = {
+            "https://api.github.com/repos/IgnacioMonge/BridgeZX/releases/latest": index,
+            "https://github.com/example/bridgezx-update.json": blobs[
+                "bridgezx-update.json"
+            ],
+        }
+
+        def opener(request, **_kwargs):
+            return Response(routes[request.full_url])
+
+        fetched = fetch_latest_release(opener=opener)
+        self.assertEqual(fetched, parsed)
+
+        routes["https://github.com/example/bridgezx-update.json"] = manifest + b"!"
+        with self.assertRaisesRegex(UpdateError, "exceeds|declared size|digest"):
+            fetch_latest_release(opener=opener)
+
+    def test_manifest_rejects_component_asset_name_drift(self) -> None:
+        index, manifest, _blobs = component_release()
+        assets = {
+            item["name"]: ReleaseAsset(
+                item["name"],
+                item["browser_download_url"],
+                item["size"],
+                item["digest"].removeprefix("sha256:"),
+            )
+            for item in json.loads(index)["assets"]
+        }
+        data = json.loads(manifest)
+        data["servers"]["classic"]["asset"] = "brzx.bin"
+        with self.assertRaisesRegex(UpdateError, "exact classic payload"):
+            parse_update_manifest(
+                json.dumps(data).encode(), release_version="1.3", assets=assets
+            )
+
+    def test_update_plan_selects_client_server_or_paired_actions(self) -> None:
+        index, manifest, _blobs = component_release(
+            client_version="1.2", server_version="1.2"
+        )
+        assets = {
+            item["name"]: ReleaseAsset(
+                item["name"],
+                item["browser_download_url"],
+                item["size"],
+                item["digest"].removeprefix("sha256:"),
+            )
+            for item in json.loads(index)["assets"]
+        }
+        release = parse_update_manifest(
+            manifest, release_version="1.3", assets=assets
+        )
+        both = plan_updates(
+            release,
+            "1.1",
+            platform_key="windows-x64",
+            server_target="classic",
+            server_version="1.1",
+            server_protocol="q3",
+        )
+        self.assertTrue(both.client_available)
+        self.assertTrue(both.server_available)
+        self.assertFalse(both.paired)
+        self.assertFalse(both.blocked)
+
+        client_only = plan_updates(
+            release,
+            "1.1",
+            platform_key="windows-x64",
+            server_target="classic",
+            server_version="1.2",
+            server_protocol="q3",
+        )
+        self.assertTrue(client_only.client_available)
+        self.assertFalse(client_only.server_available)
+
+        server_only = plan_updates(
+            release,
+            "1.2",
+            platform_key="windows-x64",
+            server_target="classic",
+            server_version="1.1",
+            server_protocol="q3",
+        )
+        self.assertFalse(server_only.client_available)
+        self.assertTrue(server_only.server_available)
+
+        q4_release = Release(
+            release.version,
+            release.assets,
+            client=release.client,
+            servers=release.servers,
+            protocol="q4",
+        )
+        unpaired = plan_updates(
+            q4_release, "1.1", current_protocol="q3", platform_key="windows-x64"
+        )
+        self.assertTrue(unpaired.blocked)
+        unknown_server_protocol = plan_updates(
+            q4_release,
+            "1.1",
+            current_protocol="q3",
+            platform_key="windows-x64",
+            server_target="classic",
+            server_version="1.1",
+        )
+        self.assertTrue(unknown_server_protocol.blocked)
+        paired = plan_updates(
+            q4_release,
+            "1.1",
+            current_protocol="q3",
+            platform_key="windows-x64",
+            server_target="classic",
+            server_version="1.1",
+            server_protocol="q3",
+        )
+        self.assertTrue(paired.paired)
+        self.assertFalse(paired.blocked)
+
+        contraction = plan_updates(
+            release,
+            "1.2",
+            current_protocol="q3",
+            platform_key="windows-x64",
+            server_target="classic",
+            server_version="1.1",
+            server_protocol="q4",
+        )
+        self.assertTrue(contraction.server_available)
+        self.assertTrue(contraction.blocked)
+        self.assertIn("downgrade", contraction.blocked_reason.lower())
+
+    def test_client_platform_mapping_is_explicit(self) -> None:
+        self.assertEqual(
+            current_client_platform(system="win32", machine="AMD64"),
+            "windows-x64",
+        )
+        self.assertEqual(
+            current_client_platform(system="darwin", machine="arm64"),
+            "macos-arm64",
+        )
+        self.assertEqual(
+            current_client_platform(system="darwin", machine="x86_64"),
+            "macos-x86_64",
+        )
+        self.assertEqual(
+            current_client_platform(system="win32", machine="ARM64"),
+            "windows-x64",
+        )
+        self.assertIsNone(current_client_platform(system="linux", machine="riscv64"))
+
+    def test_unsupported_client_does_not_block_independent_server_update(self) -> None:
+        index, manifest, _bodies = component_release(
+            client_version="1.2",
+            server_version="1.2",
+            protocol="q3",
+        )
+        assets = {
+            item["name"]: ReleaseAsset(
+                item["name"],
+                item["browser_download_url"],
+                item["size"],
+                item["digest"].removeprefix("sha256:"),
+            )
+            for item in json.loads(index)["assets"]
+        }
+        release = parse_update_manifest(
+            manifest, release_version="1.3", assets=assets
+        )
+        with patch(
+            "bridgezx.updates.current_client_platform", return_value=None
         ):
-            self.assertIn(f"cp {source} artifacts/{asset_name}", workflow)
-            self.assertIn(f"artifacts/{asset_name}", workflow)
+            independent = plan_updates(
+                release,
+                "1.1",
+                server_target="classic",
+                server_version="1.1",
+                server_protocol="q3",
+            )
+        self.assertFalse(independent.client_available)
+        self.assertTrue(independent.client_note)
+        self.assertTrue(independent.server_available)
+        self.assertFalse(independent.blocked)
+
+        paired_release = Release(
+            release.version,
+            release.assets,
+            client=release.client,
+            servers=release.servers,
+            protocol="q4",
+        )
+        with patch(
+            "bridgezx.updates.current_client_platform", return_value=None
+        ):
+            paired = plan_updates(
+                paired_release,
+                "1.1",
+                current_protocol="q3",
+                server_target="classic",
+                server_version="1.1",
+                server_protocol="q3",
+            )
+        self.assertTrue(paired.server_available)
+        self.assertTrue(paired.blocked)
+        self.assertIn("platform", paired.blocked_reason.lower())
 
     def test_stable_numeric_versions_normalize_trailing_zeroes(self) -> None:
         self.assertEqual(version_key("1.0"), version_key("v1.0.0"))
@@ -79,77 +353,15 @@ class TestVersionsAndReleaseMetadata(unittest.TestCase):
             with self.subTest(malformed=malformed), self.assertRaises(UpdateError):
                 version_key(malformed)
 
-    def test_check_compares_current_version_without_network(self) -> None:
-        body, _classic, _next = release_json("v1.0.0")
-        result = check_latest_release("1.0", opener=lambda *_a, **_k: Response(body))
-        self.assertFalse(result.available)
-        newer = check_latest_release(
-            "0.9.9", opener=lambda *_a, **_k: Response(body)
-        )
-        self.assertTrue(newer.available)
+    def test_release_index_validation_remains_bounded(self) -> None:
+        body = legacy_release_json()
+        fetched = fetch_latest_release(opener=lambda *_a, **_k: Response(body))
+        self.assertEqual(set(fetched.servers), {"classic", "next"})
 
-        old_without_payloads = json.dumps(
-            {
-                "tag_name": "v0.5.3",
-                "draft": False,
-                "prerelease": False,
-                "assets": [],
-            }
-        ).encode()
-        old = check_latest_release(
-            "1.0", opener=lambda *_a, **_k: Response(old_without_payloads)
-        )
-        self.assertFalse(old.available)
-
-    def test_release_requires_one_exact_asset_per_target(self) -> None:
-        body, _classic, _next = release_json()
-        parsed = parse_release(body)
-        self.assertEqual(set(parsed.assets), {"brzx.bin", "brzxn.bin"})
-
-        data = json.loads(body)
-        data["assets"].append(dict(data["assets"][0]))
-        with self.assertRaisesRegex(UpdateError, "duplicate brzx.bin"):
-            parse_release(json.dumps(data).encode())
-
-    def test_check_requires_only_selected_target_and_reports_no_release(self) -> None:
-        body, _classic, _next = release_json()
-        data = json.loads(body)
-        data["assets"] = data["assets"][:1]
-        selected = check_latest_release(
-            "1.0",
-            target="classic",
-            opener=lambda *_a, **_k: Response(json.dumps(data).encode()),
-        )
-        self.assertTrue(selected.available)
-        with self.assertRaisesRegex(UpdateError, "brzxn.bin"):
-            check_latest_release(
-                "1.0",
-                target="next",
-                opener=lambda *_a, **_k: Response(json.dumps(data).encode()),
-            )
-
-        def missing(*_args, **_kwargs):
-            raise HTTPError("https://example", 404, "Not Found", {}, None)
-
-        with self.assertRaisesRegex(UpdateError, "No published"):
-            check_latest_release("1.0", target="classic", opener=missing)
-
-        data = json.loads(body)
-        data["assets"] = data["assets"][:1]
-        with self.assertRaisesRegex(UpdateError, "brzxn.bin"):
-            parse_release(json.dumps(data).encode())
-
-        data = json.loads(body)
-        data["tag_name"] = "v1.0"
-        self.assertEqual(parse_release(json.dumps(data).encode()).version, "1.0")
-        for malformed in ("v1", "v1.2.3-rc1"):
-            data["tag_name"] = malformed
-            with self.subTest(malformed=malformed), self.assertRaises(UpdateError):
-                parse_release(json.dumps(data).encode())
-
-    def test_release_rejects_bad_transport_size_digest_and_json_bound(self) -> None:
-        body, _classic, _next = release_json()
         cases = []
+        duplicate = json.loads(body)
+        duplicate["assets"].append(dict(duplicate["assets"][0]))
+        cases.append(duplicate)
         for field, value in (
             ("browser_download_url", "http://example/brzx.bin"),
             ("size", C.BRZX_PAYLOAD_MAX_BYTES + 1),
@@ -157,12 +369,25 @@ class TestVersionsAndReleaseMetadata(unittest.TestCase):
         ):
             data = json.loads(body)
             data["assets"][0][field] = value
-            cases.append(json.dumps(data).encode())
+            cases.append(data)
         for malformed in cases:
             with self.subTest(), self.assertRaises(UpdateError):
-                parse_release(malformed)
+                encoded = json.dumps(malformed).encode()
+                fetch_latest_release(opener=lambda *_a, **_k: Response(encoded))
+
+        for version in ("v1", "v1.2.3-rc1"):
+            with self.subTest(version=version), self.assertRaises(UpdateError):
+                encoded = legacy_release_json(version)
+                fetch_latest_release(opener=lambda *_a, **_k: Response(encoded))
         with self.assertRaises(UpdateError):
-            parse_release(b" " * (MAX_RELEASE_JSON_BYTES + 1))
+            oversized = b" " * (MAX_RELEASE_JSON_BYTES + 1)
+            fetch_latest_release(opener=lambda *_a, **_k: Response(oversized))
+
+        def missing(*_args, **_kwargs):
+            raise HTTPError("https://example", 404, "Not Found", {}, None)
+
+        with self.assertRaisesRegex(UpdateError, "No published"):
+            fetch_latest_release(opener=missing)
 
 
 class TestApplyUpdate(unittest.TestCase):
@@ -181,14 +406,18 @@ class TestApplyUpdate(unittest.TestCase):
     def test_stage_is_named_brzx_sent_alone_and_always_cleaned(self) -> None:
         body = payload(b"BRX1")
         staged = []
+        download_events = []
 
         def sender(
             _ip,
             paths,
             *,
             progress=None,
+            cancel=None,
+            active_sock=None,
             expected_target=None,
             expected_version=None,
+            expected_capabilities=None,
         ):
             self.assertEqual(len(paths), 1)
             self.assertEqual(paths[0].name, "BRZX")
@@ -196,6 +425,9 @@ class TestApplyUpdate(unittest.TestCase):
             staged.append(paths[0])
             self.assertEqual(expected_target, "classic")
             self.assertEqual(expected_version, "1.2.3")
+            self.assertEqual(expected_capabilities, frozenset({"q3"}))
+            self.assertIsNone(cancel)
+            self.assertIsNone(active_sock)
             progress("Sending")
             return TransferResult(True, "confirmed")
 
@@ -207,10 +439,17 @@ class TestApplyUpdate(unittest.TestCase):
             opener=lambda *_a, **_k: Response(body),
             sender=sender,
             progress=messages.append,
+            download_progress=lambda written, total: download_events.append(
+                (written, total)
+            ),
         )
         self.assertTrue(result.ok)
         self.assertFalse(staged[0].exists())
         self.assertIn("Payload verified", " ".join(messages))
+        self.assertEqual(
+            download_events,
+            [(0, len(body)), (len(body), len(body))],
+        )
 
     def test_wrong_target_or_digest_never_reaches_sender(self) -> None:
         wrong = payload(b"BRN1")

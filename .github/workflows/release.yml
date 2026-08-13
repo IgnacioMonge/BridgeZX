@@ -21,7 +21,10 @@ jobs:
     name: Spectrum servers
     runs-on: ubuntu-22.04
     outputs:
-      version: ${{ steps.version.outputs.value }}
+      release_version: ${{ steps.version.outputs.release }}
+      server_version: ${{ steps.version.outputs.server }}
+      client_version: ${{ steps.version.outputs.client }}
+      protocol: ${{ steps.version.outputs.protocol }}
     steps:
       - uses: actions/checkout@v6
 
@@ -33,12 +36,19 @@ jobs:
         id: version
         shell: bash
         run: |
-          version="$(PYTHONPATH=client python -c 'from bridgezx import __version__; print(__version__)')"
-          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "v${version}" ]]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match BridgeZX ${version}" >&2
+          readarray -t versions < <(PYTHONPATH=client python -c 'from bridgezx.versions import CLIENT_VERSION, RELEASE_VERSION, SERVER_VERSION, WIRE_PROTOCOL; print(RELEASE_VERSION); print(CLIENT_VERSION); print(SERVER_VERSION); print(WIRE_PROTOCOL)')
+          release="${versions[0]}"
+          client="${versions[1]}"
+          server="${versions[2]}"
+          protocol="${versions[3]}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "v${release}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match BridgeZX release ${release}" >&2
             exit 1
           fi
-          echo "value=${version}" >> "${GITHUB_OUTPUT}"
+          echo "release=${release}" >> "${GITHUB_OUTPUT}"
+          echo "client=${client}" >> "${GITHUB_OUTPUT}"
+          echo "server=${server}" >> "${GITHUB_OUTPUT}"
+          echo "protocol=${protocol}" >> "${GITHUB_OUTPUT}"
 
       - name: Build sjasmplus 1.21.0
         shell: bash
@@ -61,19 +71,24 @@ jobs:
       - name: Package server files
         shell: bash
         run: |
-          version="${{ steps.version.outputs.value }}"
+          release_version="${{ steps.version.outputs.release }}"
+          server_version="${{ steps.version.outputs.server }}"
           mkdir -p artifacts/zx artifacts/next
           cp server/build/brzx artifacts/zx/BRZX
           cp server/build/brzx.bin artifacts/zx/BRZX.BIN
           cp server/build/next/brzxn artifacts/next/BRZXN
           cp server/build/next/brzxn.bin artifacts/next/BRZXN.BIN
-          cp server/build/brzx.bin artifacts/brzx.bin
-          cp server/build/next/brzxn.bin artifacts/brzxn.bin
+          cp server/build/brzx.bin "artifacts/brzx-${server_version}.bin"
+          cp server/build/next/brzxn.bin "artifacts/brzxn-${server_version}.bin"
+          if [[ "${release_version}" == "${server_version}" ]]; then
+            cp server/build/brzx.bin artifacts/brzx.bin
+            cp server/build/next/brzxn.bin artifacts/brzxn.bin
+          fi
           pushd artifacts/zx
-          7z a -tzip "../BridgeZX-${version}-ZX.zip" BRZX BRZX.BIN
+          7z a -tzip "../BridgeZX-${server_version}-ZX.zip" BRZX BRZX.BIN
           popd
           pushd artifacts/next
-          7z a -tzip "../BridgeZX-${version}-Next.zip" BRZXN BRZXN.BIN
+          7z a -tzip "../BridgeZX-${server_version}-Next.zip" BRZXN BRZXN.BIN
           popd
 
       - uses: actions/upload-artifact@v7
@@ -81,8 +96,8 @@ jobs:
           name: release-server
           path: |
             artifacts/BridgeZX-*.zip
-            artifacts/brzx.bin
-            artifacts/brzxn.bin
+            artifacts/brzx*.bin
+            artifacts/brzxn*.bin
           if-no-files-found: error
 
   windows:
@@ -100,10 +115,7 @@ jobs:
         shell: pwsh
         working-directory: client
         run: |
-          $version = python -c "from bridgezx import __version__; print(__version__)"
-          ./scripts/build-win.ps1 -Python (Get-Command python).Source
-          New-Item -ItemType Directory -Force artifacts | Out-Null
-          Compress-Archive -Path dist/BridgeZX -DestinationPath "artifacts/BridgeZX-$version-Windows-x64.zip" -CompressionLevel Optimal
+          python scripts/build.py --archive
 
       - uses: actions/upload-artifact@v7
         with:
@@ -127,20 +139,17 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install --yes libxcb-cursor0 p7zip-full
+          sudo apt-get install --yes libxcb-cursor0
 
       - name: Build, test and package
         shell: bash
         working-directory: client
         run: |
-          version="$(python -c 'from bridgezx import __version__; print(__version__)')"
-          bash scripts/build-linux.sh
+          python scripts/build.py --archive
           ./.venv/bin/python -m unittest discover -s tests -v
-          mkdir -p artifacts
-          pushd dist
-          7z a -ttar "../artifacts/BridgeZX-${version}-Linux-x86_64.tar" BridgeZX
-          popd
-          7z a -tgzip "artifacts/BridgeZX-${version}-Linux-x86_64.tar.gz" "artifacts/BridgeZX-${version}-Linux-x86_64.tar" -sdel
+          verify_dir="$(mktemp -d)"
+          tar -xzf artifacts/BridgeZX-*-Linux-x86_64.tar.gz -C "$verify_dir"
+          test -x "$verify_dir/BridgeZX/BridgeZX"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -170,13 +179,9 @@ jobs:
         shell: bash
         working-directory: client
         env:
-          BRIDGEZX_INSTALL_DIR: ${{ runner.temp }}/bridgezx-install
           QT_QPA_PLATFORM: offscreen
         run: |
-          version="$(python -c 'from bridgezx import __version__; print(__version__)')"
-          bash scripts/build-mac-app.sh
-          mkdir -p artifacts
-          ditto -c -k --sequesterRsrc --keepParent dist.noindex/BridgeZX.app "artifacts/BridgeZX-${version}-macOS-${{ matrix.arch }}.zip"
+          python scripts/build.py --archive
 
       - uses: actions/upload-artifact@v7
         with:
@@ -204,13 +209,33 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Generate component update manifest
+        shell: bash
+        run: |
+          PYTHONPATH=client python client/scripts/write-update-manifest.py release-assets/bridgezx-update.json release-assets
+
       - name: Publish release and assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          title="$(sed -n '1s/^# //p' RELEASE_NOTES.md)"
+          if [[ -z "${title}" ]]; then
+            echo "RELEASE_NOTES.md must start with the release title" >&2
+            exit 1
+          fi
           gh release create "${GITHUB_REF_NAME}" release-assets/* \
             --verify-tag \
-            --latest \
-            --title "BridgeZX ${{ needs.server.outputs.version }}" \
+            --draft \
+            --title "${title}" \
             --notes-file RELEASE_NOTES.md
+          asset_count="$(gh release view "${GITHUB_REF_NAME}" --json assets --jq '.assets | length')"
+          if [[ "${asset_count}" -ne 11 ]]; then
+            echo "Draft release has ${asset_count} assets; expected 11" >&2
+            exit 1
+          fi
+          gh release edit "${GITHUB_REF_NAME}" --draft=false --latest
