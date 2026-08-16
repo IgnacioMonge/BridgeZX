@@ -1,14 +1,5 @@
     module Wifi
 
-; Both production receivers can fold CRC into the byte-drain loop. Other UART
-; backends retain the portable post-buffer CRC path.
-    IFDEF FAST_UART
-        DEFINE FUSED_RX_CRC
-    ENDIF
-    IFDEF NEXT_UART
-        DEFINE FUSED_RX_CRC
-    ENDIF
-
 ; =============================================================================
 ; IM2 TIMER — 50/60Hz tick counter independent of ROM/FRAMES
 ; Vector table at #FE00-#FF00, ISR at #FCFC, 24-bit counter at #FC00
@@ -270,8 +261,8 @@ readByteDeadline:
     jr c, .loop
     ret
 
-    IFDEF NEXT_UART
-; Next +IPD matching shares one wall-clock deadline across the full prefix.
+; +IPD matching shares one wall-clock deadline across the full prefix on both
+; targets. Poll-count gaps are too short on Classic when ESP-AT is busy.
 matchSeqDeadline:
     ld a, (hl)
     or a
@@ -288,7 +279,6 @@ matchSeqDeadline:
 .timeout:
     or 1
     ret
-    ENDIF
 
 ; =============================================================================
 ; BUCLE DE RECEPCIÓN (BRIDGEZX MAIN LOOP)
@@ -452,14 +442,18 @@ recv_no_ui:
     ld d, 0
 .handleEspEvent:
     call ResetActiveSocket
-    call TransferStateActive
+    ; A global operation remains active while waiting for its next manifest.
+    ; ESP association chatter must abort only local socket/manifest ownership;
+    ; the absolute operation lease owns an otherwise-idle continuation wait.
+    call TransferSocketStateActive
     jp nz, Wifi_ClosedAbort
     ld a, d
     or a
     jp z, .waitIPD
     call Wifi_RestoreListen
     jr nc, .esp_event_restored
-    call Wifi.init
+    ; Wifi_RestoreListen already exhausted soft and reset recovery. Do not call
+    ; Wifi.init here: its success UI resets the global continuation state.
     jp .waitIPD
 .esp_event_restored:
     call QueueDrawListeningStatus
@@ -468,23 +462,15 @@ recv_no_ui:
 
 .waitIPD_gotPlus:
     ; Match "IPD," after the '+'
-    IFDEF NEXT_UART
     call StartXferTimeout
     ld hl, .seq_ipd : call matchSeqDeadline : jp nz, .waitIPD_loop
-    ELSE
-    ld hl, .seq_ipd : call matchSeq : jp nz, .waitIPD_loop
-    ENDIF
     ld a, #FF
     ld (incoming_socket_id), a
     jr .readSock
 .seq_ipd: db "IPD,", 0
 
 .readSock:
-    IFDEF NEXT_UART
     call readByteDeadline : jp nc, .waitIPD
-    ELSE
-    call readByteShortTimeout : jp nc, .waitIPD
-    ENDIF
     cp ',' : jr z, .sockDone
     cp '0' : jr c, .readSock
     cp '9'+1 : jr nc, .readSock
@@ -497,11 +483,7 @@ recv_no_ui:
     ld d, 6                       ; five digits plus zero sentinel
 .cil1:
     push hl
-    IFDEF NEXT_UART
     call readByteDeadline : jr nc, .lenParseTimeout
-    ELSE
-    call readByteShortTimeout : jr nc, .lenParseTimeout
-    ENDIF
     pop hl
     IFDEF NEXT_UART
     cp 13
@@ -614,7 +596,14 @@ recv_no_ui:
 .finalize_close_fail:
     ld a, (update_mode)
     or a
-    call nz, EsxDOS.deleteUpdateTemp
+    jr z, .finalize_close_abort
+    ; closeOnly invalidates the ambiguous handle. Remove NEW once here; the
+    ; generic abort must not repeat the same cleanup after a close failure.
+    call EsxDOS.deleteUpdateTemp
+    xor a
+    ld (update_mode), a
+    ld (file_opened), a
+.finalize_close_abort:
     jp Wifi_ProtoAbort
 
 .finalize_not_upd:
@@ -727,6 +716,10 @@ recv_no_ui:
     jp c, Wifi_ProtoAbort
 
 .crc_fail_after_del:
+    ; Cleanup has classified the bad payload. Prevent any later fatal path from
+    ; repeating close/unlink on the same file.
+    xor a
+    ld (file_opened), a
 
     ; ER\r\n — same length as OK\r\n (CIPSEND=4). Client advances queue on ER.
     ; Count failed file toward batch total so global bar still fills
@@ -746,10 +739,16 @@ recv_no_ui:
     ld a, (operation_state_final_manifest)
     or a
     jr nz, .crc_fail_reply
+    ; Manifestless BRZX updates do not own a correlated global operation.
+    ; Remember CLOSED only for a real inter-manifest continuation wait.
+    ld a, (operation_state_active)
+    or a
+    jr z, .crc_fail_wait_status
     ld a, (active_socket_id)
     ld (operation_state_expected_socket), a
     ld a, 1
     ld (operation_state_expected_close), a
+.crc_fail_wait_status:
     ld hl, msg_status_wait_next
     ld c, ATTR_STATUS_NEUTRAL
     jr .crc_fail_show_status
@@ -786,7 +785,9 @@ recv_no_ui:
     jp recv_keep_ui
 
 .crc_fail_link_dead:
-    jp WaitKeyResetToRecv
+    ; The payload was already classified/deleted, but the definitive ER never
+    ; left the server. Abort the operation through the normal listener restore.
+    jp Wifi_ProtoAbort
 
 .haveData:
     IFDEF NEXT_UART
@@ -913,7 +914,8 @@ recv_no_ui:
     jp Wifi_ProtoAbort
 .passiveLenDone:
     ld a, h : or l : jr nz, .passiveLenNonzero
-    call checkOkErr
+    ; Do not drain the trailing command reply here. Passive wait ignores the
+    ; documented OK chatter, while preserving any following +IPD notification.
     jp .passiveRetryOrWait       ; some AT variants report an empty pull as len=0
 .passiveLenNonzero:
     ld a, (ignore_chunk)
@@ -1010,14 +1012,12 @@ recv_no_ui:
 .readChunk:
     push hl                     ; Save chunk size for consumeChunk later
     ld de, buffer
-    IFDEF FUSED_RX_CRC
     ; Compute a provisional CRC while UART pacing leaves the Z80 idle.  It is
     ; committed only for chunks that began wholly inside the file payload.
     exx
     ld de, (crc_cur)
     ld h, high crc16_table
     exx
-    ENDIF
 
     IFDEF FAST_UART
     ; === ZX-Uno/divTIesus optimized inline UART polling ===
@@ -1181,16 +1181,12 @@ recv_no_ui:
 
 .fast_recv_done:
     pop bc
-    IFDEF NEXT_UART
-    push bc
-    call checkOkErr
-    pop bc
-    jp c, Wifi_ProtoAbort
-    ENDIF
+    ; ESP-AT documents OK after +CIPRECVDATA. Leave it as harmless listener
+    ; chatter instead of draining through a parser that could consume the next
+    ; asynchronous +IPD notification.
     ld a, (ignore_chunk)
     or a
     jp nz, .chunkLoop
-    IFDEF FUSED_RX_CRC
     ; A chunk that starts in payload cannot contain the next LAIN frame: the
     ; sender waits for this file's ACK.  Keep the old bounded behaviour for a
     ; malformed peer that sends beyond xfer_rem, and for manifest/header data.
@@ -1217,7 +1213,6 @@ recv_no_ui:
     ld a, 1
     ld (xfer_poll_divider), a
 .recv_crc_ready:
-    ENDIF
     call consumeChunk
     call CheckUserCancel
     IFDEF NEXT_UART
@@ -1388,8 +1383,8 @@ CheckUserCancel:
     ret z
     jr Wifi_UserCancel
 
-; Z=0 when any transfer/header/manifest state is active; destroys A/B.
-TransferStateActive:
+; Z=0 when local socket/header/manifest state is active; destroys A/B.
+TransferSocketStateActive:
     ld a, (file_opened)
     ld b, a
     ld a, (manifest_mode)
@@ -1403,6 +1398,12 @@ TransferStateActive:
     ld b, a
     ld a, (queue_manifest_loaded)
     or b
+    ret
+
+; Z=0 when any local or global operation state is active; destroys A/B.
+TransferStateActive:
+    call TransferSocketStateActive
+    ret nz
     ld b, a
     ld a, (operation_state_active)
     or b
@@ -1889,11 +1890,9 @@ consumeChunk:
 
     ; Modo normal: CRC + escribir
     ld hl, (buf_ptr)
-    IFDEF FUSED_RX_CRC
     ld a, (xfer_poll_divider)
     or a
     jr nz, .payload_crc_ready
-    ENDIF
     push hl : push bc
     call CrcUpdateBuf
     pop bc : pop hl
@@ -2073,6 +2072,14 @@ consumeChunk:
     ; Publish only after SD preparation succeeds. The previous manifest stays
     ; visible until this point; global chrome/footer/bar remain intact.
     call QueueCommitManifestView
+    ; Paint the first Receiving counter while the client is still blocked on
+    ; the manifest ACK. Restore batch_curr so the first file metadata remains
+    ; sequence 1; its later status call becomes the fast unchanged-state path.
+    ld a, 1
+    ld (batch_curr), a
+    call showStatusReceivingFile
+    xor a
+    ld (batch_curr), a
     call sendAck
     jp c, Wifi_ProtoAbort
     jp recv_keep_ui
@@ -2707,7 +2714,10 @@ sendProbeAck:
 sendReplyCommand:
     call espSendZ
     jr c, .fail
-    call StartAtTimeout
+    ; ESP-AT returns OK then '>'. Use the patient wall-clock transfer deadline:
+    ; the reply is only four bytes and a false fail makes a committed file
+    ; appear UNKNOWN to the client.
+    call StartXferTimeout
 .waitPrompt:
     call readByteDeadline
     jr nc, .fail

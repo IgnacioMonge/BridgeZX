@@ -12,7 +12,7 @@ class TestCrcReceiveFusion(unittest.TestCase):
         generic = recv.split(".gen_recv_got_byte:", 1)[1]
         self.assertIn("IFDEF NEXT_UART", generic)
         self.assertIn("xor d", generic)
-        self.assertIn("IFDEF FUSED_RX_CRC", recv)
+        self.assertNotIn("FUSED_RX_CRC", NET)
         for guard in (
             "ld a, (hdr_phase)",
             "ld a, (manifest_mode)",

@@ -1,4 +1,4 @@
-# Cliente BridgeZX 1.1
+# Cliente BridgeZX 1.1.1
 
 [English](README.md) · [Guía principal de BridgeZX](../READMEsp.md) · [Descargas](https://github.com/IgnacioMonge/BridgeZX/releases/latest)
 
@@ -228,7 +228,7 @@ python3 -m unittest discover -s tests -v
 <a id="8-notas-tecnicas"></a>
 ## 8. Notas técnicas
 
-- La versión actual del cliente es la 1.1 y la capacidad del protocolo
+- La versión actual del cliente es la 1.1.1 y la capacidad del protocolo
   es `q3`.
 - El formato de trama LAIN v2 transporta manifiestos de cola BRXQ v3
   correlacionados y resultados CRC-16/CCITT.

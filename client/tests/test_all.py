@@ -57,6 +57,7 @@ from bridgezx.transfer import (
     ProbeStatus,
     ProgressSnapshot,
     TransferResult,
+    _LocalFileChanged,
     _abort_socket,
     _connect,
     _notify_operation_cancel,
@@ -89,6 +90,25 @@ class TestCrc(unittest.TestCase):
         for block in (data[:3], data[3:11], data[11:]):
             crc = crc16_ccitt_update(crc, block)
         self.assertEqual(crc, crc16_ccitt_bytes(data))
+
+    def test_file_frame_can_capture_the_exact_crc_payload_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "SNAP.BIN"
+            path.write_bytes(b"stable payload")
+            payload_out: list[bytes] = []
+
+            _header, size, crc = build_file_frame(
+                path,
+                spectrum_name="SNAP.BIN",
+                index=1,
+                total=1,
+                expected_size=14,
+                payload_out=payload_out,
+            )
+
+            self.assertEqual(size, 14)
+            self.assertEqual(payload_out, [b"stable payload"])
+            self.assertEqual(crc, crc16_ccitt_bytes(payload_out[0]))
 
     def test_file(self):
         data = b"BridgeZX" * 100
@@ -717,9 +737,9 @@ class TestHierarchicalPaths(unittest.TestCase):
         exact = ["A" * 33] * 98 + ["B" * 30]
         self.assertEqual(
             len(build_queue_manifest_payload(exact, 99, sizes=[1] * 99)),
-            C.BRZX_QUEUE_BUF_BYTES,
+            C.QUEUE_BUF_BYTES,
         )
-        self.assertEqual(queue_manifest_payload_size(exact), C.BRZX_QUEUE_BUF_BYTES)
+        self.assertEqual(queue_manifest_payload_size(exact), C.QUEUE_BUF_BYTES)
         exact_unique = [f"{index:02d}" + "A" * 31 for index in range(98)] + [
             "B" * 30
         ]
@@ -727,7 +747,7 @@ class TestHierarchicalPaths(unittest.TestCase):
             queue_manifest_payload_size(
                 materialize_remote_paths(exact_unique, "next")
             ),
-            C.BRZX_QUEUE_BUF_BYTES,
+            C.QUEUE_BUF_BYTES,
         )
         with self.assertRaisesRegex(ValueError, "4097"):
             build_queue_manifest_payload(
@@ -1576,11 +1596,11 @@ class TestProtocol(unittest.TestCase):
     def test_manifest_er_message_hides_wire_details(self):
         from bridgezx.transfer import _manifest_rejected_message
 
-        small = _manifest_rejected_message(b"x" * C.BRZXN_QUEUE_BUF_BYTES)
+        small = _manifest_rejected_message(b"x" * C.QUEUE_BUF_BYTES)
         self.assertIn("transfer setup", small)
         self.assertNotIn("BRXQ", small)
 
-        big = _manifest_rejected_message(b"x" * (C.BRZXN_QUEUE_BUF_BYTES + 1))
+        big = _manifest_rejected_message(b"x" * (C.QUEUE_BUF_BYTES + 1))
         self.assertEqual(big, small)
         self.assertNotIn("4096", big)
 
@@ -2468,27 +2488,27 @@ class TestServerPayloadValidation(unittest.TestCase):
     def test_rejects_oversize_payload(self):
         with tempfile.TemporaryDirectory() as td:
             path = self._write_payload(
-                Path(td) / "BRZX", size=C.BRZX_PAYLOAD_MAX_BYTES + 1
+                Path(td) / "BRZX", size=C.SERVER_PAYLOAD_MAX_BYTES + 1
             )
-            with self.assertRaisesRegex(ValueError, str(C.BRZX_PAYLOAD_MAX_BYTES)):
+            with self.assertRaisesRegex(ValueError, str(C.SERVER_PAYLOAD_MAX_BYTES)):
                 validate_server_payload(path)
 
-    def test_next_payload_uses_larger_target_limit(self):
+    def test_next_payload_uses_shared_target_limit(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             validate_server_payload(
                 self._write_payload(
                     root / "BRZXN",
-                    size=C.BRZXN_PAYLOAD_MAX_BYTES,
+                    size=C.SERVER_PAYLOAD_MAX_BYTES,
                     signature=b"BRN1",
                 )
             )
             path = self._write_payload(
                 root / "BRZXN",
-                size=C.BRZXN_PAYLOAD_MAX_BYTES + 1,
+                size=C.SERVER_PAYLOAD_MAX_BYTES + 1,
                 signature=b"BRN1",
             )
-            with self.assertRaisesRegex(ValueError, str(C.BRZXN_PAYLOAD_MAX_BYTES)):
+            with self.assertRaisesRegex(ValueError, str(C.SERVER_PAYLOAD_MAX_BYTES)):
                 validate_server_payload(path)
 
     def test_rejects_truncated_header(self):
@@ -2743,6 +2763,38 @@ class TestPayloadSend(unittest.TestCase):
                 _send_file_payload(
                     self.Socket(), path, expected_size=4, stall_timeout_s=1.0
                 )
+
+    def test_mid_payload_local_change_cancels_the_accepted_operation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shrinking.bin"
+            path.write_bytes(b"abc")
+            with (
+                patch("bridgezx.transfer._connect", return_value=Mock()),
+                patch(
+                    "bridgezx.transfer._handshake",
+                    return_value=frozenset({"q3"}),
+                ),
+                patch("bridgezx.transfer._send_all"),
+                patch("bridgezx.transfer._recv_reply", return_value="ok"),
+                patch(
+                    "bridgezx.transfer._send_file_payload",
+                    side_effect=_LocalFileChanged(
+                        "shrinking.bin changed during transfer"
+                    ),
+                ),
+                patch("bridgezx.transfer._notify_operation_cancel") as notify,
+            ):
+                result = send_queue(
+                    "192.0.2.1",
+                    [path],
+                    remote_names=["SHRINK.BIN"],
+                    target="classic",
+                )
+
+            self.assertFalse(result.ok)
+            self.assertFalse(result.outcome_unknown)
+            self.assertIn("Queue changed while sending", result.message)
+            notify.assert_called_once()
 
     def test_cancel_notification_retries_after_an_unanswered_attempt(self):
         sockets = [Mock(), Mock()]

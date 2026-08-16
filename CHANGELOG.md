@@ -5,6 +5,53 @@ All notable BridgeZX changes are documented here. The format follows
 client, Spectrum server, and wire capability versions are explicit and may
 advance independently.
 
+## [1.1.1] - 2026-08-16
+
+BridgeZX 1.1.1 is a maintenance release for the 1.1 client and Spectrum
+servers. It keeps the BRXQ v3 `q3` wire capability and remains compatible with
+the 1.1 loaders.
+
+### Desktop client
+
+- Reset the preparation progress bar and transient error text after a startup
+  or handshake error has been acknowledged, leaving the application ready for
+  another send.
+- Fixed cancellation recovery so the server check can itself be cancelled and
+  a later automatic probe, including one after changing between Classic and
+  Next IP addresses, always restores **Send queue** mode.
+- Made the folder chooser more responsive on macOS by using a lightweight list
+  view, avoiding custom directory-icon lookup and relying on the file model for
+  directory navigation.
+- Replaced the oversized native indeterminate progress animation with a short,
+  predictable yellow segment while a transfer is being prepared.
+- Read each queued file once into a bounded snapshot so its CRC and transmitted
+  payload always describe the same bytes. A file changed during preparation or
+  sending now cancels the accepted operation cleanly instead of leaving an
+  ambiguous queue state.
+- Standardized transfers on `TCP_NODELAY` and removed the experimental Nagle
+  command-line switches.
+
+### Classic and Next servers
+
+- Replaced short poll-count gaps with IM2 wall-clock deadlines while parsing
+  `+IPD` on Classic, and gave `AT+CIPSEND` replies enough time on both targets
+  to avoid false failures after a file has already been committed.
+- Prevented Next passive-receive reply handling from consuming the next
+  asynchronous `+IPD` notification, eliminating avoidable multi-second stalls
+  and payload timeouts.
+- Preserved an active multi-manifest operation and its lease across Wi-Fi
+  disconnect/recovery chatter while the server is waiting for the next
+  manifest.
+- Painted the first **Receiving 1/N** status before acknowledging the manifest,
+  so Classic no longer performs a long status redraw while UART payload bytes
+  may already be arriving.
+- Hardened CRC-error and filesystem-close recovery: stale socket-close state is
+  no longer carried into a later session, failed error replies restore the TCP
+  listener, and temporary files are cleaned without repeating an ambiguous
+  close.
+- Kept the Next IM2 interrupt window under the caller's control while switching
+  the resident server to turbo speed.
+
 ## [1.1] - 2026-08-13
 
 BridgeZX 1.1 — Beyond 99 makes up to 999 files one correlated operation,

@@ -24,7 +24,8 @@ _rx_byte db 0
 ; Keep the resident server at 28 MHz. UART timing uses the independent video
 ; clock, so the existing 115200 divisor remains valid.
 enableTurbo:
-    di
+    ; Caller owns the interrupt window. setup_im2 invokes this after installing
+    ; the complete vector table and deliberately keeps interrupts disabled.
     ld bc, NEXTREG_SELECT
     ld a, NEXTREG_CPU_SPEED
     out (c), a
@@ -32,7 +33,6 @@ enableTurbo:
     in a, (c)
     or #03
     out (c), a
-    ei
     ret
 
 ; =============================================================================

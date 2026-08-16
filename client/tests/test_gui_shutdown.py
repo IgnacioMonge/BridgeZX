@@ -37,30 +37,24 @@ else:
 
 @unittest.skipUnless(QT_AVAILABLE, "PySide6 is not installed")
 class TestGuiShutdown(unittest.TestCase):
-    def test_progress_activity_sweep_starts_and_stops_explicitly(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        progress = gui.ActivityProgressBar()
-        progress.setRange(0, 100)
-        progress.setValue(50)
-
-        self.assertFalse(progress.activity())
-        self.assertFalse(progress._shine_timer.isActive())
-        progress.set_activity(True)
-        self.assertTrue(progress.activity())
-        self.assertTrue(progress._shine_timer.isActive())
-        phase = progress._shine_phase
-        progress._advance_shine()
-        self.assertGreater(progress._shine_phase, phase)
-        progress.set_activity(False)
-        self.assertFalse(progress.activity())
-        self.assertFalse(progress._shine_timer.isActive())
-        progress.deleteLater()
+    @staticmethod
+    def _cleanup_window(app: QApplication, window: gui.MainWindow) -> None:
+        try:
+            window.close()
+            window.deleteLater()
+        except RuntimeError:
+            pass
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         app.processEvents()
 
-    def test_update_feedback_is_bright_and_tracks_download_bytes(self) -> None:
+    def make_window(self) -> tuple[QApplication, gui.MainWindow]:
         app = QApplication.instance() or QApplication([])
         window = gui.MainWindow()
+        self.addCleanup(self._cleanup_window, app, window)
+        return app, window
+
+    def test_update_feedback_is_bright_and_tracks_download_bytes(self) -> None:
+        app, window = self.make_window()
 
         window._set_updating(True)
         window._begin_update_progress("Desktop client package")
@@ -71,13 +65,11 @@ class TestGuiShutdown(unittest.TestCase):
         window._on_update_download_progress(1, 4)
         self.assertEqual(window.progress.maximum(), 1000)
         self.assertEqual(window.progress.value(), 250)
-        self.assertTrue(window.progress.activity())
         self.assertIn(gui.GREEN, window.progress.styleSheet())
         self.assertEqual(window.lbl_bytes.text(), "1 B / 4 B")
 
         window._on_update_message("Client archive verified; preparing replacement…")
         self.assertEqual(window.progress.maximum(), 0)
-        self.assertFalse(window.progress.activity())
         self.assertIn(gui.YELLOW, window.progress.styleSheet())
         self.assertEqual(window.lbl_bytes.text(), "")
 
@@ -87,14 +79,8 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertEqual(window.progress.maximum(), 100)
         self.assertEqual(window.progress.value(), 0)
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_completed_client_rollback_is_kept_until_clean_window_close(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             backup = Path(tmp) / "BridgeZX.previous-0123456789abcdef"
             stage = Path(tmp) / "bridgezx-client-update-complete"
@@ -113,13 +99,9 @@ class TestGuiShutdown(unittest.TestCase):
             self.assertFalse(backup.exists())
             self.assertFalse(stage.exists())
             self.assertEqual(window._completed_update_cleanups, [])
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_confirmed_server_keeps_client_stage_when_restart_cannot_launch(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "bridgezx-client-update-test"
             bundle = root / "BridgeZX"
@@ -154,13 +136,9 @@ class TestGuiShutdown(unittest.TestCase):
 
             window.close()
             self.assertFalse(root.exists())
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_late_close_cannot_discard_client_after_server_confirmation(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "bridgezx-client-update-test"
             bundle = root / "BridgeZX"
@@ -189,13 +167,9 @@ class TestGuiShutdown(unittest.TestCase):
             quit_application.assert_called_once()
             self.assertTrue(root.exists())
             self.assertIsNone(window._staged_client)
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_unknown_server_keeps_stage_and_update_check_resumes_verification(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "bridgezx-client-update-test"
             bundle = root / "BridgeZX"
@@ -232,13 +206,9 @@ class TestGuiShutdown(unittest.TestCase):
             window._set_updating(False)
             window.close()
             self.assertFalse(root.exists())
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_independent_server_failure_keeps_client_ready_for_activation(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "bridgezx-client-update-test"
             bundle = root / "BridgeZX"
@@ -263,13 +233,9 @@ class TestGuiShutdown(unittest.TestCase):
             self.assertEqual(window._pending_update_action, "activate-client")
             window.close()
             self.assertFalse(root.exists())
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_old_server_after_unknown_outcome_becomes_retryable(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "bridgezx-client-update-test"
             bundle = root / "BridgeZX"
@@ -311,13 +277,9 @@ class TestGuiShutdown(unittest.TestCase):
             self.assertEqual(window._update_server_state, "failed")
             window.close()
             self.assertFalse(root.exists())
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_invalid_server_capability_cannot_leave_update_ui_locked(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window._set_updating(True)
         window._update_release = gui.Release("1.1", {}, protocol="q3")
         result = ProbeResult(
@@ -332,14 +294,9 @@ class TestGuiShutdown(unittest.TestCase):
             window._offer_update_plan(result)
         self.assertFalse(window._updating)
         self.assertIn("unavailable", window.status.text().lower())
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_transfer_status_labels_distinguish_cancelled_and_unconfirmed(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         item = gui.QTreeWidgetItem()
         local = "C:/games/test.tap"
 
@@ -357,14 +314,8 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertEqual(item.text(3), "! Unconfirmed")
         self.assertIn("may exist", item.toolTip(3).lower())
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_queue_columns_are_user_resizable(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window.table.resize(800, 300)
         window._set_default_queue_column_widths()
         header = window.table.header()
@@ -384,8 +335,7 @@ class TestGuiShutdown(unittest.TestCase):
         window.close()
 
     def test_add_files_uses_and_remembers_last_browse_directory(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as td:
             start = Path(td)
             chosen = start / "game.tap"
@@ -424,11 +374,25 @@ class TestGuiShutdown(unittest.TestCase):
             )
             index = view.model().index(str(child))
 
-            self.assertTrue(dialog._open_directory_index(view, index))
+            with patch.object(
+                gui.Path,
+                "is_dir",
+                side_effect=AssertionError("synchronous directory stat"),
+            ):
+                self.assertTrue(dialog._open_directory_index(view, index))
             self.assertEqual(Path(dialog.directory().absolutePath()), child)
             self.assertEqual(accepted, [])
             self.assertTrue(
                 dialog.testOption(gui.QFileDialog.Option.DontUseNativeDialog)
+            )
+            self.assertTrue(
+                dialog.testOption(
+                    gui.QFileDialog.Option.DontUseCustomDirectoryIcons
+                )
+            )
+            self.assertEqual(
+                dialog.viewMode(),
+                gui.QFileDialog.ViewMode.List,
             )
             for directory_view in dialog._directory_views:
                 self.assertEqual(
@@ -437,9 +401,42 @@ class TestGuiShutdown(unittest.TestCase):
                 )
             dialog.close()
 
-    def test_add_folder_queues_every_selected_directory(self) -> None:
+    def test_indeterminate_progress_uses_a_short_horizontal_segment(self) -> None:
         app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        progress = gui.CompactBusyProgressBar()
+        progress.setFixedHeight(gui.PROGRESS_HEIGHT)
+        progress.resize(800, gui.PROGRESS_HEIGHT)
+        progress.setRange(0, 0)
+        progress._busy_started = progress._BUSY_CYCLE_MS // 2
+        progress.show()
+        app.processEvents()
+
+        image = progress.grab().toImage()
+        yellow_columns = {
+            x
+            for y in range(image.height())
+            for x in range(image.width())
+            if (
+                image.pixelColor(x, y).red() > 220
+                and 150 < image.pixelColor(x, y).green() < 210
+                and image.pixelColor(x, y).blue() < 40
+            )
+        }
+
+        self.assertEqual(progress.height(), gui.PROGRESS_HEIGHT)
+        self.assertGreaterEqual(
+            len(yellow_columns),
+            gui.CompactBusyProgressBar._BUSY_MIN_CHUNK - 2,
+        )
+        self.assertLessEqual(
+            len(yellow_columns),
+            gui.CompactBusyProgressBar._BUSY_MAX_CHUNK,
+        )
+        self.assertLess(len(yellow_columns), progress.width() // 4)
+        progress.close()
+
+    def test_add_folder_queues_every_selected_directory(self) -> None:
+        app, window = self.make_window()
         selected = ["C:/Games/Arcade", "C:/Games/Adventures"]
 
         with (
@@ -457,8 +454,7 @@ class TestGuiShutdown(unittest.TestCase):
         window.close()
 
     def test_editing_valid_ip_starts_debounced_probe(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window._ip_probe_timer.setInterval(0)
 
         with patch.object(window, "_probe") as automatic_probe:
@@ -471,8 +467,7 @@ class TestGuiShutdown(unittest.TestCase):
         window.close()
 
     def test_selecting_history_ip_probes_immediately_without_duplicate(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window.ip.clear()
         window.ip.addItems(["192.0.2.10", "192.0.2.11"])
         window.ip.setCurrentIndex(0)
@@ -503,8 +498,7 @@ class TestGuiShutdown(unittest.TestCase):
         window.close()
 
     def test_automatic_probe_keeps_ready_state_without_a_queue(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window.ip.setEditText("192.0.2.45")
         window._ip_probe_timer.stop()
         result = ProbeResult(
@@ -531,8 +525,7 @@ class TestGuiShutdown(unittest.TestCase):
         window.close()
 
     def test_successful_probe_keeps_target_during_history_refresh(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window.ip.setEditText("192.168.0.200")
         window._queue = [("C:/missing/test.tap", "test.tap")]
         window._probe_manual = True
@@ -580,6 +573,7 @@ class TestGuiShutdown(unittest.TestCase):
         else:
             self.assertIsNone(window.menuWidget())
         self.assertEqual(window.banner.focusPolicy(), Qt.NoFocus)
+        self.assertIsInstance(window.banner, gui.MosaicHeader)
         self.assertEqual(window.ip.accessibleName(), "Server IP address")
         self.assertEqual(window.table.accessibleName(), "Transfer queue")
         # QTree headerItem instead of horizontalHeaderItem(0)
@@ -659,14 +653,8 @@ class TestGuiShutdown(unittest.TestCase):
         ):
             self.assertFalse(button.isEnabled())
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_remove_button_deletes_a_selected_directory_subtree(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             nested = root / "Folder With Long Name"
@@ -697,14 +685,8 @@ class TestGuiShutdown(unittest.TestCase):
             window.btn_remove.click()
             self.assertEqual(window._queue, [(str(loose), loose.name)])
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_queue_headers_sort_the_transfer_order(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             files = [root / "zeta.tap", root / "alpha.bin", root / "middle.bas"]
@@ -742,14 +724,8 @@ class TestGuiShutdown(unittest.TestCase):
                 [10, 3, 1],
             )
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_move_controls_keep_files_and_directory_subtrees_in_blocks(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             paths = {
@@ -813,41 +789,41 @@ class TestGuiShutdown(unittest.TestCase):
                 ],
             )
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_manual_probe_failure_has_visible_feedback(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window._probe_manual = True
         window._on_probe_fail("Port 6144 unavailable")
 
         self.assertEqual(window.conn_tip.text(), "Probe failed")
         self.assertEqual(window.status.text(), "Probe failed — Port 6144 unavailable")
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
-    def test_transfer_failure_keeps_outcome_out_of_connection_indicator(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+    def test_transfer_failure_resets_progress_after_error_is_acknowledged(self) -> None:
+        app, window = self.make_window()
         window._queue = [("C:/missing/test.tap", "test.tap")]
+        window.progress.setStyleSheet(gui._progress_style(gui.YELLOW))
+        window.progress.setRange(0, 0)
 
-        with patch.object(gui.QMessageBox, "critical") as critical:
+        def acknowledge_error(parent, title, message):
+            self.assertIs(parent, window)
+            self.assertEqual(title, "BridgeZX")
+            self.assertEqual(message, "Transfer metadata failed")
+            self.assertEqual(window.lbl_file.text(), "Error")
+            self.assertEqual(window.status.text(), "Transfer metadata failed")
+            self.assertEqual(window.progress.maximum(), 0)
+
+        with patch.object(
+            gui.QMessageBox, "critical", side_effect=acknowledge_error
+        ) as critical:
             window._on_fail("Transfer metadata failed")
 
         self.assertEqual(window.conn_tip.text(), "Server status unknown")
-        self.assertEqual(window.status.text(), "Transfer metadata failed")
-        critical.assert_called_once_with(
-            window, "BridgeZX", "Transfer metadata failed"
-        )
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
+        self.assertEqual(window.status.text(), "Probe the server before sending")
+        self.assertEqual(window.lbl_file.text(), "")
+        self.assertEqual(window.progress.minimum(), 0)
+        self.assertEqual(window.progress.maximum(), 100)
+        self.assertEqual(window.progress.value(), 0)
+        self.assertIn(gui.GREEN, window.progress.styleSheet())
+        critical.assert_called_once()
 
     def test_transfer_worker_routes_local_queue_errors_separately(self) -> None:
         worker = gui.TransferWorker("192.0.2.1", ["a.tap"], target="next")
@@ -898,8 +874,7 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertEqual(cancelled, [])
 
     def test_queue_error_preserves_confirmed_probe(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window._queue = [("C:/missing/test.tap", "test.tap")]
         window._server_target = "next"
         window._send_locked = False
@@ -916,14 +891,9 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertEqual(window.lbl_file.text(), "Queue needs attention")
         self.assertIn("Queue not sent", window.status.text())
         self.assertIn("No new probe is required", warning.call_args.args[2])
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_cancel_hides_progress_and_next_send_restores_it(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         local = "C:/games/test.tap"
         window.ip.setCurrentText("192.0.2.1")
         window._queue = [(local, "test.tap")]
@@ -954,7 +924,8 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertEqual(window._file_status[local], "cancelled")
         self.assertTrue(window._recovering)
         self.assertTrue(window._send_locked)
-        self.assertFalse(window.btn_send.isEnabled())
+        self.assertTrue(window.btn_send.isEnabled())
+        self.assertEqual(window.btn_send.text(), "Cancel")
         recovery_worker = start_worker.call_args.args[0]
         self.assertIsInstance(recovery_worker, gui.ProbeWorker)
         self.assertTrue(recovery_worker.wait_ready)
@@ -973,6 +944,8 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertFalse(window._send_locked)
         self.assertEqual(window.conn_tip.text(), "NEXT READY")
         self.assertEqual(window.status.text(), "Transfer cancelled — server ready")
+        self.assertTrue(window._send_mode)
+        self.assertEqual(window.btn_send.text(), "Send queue")
         self.assertTrue(window.btn_send.isEnabled())
 
         with patch.object(window, "_start_worker"):
@@ -982,14 +955,59 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertIn(gui.TEXT, window.lbl_file.styleSheet())
         window._busy = False
         window._xfer_worker = None
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
+
+    def test_automatic_ready_probe_clears_stale_cancel_mode(self) -> None:
+        app, window = self.make_window()
+        window._queue = [("C:/games/test.tap", "test.tap")]
+        window._set_send_mode(False)
+        window._probing = True
+
+        with (
+            patch.object(window, "_cleanup_thread"),
+            patch.object(gui, "remember_ip"),
+            patch.object(window, "_load_history"),
+        ):
+            window._on_probe(
+                ProbeResult(
+                    ProbeStatus.READY,
+                    "Ready",
+                    ip="192.0.2.2",
+                    target="classic",
+                )
+            )
+
+        self.assertFalse(window._probing)
+        self.assertEqual(window.conn_tip.text(), "ZX READY")
+        self.assertTrue(window._send_mode)
+        self.assertEqual(window.btn_send.text(), "Send queue")
+        self.assertTrue(window.btn_send.isEnabled())
+
+    def test_recovery_check_can_be_cancelled_without_closing_the_gui(self) -> None:
+        app, window = self.make_window()
+        window._queue = [("C:/games/test.tap", "test.tap")]
+        window._recovery_outcome = "File unconfirmed"
+        window._recovering = True
+        window._send_locked = True
+        worker = gui.ProbeWorker("192.0.2.1", wait_ready=True)
+        window._worker = worker
+        window._set_send_mode(False)
+        window.btn_send.setEnabled(True)
+
+        window._cancel_transfer()
+
+        self.assertTrue(worker._cancel)
+        self.assertFalse(window.btn_send.isEnabled())
+        self.assertEqual(window.status.text(), "Stopping server check…")
+        with patch.object(window, "_cleanup_thread", return_value=True):
+            window._on_recovery_cancelled()
+
+        self.assertFalse(window._recovering)
+        self.assertTrue(window._send_locked)
+        self.assertEqual(window.btn_send.text(), "Send queue")
+        self.assertIn("server check stopped", window.status.text())
 
     def test_folder_import_starts_worker_without_scanning_on_main_thread(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window.progress.hide()
 
         with (
@@ -1012,14 +1030,9 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertIn(gui.YELLOW, window.progress.styleSheet())
         window._importing = False
         window._import_progress_timer.stop()
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_import_worker_completes_and_cleans_owned_thread(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "games"
             root.mkdir()
@@ -1040,14 +1053,8 @@ class TestGuiShutdown(unittest.TestCase):
             self.assertEqual(len(window._queue), 3)
             self.assertEqual(sorted(window._file_sizes.values()), [1, 1, 1])
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_cached_import_sizes_keep_refresh_and_send_off_filesystem(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "game.tap"
             path.write_bytes(b"x")
@@ -1076,14 +1083,8 @@ class TestGuiShutdown(unittest.TestCase):
             self.assertEqual(window.progress.maximum(), 0)
             self.assertIn(gui.YELLOW, window.progress.styleSheet())
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_import_summary_reports_only_files_retained_by_queue_cap(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             planned = []
@@ -1117,14 +1118,8 @@ class TestGuiShutdown(unittest.TestCase):
             self.assertIn("games/large.pdf", details)
             self.assertIn("games/very-long.tap", details)
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_import_keeps_valid_files_when_queue_needs_multiple_sessions(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window._server_target = "next"
         window._send_locked = False
         window._queue = [
@@ -1156,14 +1151,8 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertFalse(hasattr(window, "_manifest_fits"))
         self.assertNotIn("manifest", window.queue_info.text().lower())
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_local_queue_error_is_checked_in_worker_and_preserves_probe(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             empty = Path(tmp) / "PARTY VERSION - NOT FOR RELEASE!"
             empty.write_bytes(b"")
@@ -1194,14 +1183,8 @@ class TestGuiShutdown(unittest.TestCase):
             self.assertEqual(window.conn_tip.text(), "ZX READY")
             self.assertTrue(window.btn_send.isEnabled())
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_success_keeps_final_progress_visible(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         result = TransferResult(
             True,
             "Sent",
@@ -1224,14 +1207,8 @@ class TestGuiShutdown(unittest.TestCase):
             f"{gui._fmt_bytes(2048)} / {gui._fmt_bytes(2048)}",
         )
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_qt_hides_continuation_sessions_and_preserves_partial_progress(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window._server_target = "next"
 
         window._on_progress_info(
@@ -1250,6 +1227,7 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertEqual(window.lbl_speed.text(), "Checking")
         self.assertEqual(window.progress.maximum(), 100)
         self.assertEqual(window.progress.value(), 25)
+        self.assertEqual(window.progress.height(), gui.PROGRESS_HEIGHT)
         self.assertIn(gui.YELLOW, window.progress.styleSheet())
         self.assertEqual(window.conn_tip.text(), "NEXT CONNECTED")
 
@@ -1298,6 +1276,7 @@ class TestGuiShutdown(unittest.TestCase):
             )
         )
         self.assertEqual(window.progress.maximum(), 100)
+        self.assertEqual(window.progress.height(), gui.PROGRESS_HEIGHT)
         self.assertIn(gui.GREEN, window.progress.styleSheet())
         self.assertEqual(window.conn_tip.text(), "NEXT CONNECTED")
         bytes_text = window.lbl_bytes.text()
@@ -1343,14 +1322,8 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertEqual(window.lbl_bytes.text(), bytes_text)
         self.assertEqual(window.conn_tip.text(), "Server status unknown")
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_completed_with_errors_warns_but_keeps_ready_and_progress(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         local = "/tmp/partial.tap"
         window._queue = [(local, "PARTIAL.TAP")]
         window._file_sizes = {local: 2048}
@@ -1386,14 +1359,8 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertEqual(window._find_tree_item(local).text(3), "✗ Error")
         warning.assert_called_once()
 
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
-
     def test_progress_uses_cached_tree_maps_and_icons(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         local = "/tmp/tree-map.tap"
         window._queue = [(local, "DIR/TREE-MAP.TAP")]
         window._file_sizes = {local: 1}
@@ -1406,11 +1373,6 @@ class TestGuiShutdown(unittest.TestCase):
         item = window._find_tree_item(local)
         self.assertIs(item, window._tree_items[local])
         self.assertIsNotNone(window._find_tree_item("dir:DIR"))
-
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_positive_subdecimal_speed_is_not_shown_as_zero(self) -> None:
         self.assertEqual(gui._fmt_speed(0.05), "<0.1 KB/s")
@@ -1535,9 +1497,6 @@ class TestGuiShutdown(unittest.TestCase):
 
         self.assertIsNone(window._thread)
         self.assertLess(time.monotonic() - started_at, 1)
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_close_cancels_ordinary_probe_worker(self) -> None:
         app = QApplication.instance() or QApplication([])
@@ -1559,13 +1518,9 @@ class TestGuiShutdown(unittest.TestCase):
 
         self.assertIsNone(window._thread)
         self.assertLess(time.monotonic() - started_at, 1)
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_closing_late_recovery_and_failure_signals_only_cleanup(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window._closing = True
         window._busy = True
         window._probing = True
@@ -1593,14 +1548,9 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertEqual(window.status.text(), status)
         self.assertEqual(window.conn_tip.text(), conn_tip)
         self.assertEqual(window.lbl_file.text(), file_label)
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_about_can_close_while_main_window_owns_update_check(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window.ip.setCurrentText("")
         started = threading.Event()
         release_check = threading.Event()
@@ -1642,14 +1592,9 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertFalse(window._updating)
         self.assertIsNone(window._thread)
         self.assertIn("No client update", window.status.text())
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_missing_target_asset_never_reaches_apply_confirmation(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window._set_updating(True)
         window._update_release = gui.Release("1.1", {})
         result = ProbeResult(
@@ -1668,14 +1613,9 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertEqual(message.call_args.args[1], "Update unavailable")
         self.assertFalse(window._updating)
         self.assertIn("unavailable", window.status.text().lower())
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_known_target_uses_exact_apply_confirmation(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window.ip.setCurrentText("192.0.2.1")
         window._set_updating(True)
         release = gui.Release(
@@ -1703,14 +1643,9 @@ class TestGuiShutdown(unittest.TestCase):
 
         confirm.assert_called_once()
         self.assertFalse(window._updating)
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_up_to_date_server_can_install_latest_anyway(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window.ip.setCurrentText("192.0.2.1")
         window._set_updating(True)
         release = gui.Release(
@@ -1739,14 +1674,9 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertIn("Reinstall", message.call_args_list[0].args[2])
         self.assertIn("Next server", message.call_args_list[1].args[2])
         self.assertFalse(window._updating)
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_client_only_update_does_not_require_a_server_probe(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window._set_updating(True)
         name = "BridgeZX-1.2-Windows-x64.zip"
         item = ReleaseAsset(name, f"https://example/{name}", 1, "0" * 64)
@@ -1776,14 +1706,9 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertTrue(window._update_plan.client_available)
         self.assertFalse(window._update_plan.server_available)
         window._finish_update_state()
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_source_client_reports_manual_update_without_overwriting_itself(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window._set_updating(True)
         name = "BridgeZX-1.2-Windows-x64.zip"
         item = ReleaseAsset(name, f"https://example/{name}", 1, "0" * 64)
@@ -1812,14 +1737,9 @@ class TestGuiShutdown(unittest.TestCase):
         start_client.assert_not_called()
         self.assertFalse(window._updating)
         self.assertIn("releases/latest", message.call_args.args[2])
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_source_client_cannot_partially_apply_a_paired_protocol_update(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window._set_updating(True)
         client_name = "BridgeZX-1.2-Windows-x64.zip"
         server_name = "brzx-1.2.bin"
@@ -1866,14 +1786,9 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertEqual(message.call_args.args[1], "Update unavailable")
         self.assertIn("paired protocol", message.call_args.args[2])
         self.assertFalse(window._updating)
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_combined_update_stages_client_before_server(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window.ip.setCurrentText("192.0.2.1")
         window._set_updating(True)
         client_name = "BridgeZX-1.2-Windows-x64.zip"
@@ -1931,14 +1846,9 @@ class TestGuiShutdown(unittest.TestCase):
         start_server.assert_called_once_with()
         window._staged_client = None
         window._finish_update_state()
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_update_probe_requires_identified_generation_two_server(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window._set_updating(True)
         with patch.object(window, "_offer_update_plan") as offer:
             window._on_update_probe(
@@ -1960,14 +1870,9 @@ class TestGuiShutdown(unittest.TestCase):
         offer.assert_called_once_with(None, server_note="Ready")
 
         window._finish_update_state()
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_queue_mutation_handlers_are_inert_while_updating(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             paths = [root / "z.tap", root / "a.tap", root / "new.tap"]
@@ -1998,14 +1903,9 @@ class TestGuiShutdown(unittest.TestCase):
             self.assertEqual(window._queue, original)
 
         window._set_updating(False)
-        window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_close_cancels_update_worker_without_blocking_the_ui(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         window.ip.setCurrentText("")
         window.show()
         started = threading.Event()
@@ -2049,13 +1949,9 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertIsNone(window._thread)
         self.assertIsNone(window._worker)
         self.assertFalse(window.isVisible())
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()
 
     def test_close_discards_a_prepared_client_not_handed_to_installer(self) -> None:
-        app = QApplication.instance() or QApplication([])
-        window = gui.MainWindow()
+        app, window = self.make_window()
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp) / "stage"
             stage.mkdir()
@@ -2071,7 +1967,3 @@ class TestGuiShutdown(unittest.TestCase):
             window._staged_client = staged
             self.assertTrue(window.close())
             self.assertFalse(stage.exists())
-
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        app.processEvents()

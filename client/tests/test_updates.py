@@ -364,7 +364,7 @@ class TestVersionsAndReleaseMetadata(unittest.TestCase):
         cases.append(duplicate)
         for field, value in (
             ("browser_download_url", "http://example/brzx.bin"),
-            ("size", C.BRZX_PAYLOAD_MAX_BYTES + 1),
+            ("size", C.SERVER_PAYLOAD_MAX_BYTES + 1),
             ("digest", "sha256:bad"),
         ):
             data = json.loads(body)
@@ -483,7 +483,7 @@ class TestApplyUpdate(unittest.TestCase):
         bad = ReleaseAsset(
             "brzx.bin",
             "https://github.com/example/brzx.bin",
-            C.BRZX_PAYLOAD_MAX_BYTES + 1,
+            C.SERVER_PAYLOAD_MAX_BYTES + 1,
             release.assets["brzx.bin"].sha256,
         )
         release = Release(release.version, {**release.assets, "brzx.bin": bad})

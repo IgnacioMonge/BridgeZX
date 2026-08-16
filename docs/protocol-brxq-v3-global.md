@@ -90,10 +90,11 @@ offset[i] == sum(local_counts before i)
 ```
 
 Every manifest and preflight size is validated before the first transfer
-connection. Each file CRC/header is then prepared immediately before that file
-is sent; the CRC pass verifies the exact preflight size, so a changed file never
-gets a stale header. If this happens after manifest acceptance, the client sends
-a best-effort correlated operation cancel.
+connection. Each file is then read once into a bounded snapshot immediately
+before it is sent; its CRC/header and payload use those exact same bytes. The
+snapshot pass verifies the exact preflight size, so a changed file never gets a
+stale header. If local preparation fails after manifest acceptance, the client
+sends a best-effort correlated operation cancel.
 
 The first manifest has `offset=0, ordinal=1`. The final manifest closes the exact
 global file range. An intermediate manifest must leave files pending.

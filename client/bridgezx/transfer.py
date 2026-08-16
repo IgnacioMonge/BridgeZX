@@ -56,6 +56,10 @@ class _HandshakeMismatch(ValueError):
     """Peer identity cannot satisfy the v3 transfer contract."""
 
 
+class _LocalFileChanged(OSError):
+    """A queued file changed after its manifest was accepted."""
+
+
 @dataclass
 class ProbeResult:
     status: ProbeStatus
@@ -214,10 +218,8 @@ def validate_port(port: int) -> bool:
     return isinstance(port, int) and 1 <= port <= 65535
 
 
-def _set_sock_opts(sock: socket.socket, *, tcp_nodelay: bool = C.TCP_NODELAY) -> None:
-    # tcp_nodelay True  → TCP_NODELAY=1 (current default)
-    # tcp_nodelay False → Nagle on (coalesce segments → fewer ESP +IPD headers)
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1 if tcp_nodelay else 0)
+def _set_sock_opts(sock: socket.socket) -> None:
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, C.SOCKET_BUFFER_SIZE)
     except OSError:
@@ -249,7 +251,6 @@ def _connect(
     port: int,
     timeout_s: float,
     *,
-    tcp_nodelay: bool = C.TCP_NODELAY,
     cancel: Optional[Callable[[], bool]] = None,
     active_sock: Optional[list] = None,
 ) -> socket.socket:
@@ -304,7 +305,7 @@ def _connect(
                 raise InterruptedError("Transfer cancelled")
             sock.setblocking(True)
             sock.settimeout(timeout_s)
-            _set_sock_opts(sock, tcp_nodelay=tcp_nodelay)
+            _set_sock_opts(sock)
             failed = False
             return sock
         except InterruptedError:
@@ -504,7 +505,38 @@ def _send_file_payload(
     stall_timeout_s: float,
     on_chunk: Optional[Callable[[int], None]] = None,
     cancel: Optional[Callable[[], bool]] = None,
+    payload: bytes | None = None,
 ) -> None:
+    if payload is not None:
+        if len(payload) != expected_size:
+            raise _LocalFileChanged(
+                f"{path.name} changed during transfer "
+                f"(expected {expected_size} bytes)"
+            )
+        view = memoryview(payload)
+        offset = 0
+        last_progress = time.monotonic()
+        sock.settimeout(1.0)
+        while offset < len(view):
+            if cancel and cancel():
+                raise InterruptedError("Transfer cancelled")
+            try:
+                n = sock.send(view[offset : offset + C.CHUNK_SIZE])
+            except socket.timeout:
+                if cancel and cancel():
+                    raise InterruptedError("Transfer cancelled")
+                if time.monotonic() - last_progress > stall_timeout_s:
+                    raise TimeoutError("Send stalled")
+                continue
+            if n <= 0:
+                raise ConnectionError("Socket closed during send")
+            offset += n
+            last_progress = time.monotonic()
+            if on_chunk:
+                on_chunk(n)
+        _fault_pace("payload", len(payload))
+        return
+
     last_progress = time.monotonic()
     sock.settimeout(1.0)
     remaining = expected_size
@@ -514,7 +546,7 @@ def _send_file_payload(
                 raise InterruptedError("Transfer cancelled")
             block = fh.read(min(C.CHUNK_SIZE, remaining))
             if not block:
-                raise OSError(
+                raise _LocalFileChanged(
                     f"{path.name} changed during transfer "
                     f"(expected {expected_size} bytes)"
                 )
@@ -674,7 +706,6 @@ def _handshake(
     port: int,
     timeout_ms: int,
     *,
-    tcp_nodelay: bool = C.TCP_NODELAY,
     cancel: Optional[Callable[[], bool]] = None,
     active_sock: Optional[list] = None,
     require_queue_v3: bool = False,
@@ -686,7 +717,6 @@ def _handshake(
         ip,
         port,
         timeout_s,
-        tcp_nodelay=tcp_nodelay,
         cancel=cancel,
         active_sock=active_sock,
     )
@@ -976,13 +1006,13 @@ def _partition_queue(remote_names: Sequence[str]) -> list[tuple[int, int]]:
     body_size = fixed_size
     for index, name in enumerate(remote_names):
         entry_size = queue_manifest_payload_size([name]) - fixed_size
-        if fixed_size + entry_size > C.BRZX_QUEUE_BUF_BYTES:
+        if fixed_size + entry_size > C.QUEUE_BUF_BYTES:
             raise ValueError(
                 f"Remote path at queue position {index + 1} cannot fit the transfer"
             )
         if index > start and (
             index - start >= C.MAX_BATCH_FILES
-            or body_size + entry_size > C.BRZX_QUEUE_BUF_BYTES
+            or body_size + entry_size > C.QUEUE_BUF_BYTES
         ):
             ranges.append((start, index))
             start = index
@@ -1016,11 +1046,7 @@ def validate_server_payload(path: str | Path) -> None:
         raise ValueError(f"{payload.name} has a truncated BridgeZX header")
     if header[3:7] not in (b"BRX1", b"BRN1"):
         raise ValueError(f"{payload.name} is not a BridgeZX/BridgeNext server payload")
-    max_size = (
-        C.BRZXN_PAYLOAD_MAX_BYTES
-        if header[3:7] == b"BRN1"
-        else C.BRZX_PAYLOAD_MAX_BYTES
-    )
+    max_size = C.SERVER_PAYLOAD_MAX_BYTES
     if size > max_size:
         raise ValueError(
             f"{payload.name} exceeds the {max_size}-byte BridgeZX server limit"
@@ -1059,7 +1085,6 @@ def _acquire_batch_connection(
     retry: bool,
     handshake_timeout_ms: int,
     connect_timeout_ms: int,
-    tcp_nodelay: bool,
     cancel: Optional[Callable[[], bool]],
     active_sock: Optional[list],
     require_queue_v3: bool,
@@ -1094,7 +1119,6 @@ def _acquire_batch_connection(
                 ip,
                 port,
                 handshake_ms,
-                tcp_nodelay=True,
                 cancel=cancel,
                 active_sock=active_sock,
                 require_queue_v3=require_queue_v3,
@@ -1113,7 +1137,6 @@ def _acquire_batch_connection(
                 ip,
                 port,
                 _ms_to_s(connect_ms),
-                tcp_nodelay=tcp_nodelay,
                 cancel=cancel,
                 active_sock=active_sock,
             )
@@ -1148,7 +1171,7 @@ def _notify_operation_cancel(ip: str, port: int, op_id: int) -> None:
         try:
             remaining = max(0.05, deadline - time.monotonic())
             attempt_s = min(0.5, remaining)
-            sock = _connect(ip, port, attempt_s, tcp_nodelay=True)
+            sock = _connect(ip, port, attempt_s)
             _send_all(sock, frame, stall_timeout_s=attempt_s)
             reply = _recv_reply(sock, attempt_s)
             if reply in {"ok", "er"}:
@@ -1184,7 +1207,6 @@ def _run_prepared_batch(
     connect_timeout_ms: int,
     wait_ack_timeout_ms: int,
     stall_timeout_ms: int,
-    tcp_nodelay: bool,
     expected_target: str | None,
     expected_version: str | None,
     expected_capabilities: Collection[str],
@@ -1219,7 +1241,7 @@ def _run_prepared_batch(
         if _cancelled():
             raise InterruptedError("Transfer cancelled")
         report(
-            f"Handshaking {ip}:{port} [NODELAY]...",
+            f"Handshaking {ip}:{port}...",
             phase="handshaking",
             file_index=first_global_index,
             file_name=batch.remote_names[0],
@@ -1245,7 +1267,6 @@ def _run_prepared_batch(
             retry=batch.ordinal > 1,
             handshake_timeout_ms=handshake_timeout_ms,
             connect_timeout_ms=connect_timeout_ms,
-            tcp_nodelay=tcp_nodelay,
             cancel=cancel,
             active_sock=active_sock,
             require_queue_v3=not is_update,
@@ -1328,6 +1349,7 @@ def _run_prepared_batch(
                     bytes_prepared=progress_state.bytes_prepared,
                 )
 
+            payload_snapshot: list[bytes] = []
             try:
                 header, plen, crc = build_file_frame(
                     path,
@@ -1337,6 +1359,7 @@ def _run_prepared_batch(
                     expected_size=expected_size,
                     on_chunk=on_prepare,
                     cancel=cancel,
+                    payload_out=payload_snapshot,
                 )
             except OSError as exc:
                 return _BatchOutcome(
@@ -1436,6 +1459,7 @@ def _run_prepared_batch(
                     stall_timeout_s=stall_s,
                     on_chunk=on_payload,
                     cancel=cancel,
+                    payload=payload_snapshot[0] if payload_snapshot else None,
                 )
                 awaiting_reply = True
                 reply = _recv_reply(sock, ack_s, cancel=cancel)
@@ -1450,6 +1474,14 @@ def _run_prepared_batch(
                 if awaiting_reply:
                     return unknown_result(spectrum_name)
                 raise
+            except _LocalFileChanged as exc:
+                return _BatchOutcome(
+                    False,
+                    f"Queue changed while sending {path.name}: {exc}",
+                    files_sent=files_ok,
+                    files_failed=files_failed,
+                    local_invalid=True,
+                )
             except (OSError, ConnectionError, TimeoutError):
                 if awaiting_reply:
                     return unknown_result(spectrum_name)
@@ -1619,7 +1651,6 @@ def send_queue(
     connect_timeout_ms: int = C.CONNECT_TIMEOUT_MS,
     wait_ack_timeout_ms: int = C.WAIT_ACK_TIMEOUT_MS,
     stall_timeout_ms: int = C.SEND_STALL_TIMEOUT_MS,
-    tcp_nodelay: bool = C.TCP_NODELAY,
     destination: str | None = None,
     target: str | None = None,
     expected_target: str | None = None,
@@ -1877,7 +1908,6 @@ def send_queue(
                 connect_timeout_ms=connect_timeout_ms,
                 wait_ack_timeout_ms=wait_ack_timeout_ms,
                 stall_timeout_ms=stall_timeout_ms,
-                tcp_nodelay=tcp_nodelay,
                 expected_target=expected_target,
                 expected_version=expected_version,
                 expected_capabilities=expected_capabilities,

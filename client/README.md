@@ -1,4 +1,4 @@
-# BridgeZX 1.1 client
+# BridgeZX 1.1.1 client
 
 [Español](READMEsp.md) · [Main BridgeZX guide](../README.md) · [Downloads](https://github.com/IgnacioMonge/BridgeZX/releases/latest)
 
@@ -209,7 +209,7 @@ python3 -m unittest discover -s tests -v
 
 ## 8. Technical notes
 
-- The current client version is 1.1 and the wire capability is `q3`.
+- The current client version is 1.1.1 and the wire capability is `q3`.
 - LAIN v2 framing carries correlated BRXQ v3 queue manifests and
   CRC-16/CCITT results.
 - The GUI and CLI share `bridgezx/transfer.py`; there is no separate

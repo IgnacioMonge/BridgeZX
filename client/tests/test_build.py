@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import subprocess
 import sys
+import tarfile
+import tempfile
 import tomllib
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -63,6 +68,48 @@ class TestBuildTargetSelection(unittest.TestCase):
 
 
 class TestBuildDependencies(unittest.TestCase):
+    def test_macos_icon_falls_back_to_png_when_iconutil_rejects_iconset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            resources = root / "bridgezx" / "gui" / "resources"
+            resources.mkdir(parents=True)
+            source = resources / "app_icon.png"
+            source.write_bytes(b"png")
+            build_dir = root / "build"
+
+            def run(command, **_kwargs):
+                if command[0] == "iconutil":
+                    raise subprocess.CalledProcessError(1, command)
+
+            with patch.object(build, "_run", side_effect=run):
+                icon = build._make_macos_icon(root, build_dir)
+
+            self.assertEqual(icon, source)
+
+    def test_stdlib_archives_keep_the_bundle_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "dist" / "BridgeZX"
+            bundle.mkdir(parents=True)
+            (bundle / "BridgeZX").write_bytes(b"client")
+
+            windows = build._archive_bundle(root, build.WINDOWS, bundle, "1.2")
+            with zipfile.ZipFile(windows) as archive:
+                self.assertIn("BridgeZX/BridgeZX", archive.namelist())
+
+            linux = build._archive_bundle(root, build.LINUX, bundle, "1.2")
+            with tarfile.open(linux, "r:gz") as archive:
+                self.assertIn("BridgeZX/BridgeZX", archive.getnames())
+
+    def test_client_metadata_is_written_by_the_build_entry_point(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "client-version.json"
+            build._write_client_metadata(output, version="1.2", protocol="q3")
+            self.assertEqual(
+                json.loads(output.read_text(encoding="utf-8")),
+                {"schema": 1, "version": "1.2", "protocol": "q3"},
+            )
+
     def test_active_venv_interpreter_path_is_not_resolved_to_base_python(self) -> None:
         executable = ROOT / ".venv" / "bin" / "python"
         args = SimpleNamespace(venv=None, no_install=False, python=None)

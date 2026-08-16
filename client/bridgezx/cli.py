@@ -67,20 +67,6 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Less progress output",
     )
-    ss.add_argument(
-        "--nagle",
-        action="store_true",
-        help="Enable TCP Nagle (disable TCP_NODELAY). Dev experiment: fewer "
-        "ESP +IPD frames; may change transfer speed.",
-    )
-    ss.add_argument(
-        "--tcp-nodelay",
-        dest="tcp_nodelay",
-        action="store_true",
-        default=None,
-        help="Force TCP_NODELAY=1 (default unless --nagle).",
-    )
-
     su = sub.add_parser("update", help="Update server payload")
     su.add_argument("ip", nargs="?", default=None, help="Spectrum IP")
     su.add_argument(
@@ -165,7 +151,6 @@ def cmd_send(
     port: int,
     quiet: bool,
     *,
-    tcp_nodelay: bool = True,
     destination: str | None = None,
     target: str | None = None,
     expected_target: str | None = None,
@@ -177,7 +162,6 @@ def cmd_send(
             paths,
             port=port,
             progress=progress,
-            tcp_nodelay=tcp_nodelay,
             destination=destination,
             target=target,
             expected_target=expected_target,
@@ -297,19 +281,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "send":
         ip, paths = _split_send_args(args.targets, args.ip_opt)
-        # --nagle wins over default; explicit --tcp-nodelay forces on
-        if getattr(args, "nagle", False):
-            nodelay = False
-        elif getattr(args, "tcp_nodelay", None):
-            nodelay = True
-        else:
-            nodelay = C.TCP_NODELAY
         return cmd_send(
             ip,
             paths,
             args.port,
             args.quiet,
-            tcp_nodelay=nodelay,
             destination=args.destination,
         )
 

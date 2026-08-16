@@ -602,17 +602,13 @@ setFilenameFromWifi:
 
 deleteFile:
     call closeOnly
-    push af                     ; always try cleanup, but preserve FCLOSE failure
+    ; closeOnly invalidates an ambiguous firmware handle even on CF. Cleanup
+    ; truth is therefore the UNLINK result: a successful removal may return ER
+    ; for a CRC failure, while a failed removal remains a fatal/UNKNOWN path.
     ld a, '*'
     ld hl, (open_path)          ; exact path handed to FOPEN, flat or hierarchical
     push hl : pop ix            ; esxDOS quirk: some calls require HL=path AND IX=path
     ESX ESX_UNLINK
-    jr c, .delete_failed
-    pop af
-    ret
-.delete_failed:
-    pop af
-    scf
     ret
 
 ; ====================================================================
@@ -950,15 +946,9 @@ rename_paths:
 ; Delete temp update file (CRC fail / abort)
 deleteUpdateTemp:
     call closeOnly
-    push af                     ; always try cleanup, but preserve FCLOSE failure
+    ; As above, report whether the bad NEW image was actually removed.
     ld hl, path_update_tmp
     call unlink_path
-    jr c, .delete_failed
-    pop af
-    ret
-.delete_failed:
-    pop af
-    scf
     ret
 
 msg_upd_ren: db "Rollback - reset", 0

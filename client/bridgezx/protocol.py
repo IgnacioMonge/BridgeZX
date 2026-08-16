@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, Sequence, Tuple
 
 from . import constants as C
-from .crc import crc16_ccitt_bytes, crc16_ccitt_file
+from .crc import crc16_ccitt_bytes, crc16_ccitt_file, crc16_ccitt_file_snapshot
 from .names import format_fixed_ascii, format_spectrum_size, validate_remote_path
 
 _ACK_OK = re.compile(r"(?i)(?:^|[\r\n])\s*OK\s*(?:[\r\n]|$)")
@@ -235,9 +235,9 @@ def build_queue_manifest_payload(
     manifest_size = _QUEUE_MANIFEST_FIXED_BYTES + sum(
         _QUEUE_MANIFEST_ENTRY_FIXED_BYTES + len(name) for name in encoded_names
     )
-    if manifest_size > C.BRZX_QUEUE_BUF_BYTES:
+    if manifest_size > C.QUEUE_BUF_BYTES:
         raise ValueError(
-            f"Manifest is {manifest_size} bytes; maximum is {C.BRZX_QUEUE_BUF_BYTES}"
+            f"Manifest is {manifest_size} bytes; maximum is {C.QUEUE_BUF_BYTES}"
         )
     out = bytearray()
     out.extend(b"BRXQ")
@@ -397,16 +397,26 @@ def build_file_frame(
     expected_size: int | None = None,
     on_chunk: Callable[[int], None] | None = None,
     cancel: Callable[[], bool] | None = None,
+    payload_out: list[bytes] | None = None,
 ) -> Tuple[bytes, int, int]:
     """Return (header, payload_len, crc) for a real file transfer."""
     p = Path(path)
     plen = p.stat().st_size if expected_size is None else expected_size
-    crc = crc16_ccitt_file(
-        p,
-        expected_size=expected_size,
-        on_chunk=on_chunk,
-        cancel=cancel,
-    )
+    if payload_out is None:
+        crc = crc16_ccitt_file(
+            p,
+            expected_size=expected_size,
+            on_chunk=on_chunk,
+            cancel=cancel,
+        )
+    else:
+        payload, crc = crc16_ccitt_file_snapshot(
+            p,
+            expected_size=expected_size,
+            on_chunk=on_chunk,
+            cancel=cancel,
+        )
+        payload_out.append(payload)
     header = lain_data_header(plen, crc, index=index, total=total, name=spectrum_name)
     return header, plen, crc
 

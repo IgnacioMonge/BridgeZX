@@ -10,14 +10,14 @@ constraints file.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import shutil
 import subprocess
 import sys
-import tarfile
-import zipfile
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
@@ -257,7 +257,15 @@ def _make_macos_icon(root: Path, build_dir: Path) -> Path:
         cwd=root,
         capture_output=True,
     )
-    _run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)], cwd=root)
+    if icns.exists():
+        icns.unlink()
+    try:
+        _run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)], cwd=root)
+    except (BuildError, subprocess.CalledProcessError):
+        # macOS 27 can reject a complete iconset that older iconutil versions
+        # accept. PyInstaller has Pillow available and performs the same PNG to
+        # ICNS conversion when given the source image directly.
+        return resources / "app_icon.png"
     return icns
 
 
@@ -398,16 +406,34 @@ def _validate_bundle(bundle: Path, launcher: Path, marker: Path) -> None:
         raise BuildError(f"Packaged launcher is not executable: {launcher}")
 
 
-def _zip_directory(bundle: Path, archive: Path) -> None:
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
-        zipped.write(bundle, bundle.name)
-        for path in sorted(bundle.rglob("*")):
-            zipped.write(path, Path(bundle.name, path.relative_to(bundle)).as_posix())
+def _write_json(path: Path, data: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
-def _tar_directory(bundle: Path, archive: Path) -> None:
-    with tarfile.open(archive, "w:gz", dereference=False) as tar:
-        tar.add(bundle, arcname=bundle.name, recursive=True)
+def _write_build_info(root: Path, output: Path) -> None:
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=root,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        commit = "unknown"
+    _write_json(
+        output,
+        {
+            "built_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %z"),
+            "commit": commit,
+        },
+    )
+
+
+def _write_client_metadata(
+    output: Path, *, version: str, protocol: str
+) -> None:
+    _write_json(output, {"schema": 1, "version": version, "protocol": protocol})
 
 
 def _archive_bundle(root: Path, target: BuildTarget, bundle: Path, version: str) -> Path:
@@ -417,9 +443,19 @@ def _archive_bundle(root: Path, target: BuildTarget, bundle: Path, version: str)
     if archive.exists():
         archive.unlink()
     if target is WINDOWS:
-        _zip_directory(bundle, archive)
+        shutil.make_archive(
+            str(archive)[: -len(".zip")],
+            "zip",
+            root_dir=bundle.parent,
+            base_dir=bundle.name,
+        )
     elif target is LINUX:
-        _tar_directory(bundle, archive)
+        shutil.make_archive(
+            str(archive)[: -len(".tar.gz")],
+            "gztar",
+            root_dir=bundle.parent,
+            base_dir=bundle.name,
+        )
     else:
         _run(
             [
@@ -543,7 +579,7 @@ def build(argv: Sequence[str] | None = None) -> int:
         return 0
 
     sys.path.insert(0, str(root))
-    from bridgezx.versions import CLIENT_VERSION
+    from bridgezx.versions import CLIENT_VERSION, WIRE_PROTOCOL
 
     python = _build_python(root, args)
     if not args.no_install:
@@ -553,10 +589,7 @@ def build(argv: Sequence[str] | None = None) -> int:
     build_dir = root / "build" / target.key
     build_dir.mkdir(parents=True, exist_ok=True)
     build_info = build_dir / "generated" / "build_info.json"
-    _run(
-        [str(python), str(root / "scripts" / "write-build-info.py"), str(build_info)],
-        cwd=root,
-    )
+    _write_build_info(root, build_info)
 
     icon = root / "bridgezx" / "gui" / "resources" / (
         "app_icon.ico" if target is WINDOWS else "app_icon.png"
@@ -574,9 +607,10 @@ def build(argv: Sequence[str] | None = None) -> int:
     bundle, launcher, marker = _bundle_paths(dist_dir, target)
     if target is WINDOWS:
         _prune_windows_bundle(bundle)
-    _run(
-        [str(python), str(root / "scripts" / "write-client-metadata.py"), str(marker)],
-        cwd=root,
+    _write_client_metadata(
+        marker,
+        version=CLIENT_VERSION,
+        protocol=WIRE_PROTOCOL,
     )
     if target.macos:
         _set_macos_bundle_version(root, bundle, CLIENT_VERSION)

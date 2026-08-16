@@ -27,7 +27,6 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QAction,
     QColor,
-    QLinearGradient,
     QPalette,
     QIcon,
     QPixmap,
@@ -130,7 +129,68 @@ RED_HOVER = "#b91c1c"
 YELLOW = "#eab308"
 SCROLL_THUMB = "#64748b"
 SCROLL_THUMB_HOVER = "#94a3b8"
+PROGRESS_HEIGHT = 12
 MONO_FONT = {"win32": "Consolas", "darwin": "Menlo"}.get(sys.platform, "monospace")
+
+
+class CompactBusyProgressBar(QProgressBar):
+    """Progress bar with a short, predictable indeterminate segment."""
+
+    _BUSY_CYCLE_MS = 1400
+    _BUSY_MAX_CHUNK = 96
+    _BUSY_MIN_CHUNK = 48
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._busy_started = 0
+        self._busy_timer = QTimer(self)
+        self._busy_timer.setInterval(33)
+        self._busy_timer.timeout.connect(self._advance_busy)
+        self._busy_timer.start()
+
+    def setRange(self, minimum: int, maximum: int) -> None:  # type: ignore[override]
+        entering_busy = minimum == 0 and maximum == 0 and (
+            self.minimum() != 0 or self.maximum() != 0
+        )
+        super().setRange(minimum, maximum)
+        if entering_busy:
+            self._busy_started = 0
+
+    def _busy_chunk_width(self) -> int:
+        return min(
+            self._BUSY_MAX_CHUNK,
+            max(self._BUSY_MIN_CHUNK, self.width() // 12),
+        )
+
+    def _advance_busy(self) -> None:
+        if self.isVisible() and self.minimum() == 0 and self.maximum() == 0:
+            self._busy_started = (
+                self._busy_started + self._busy_timer.interval()
+            ) % self._BUSY_CYCLE_MS
+            self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # type: ignore[override]
+        if self.minimum() != 0 or self.maximum() != 0:
+            super().paintEvent(event)
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        bounds = QRectF(self.rect())
+        radius = bounds.height() / 2.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(SURFACE2))
+        painter.drawRoundedRect(bounds, radius, radius)
+
+        chunk_width = self._busy_chunk_width()
+        travel = bounds.width() + chunk_width
+        phase = self._busy_started / self._BUSY_CYCLE_MS
+        chunk_left = bounds.left() - chunk_width + phase * travel
+        chunk = QRectF(chunk_left, bounds.top(), chunk_width, bounds.height())
+        painter.setClipRect(bounds)
+        painter.setBrush(QColor(YELLOW))
+        painter.drawRoundedRect(chunk, radius, radius)
+        painter.end()
 
 
 class SafeDirectoryDialog(QFileDialog):
@@ -139,9 +199,11 @@ class SafeDirectoryDialog(QFileDialog):
     def __init__(self, parent: QWidget, start_directory: Path) -> None:
         super().__init__(parent, "Add folders", str(start_directory))
         self.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+        self.setOption(QFileDialog.Option.DontUseCustomDirectoryIcons, True)
         self.setOption(QFileDialog.Option.ShowDirsOnly, True)
         self.setFileMode(QFileDialog.FileMode.Directory)
         self.setAcceptMode(QFileDialog.AcceptMode.AcceptOpen)
+        self.setViewMode(QFileDialog.ViewMode.List)
         self.setLabelText(QFileDialog.DialogLabel.Accept, "Add folders")
         self._directory_views: list[QAbstractItemView] = []
         for view in self.findChildren(QAbstractItemView):
@@ -159,10 +221,13 @@ class SafeDirectoryDialog(QFileDialog):
         file_path = getattr(model, "filePath", None)
         if not callable(file_path) or not getattr(index, "isValid", lambda: False)():
             return False
-        path = Path(file_path(index))
-        if not path.is_dir():
+        is_dir = getattr(model, "isDir", None)
+        if callable(is_dir) and not is_dir(index):
             return False
-        self.setDirectory(str(path))
+        path = file_path(index)
+        if not callable(is_dir) and not Path(path).is_dir():
+            return False
+        self.setDirectory(path)
         return True
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # type: ignore[override]
@@ -174,81 +239,6 @@ class SafeDirectoryDialog(QFileDialog):
                         event.accept()
                         return True
         return super().eventFilter(watched, event)
-
-
-def _style_native_window(app: QApplication, window: QWidget) -> None:
-    if app.platformName() != "cocoa":
-        return
-
-    import ctypes
-    from ctypes.util import find_library
-
-    objc = ctypes.CDLL(find_library("objc"))
-    pointer = ctypes.c_void_p
-    objc.objc_getClass.argtypes = objc.sel_registerName.argtypes = [ctypes.c_char_p]
-    objc.objc_getClass.restype = objc.sel_registerName.restype = pointer
-    send = ctypes.CFUNCTYPE(pointer, pointer, pointer)(("objc_msgSend", objc))
-    send_object = ctypes.CFUNCTYPE(pointer, pointer, pointer, pointer)(
-        ("objc_msgSend", objc)
-    )
-    send_string = ctypes.CFUNCTYPE(pointer, pointer, pointer, ctypes.c_char_p)(
-        ("objc_msgSend", objc)
-    )
-    send_color = ctypes.CFUNCTYPE(
-        pointer,
-        pointer,
-        pointer,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_double,
-        ctypes.c_double,
-    )(("objc_msgSend", objc))
-    send_bool = ctypes.CFUNCTYPE(None, pointer, pointer, ctypes.c_bool)(
-        ("objc_msgSend", objc)
-    )
-
-    appearance_name = send_string(
-        objc.objc_getClass(b"NSString"),
-        objc.sel_registerName(b"stringWithUTF8String:"),
-        b"NSAppearanceNameDarkAqua",
-    )
-    appearance = send_object(
-        objc.objc_getClass(b"NSAppearance"),
-        objc.sel_registerName(b"appearanceNamed:"),
-        appearance_name,
-    )
-    ns_app = send(
-        objc.objc_getClass(b"NSApplication"),
-        objc.sel_registerName(b"sharedApplication"),
-    )
-    if ns_app and appearance:
-        send_object(ns_app, objc.sel_registerName(b"setAppearance:"), appearance)
-
-    ns_view = pointer(int(window.winId()))
-    ns_window = send(ns_view, objc.sel_registerName(b"window"))
-    red, green, blue, alpha = QColor(BG).getRgbF()
-    background = send_color(
-        objc.objc_getClass(b"NSColor"),
-        objc.sel_registerName(b"colorWithSRGBRed:green:blue:alpha:"),
-        red,
-        green,
-        blue,
-        alpha,
-    )
-    if ns_window:
-        if appearance:
-            send_object(ns_window, objc.sel_registerName(b"setAppearance:"), appearance)
-        if background:
-            send_object(
-                ns_window,
-                objc.sel_registerName(b"setBackgroundColor:"),
-                background,
-            )
-        send_bool(
-            ns_window,
-            objc.sel_registerName(b"setTitlebarAppearsTransparent:"),
-            True,
-        )
 
 
 def apply_dark_palette(app: QApplication) -> None:
@@ -323,82 +313,11 @@ def _status_style(*, active: bool = False) -> str:
     )
 
 
-class ActivityProgressBar(QProgressBar):
-    """Determinate bar with a subtle sweep over its completed portion."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._activity = False
-        self._shine_phase = 0.0
-        self._shine_timer = QTimer(self)
-        self._shine_timer.setInterval(40)
-        self._shine_timer.timeout.connect(self._advance_shine)
-
-    def set_activity(self, active: bool) -> None:
-        active = bool(active)
-        if active == self._activity:
-            return
-        self._activity = active
-        if active:
-            self._shine_phase = 0.0
-            self._shine_timer.start()
-        else:
-            self._shine_timer.stop()
-        self.update()
-
-    def activity(self) -> bool:
-        return self._activity
-
-    def _advance_shine(self) -> None:
-        self._shine_phase = (self._shine_phase + 0.02) % 1.0
-        self.update()
-
-    def paintEvent(self, event: QPaintEvent) -> None:  # type: ignore[override]
-        super().paintEvent(event)
-        if (
-            not self._activity
-            or self.maximum() <= self.minimum()
-            or self.value() <= self.minimum()
-        ):
-            return
-
-        rect = QRectF(self.contentsRect())
-        fraction = (self.value() - self.minimum()) / (
-            self.maximum() - self.minimum()
-        )
-        fill_width = rect.width() * max(0.0, min(1.0, fraction))
-        if fill_width <= 0:
-            return
-
-        reverse = self.invertedAppearance() ^ (
-            self.layoutDirection() == Qt.LayoutDirection.RightToLeft
-        )
-        fill_left = rect.right() - fill_width if reverse else rect.left()
-        fill_rect = QRectF(fill_left, rect.top(), fill_width, rect.height())
-        band = max(20.0, min(50.0, rect.width() * 0.09))
-        travel = fill_width + 2.0 * band
-        if reverse:
-            center = fill_rect.right() + band - self._shine_phase * travel
-        else:
-            center = fill_rect.left() - band + self._shine_phase * travel
-        gradient = QLinearGradient(center - band, 0, center + band, 0)
-        gradient.setColorAt(0.0, QColor(255, 255, 255, 0))
-        gradient.setColorAt(0.5, QColor(255, 255, 255, 112))
-        gradient.setColorAt(1.0, QColor(255, 255, 255, 0))
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setClipRect(fill_rect)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(gradient)
-        radius = min(6.0, fill_rect.height() / 2.0)
-        painter.drawRoundedRect(fill_rect, radius, radius)
-
-
 # --------------------------------------------------------------------------- workers
 class ProbeWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(
         self,
@@ -419,6 +338,7 @@ class ProbeWorker(QObject):
     def run(self) -> None:
         try:
             if self._cancel:
+                self.cancelled.emit()
                 return
             kwargs = {"cancel": lambda: self._cancel}
             if self.required_capabilities != frozenset({"q3"}):
@@ -429,9 +349,13 @@ class ProbeWorker(QObject):
                 result = probe(self.ip, **kwargs)
             if not self._cancel:
                 self.finished.emit(result)
+            else:
+                self.cancelled.emit()
         except Exception as exc:  # noqa: BLE001
             if not self._cancel:
                 self.failed.emit(str(exc))
+            else:
+                self.cancelled.emit()
 
 
 class ImportWorker(QObject):
@@ -815,9 +739,8 @@ def _build_date() -> str:
     return " · ".join(part for part in (built_at, commit) if part)
 
 
-# --------------------------------------------------------------------------- Mosaic header (Windows parity)
 class MosaicHeader(QWidget):
-    """Full-width banner: procedural Spectrum mosaic + title (click → About)."""
+    """Full-width Spectrum mosaic banner that opens the About dialog."""
 
     clicked = Signal()
 
@@ -847,10 +770,10 @@ class MosaicHeader(QWidget):
 
     def paintEvent(self, event: QPaintEvent) -> None:  # type: ignore[override]
         del event
-        p = QPainter(self)
-        p.setRenderHint(QPainter.TextAntialiasing, True)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
         paint_mosaic_banner(
-            p,
+            painter,
             self.rect(),
             title=self._title,
             subtitle=self._subtitle,
@@ -866,7 +789,7 @@ class MosaicHeader(QWidget):
             else 36,
             border_color=QColor(BORDER),
         )
-        p.end()
+        painter.end()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if event.button() == Qt.LeftButton and self._clickable:
@@ -1123,7 +1046,6 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Header banner — same procedural mosaic as Windows client
         self.banner = MosaicHeader(root)
         self.banner.clicked.connect(self._about)
         layout.addWidget(self.banner)
@@ -1343,12 +1265,12 @@ class MainWindow(QMainWindow):
         pl.setContentsMargins(12, 10, 12, 10)
         pl.setSpacing(6)
 
-        self.progress = ActivityProgressBar()
+        self.progress = CompactBusyProgressBar()
         self.progress.setAccessibleName("Transfer progress")
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(12)
+        self.progress.setFixedHeight(PROGRESS_HEIGHT)
         self.progress.setStyleSheet(_progress_style(GREEN))
         pl.addWidget(self.progress)
         self._import_progress_timer = QTimer(self)
@@ -1854,7 +1776,6 @@ class MainWindow(QMainWindow):
         ):
             return
         self._importing = True
-        self.progress.set_activity(False)
         self.progress.show()
         self.progress.setStyleSheet(_progress_style(YELLOW))
         self.progress.setRange(0, 100)
@@ -2159,8 +2080,6 @@ class MainWindow(QMainWindow):
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
-        if not busy:
-            self.progress.set_activity(False)
         for w in (self.btn_probe, self.ip):
             w.setEnabled(not busy)
         self._set_send_mode(not busy)
@@ -2224,6 +2143,7 @@ class MainWindow(QMainWindow):
         manual = self._probe_manual
         self._probing = False
         self._probe_manual = False
+        self._set_send_mode(True)
         self.btn_probe.setEnabled(not self._busy)
         self.ip.setEnabled(not self._busy)
         self._update_send_enabled()
@@ -2267,6 +2187,7 @@ class MainWindow(QMainWindow):
         manual = self._probe_manual
         self._probing = False
         self._probe_manual = False
+        self._set_send_mode(True)
         self.btn_probe.setEnabled(not self._busy)
         self.ip.setEnabled(not self._busy)
         self._update_send_enabled()
@@ -2294,7 +2215,6 @@ class MainWindow(QMainWindow):
             return
         locals_ = [local for local, _remote in self._queue]
         self._set_busy(True)
-        self.progress.set_activity(False)
         self.progress.show()
         self.progress.setStyleSheet(_progress_style(YELLOW))
         self.progress.setRange(0, 0)
@@ -2334,13 +2254,18 @@ class MainWindow(QMainWindow):
         self._xfer_worker = worker
 
     def _cancel_transfer(self) -> None:
+        if self._recovering and isinstance(self._worker, ProbeWorker):
+            self._worker.cancel()
+            self.btn_send.setEnabled(False)
+            self.status.setText("Stopping server check…")
+            return
         if self._xfer_worker is not None:
             self._xfer_worker.cancel()
         self.status.setText("Cancelling…")
 
     def _clear_progress_ui(self) -> None:
         """Reset bar and stats for a new queue or a local planning failure."""
-        self.progress.set_activity(False)
+        self.progress.setFixedHeight(PROGRESS_HEIGHT)
         self.progress.setStyleSheet(_progress_style(GREEN))
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
@@ -2363,17 +2288,15 @@ class MainWindow(QMainWindow):
             self.status.setText("Continuing transfer…")
             return
         if snap.phase == "planning":
-            self.progress.set_activity(False)
             self.progress.setStyleSheet(_progress_style(YELLOW))
             self.progress.setRange(0, 100)
             self.progress.setValue(snap.percent)
         elif snap.phase in {"handshaking", "connecting", "preparing"}:
-            self.progress.set_activity(False)
             self.progress.setStyleSheet(_progress_style(YELLOW))
             self.progress.setRange(0, 0)
         if snap.phase == "file":
             self._transfer_has_file_activity = True
-            self.progress.set_activity(True)
+            self.progress.setFixedHeight(PROGRESS_HEIGHT)
             self.progress.setStyleSheet(_progress_style(GREEN))
             self.progress.setRange(0, 100)
             self.progress.setValue(snap.percent)
@@ -2512,7 +2435,32 @@ class MainWindow(QMainWindow):
         worker = ProbeWorker(self._ip(), wait_ready=True)
         worker.finished.connect(self._on_recovered)
         worker.failed.connect(self._on_recovery_fail)
+        worker.cancelled.connect(self._on_recovery_cancelled)
         self._start_worker(worker, worker.run)
+        self._set_send_mode(False)
+        self.btn_send.setEnabled(True)
+
+    def _on_recovery_cancelled(self) -> None:
+        if self._closing:
+            self._cleanup_thread()
+            return
+        self._cleanup_thread()
+        self._recovering = False
+        self.btn_probe.setEnabled(True)
+        self.ip.setEnabled(True)
+        self._server_target = None
+        self._send_locked = True
+        outcome = self._recovery_outcome
+        self._recovery_outcome = ""
+        self._set_conn("idle", "Server status unknown")
+        self.status.setText(
+            f"{outcome} — server check stopped; use Probe to retry"
+            if outcome
+            else "Server check stopped — use Probe to retry"
+        )
+        self._set_send_mode(True)
+        self._update_send_enabled()
+        self._update_queue_controls()
 
     def _on_cancelled(self, _msg: str) -> None:
         if self._closing:
@@ -2520,6 +2468,7 @@ class MainWindow(QMainWindow):
             return
         self._cleanup_thread()
         self.progress.hide()
+        self.progress.setFixedHeight(PROGRESS_HEIGHT)
         self.lbl_file.setStyleSheet(
             f"color: {RED}; font-weight: 600; background: transparent;"
         )
@@ -2540,6 +2489,7 @@ class MainWindow(QMainWindow):
             return
         self._cleanup_thread()
         self._recovering = False
+        self._set_send_mode(True)
         self.btn_probe.setEnabled(True)
         self.ip.setEnabled(True)
         assert isinstance(result, ProbeResult)
@@ -2574,6 +2524,7 @@ class MainWindow(QMainWindow):
             return
         self._cleanup_thread()
         self._recovering = False
+        self._set_send_mode(True)
         self.btn_probe.setEnabled(True)
         self.ip.setEnabled(True)
         self._set_conn("err", "Server not ready")
@@ -2635,6 +2586,10 @@ class MainWindow(QMainWindow):
         self._refresh_target_rows()
         self._refresh_status_rows()
         QMessageBox.critical(self, "BridgeZX", msg)
+        if not self._transfer_has_file_activity:
+            self._clear_progress_ui()
+            self.lbl_file.clear()
+            self.status.setText("Probe the server before sending")
 
     def _about(self) -> None:
         AboutDialog(self).exec()
@@ -2651,7 +2606,6 @@ class MainWindow(QMainWindow):
 
     def _begin_update_progress(self, label: str) -> None:
         self._update_progress_active = True
-        self.progress.set_activity(False)
         self.progress.show()
         self.progress.setAccessibleName("Update progress")
         self.progress.setStyleSheet(_progress_style(YELLOW))
@@ -2667,7 +2621,6 @@ class MainWindow(QMainWindow):
     def _on_update_message(self, message: str) -> None:
         self.status.setText(message)
         if self._update_progress_active:
-            self.progress.set_activity(False)
             self.progress.setStyleSheet(_progress_style(YELLOW))
             self.progress.setRange(0, 0)
             self.lbl_bytes.setText("")
@@ -2679,14 +2632,12 @@ class MainWindow(QMainWindow):
         self.progress.setStyleSheet(_progress_style(GREEN))
         self.progress.setRange(0, 1000)
         self.progress.setValue((written * 1000) // total)
-        self.progress.set_activity(0 < written < total)
         self.lbl_bytes.setText(f"{_fmt_bytes(written)} / {_fmt_bytes(total)}")
 
     def _reset_update_progress(self) -> None:
         if not self._update_progress_active:
             return
         self._update_progress_active = False
-        self.progress.set_activity(False)
         self.progress.setAccessibleName("Transfer progress")
         self.progress.setStyleSheet(_progress_style(GREEN))
         self.progress.setRange(0, 100)
@@ -3362,7 +3313,6 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         self._closing = True
-        self.progress.set_activity(False)
         self._import_progress_timer.stop()
         active_worker = self._worker
         cancel = getattr(active_worker, "cancel", None)
@@ -3403,7 +3353,6 @@ def main() -> None:
         app.setWindowIcon(icon)
     apply_dark_palette(app)
     win = MainWindow()
-    _style_native_window(app, win)
     if not icon.isNull():
         win.setWindowIcon(icon)
     win.show()

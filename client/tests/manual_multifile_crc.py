@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import secrets
 import sys
 import tempfile
 import time
@@ -325,21 +326,34 @@ def _run_batch(
 
 def _run_manifest_lease(args: argparse.Namespace) -> int:
     files = _prepare_files(LEASE_SPECS)
-    if not _ready(args.ip, args.port):
+    identity = _ready(args.ip, args.port)
+    if identity is None or identity.target not in {"classic", "next"}:
         return 1
 
+    requested_names = [row[0] for row in LEASE_SPECS]
+    stored_names = materialize_remote_paths(requested_names, identity.target)
+    sizes = [path.stat().st_size for path in files]
     total_payload = sum(path.stat().st_size for path in files)
+    op_id = 0
+    while not op_id:
+        op_id = secrets.randbits(64)
     _handshake(args.ip, args.port, C.SEND_HANDSHAKE_TIMEOUT_MS)
     sock = _connect(args.ip, args.port, _ms_to_s(C.CONNECT_TIMEOUT_MS))
     try:
-        header, body = build_manifest_frame(files, total_payload)
+        header, body = build_manifest_frame(
+            stored_names,
+            total_payload,
+            sizes=sizes,
+            op_id=op_id,
+        )
         _send_all(
             sock,
             header + body,
             stall_timeout_s=_ms_to_s(C.SEND_STALL_TIMEOUT_MS),
         )
-        if _recv_reply(sock, _ms_to_s(C.WAIT_ACK_TIMEOUT_MS)) != "ok":
-            print("Manifest ACK timeout", file=sys.stderr)
+        reply = _recv_reply(sock, _ms_to_s(C.WAIT_ACK_TIMEOUT_MS))
+        if reply != "ok":
+            print(f"Manifest reply was {reply}; expected ok", file=sys.stderr)
             return 5
 
         print(
