@@ -20,6 +20,9 @@ transfer recovery, client responsiveness and more reliable ESP/UART timing.
 - Each file is read once into a bounded snapshot. Its CRC and transmitted data
   therefore always refer to the same bytes, and a file changed during a send is
   reported and cancelled cleanly.
+- Packaged clients include and explicitly use a portable CA store for GitHub
+  update checks, fixing `CERTIFICATE_VERIFY_FAILED` on systems where the build
+  interpreter's OpenSSL certificate path does not exist.
 
 ### Classic and Next server fixes
 
@@ -44,6 +47,10 @@ packaged 1.1 client can update the desktop application and the connected
 Spectrum server through **About BridgeZX → Check Updates**. The 1.1 Spectrum
 loaders remain valid; a normal server update replaces only `BRZX.BIN` or
 `BRZXN.BIN`.
+
+If an earlier packaged macOS client reports `CERTIFICATE_VERIFY_FAILED`,
+install the matching 1.1.1 desktop package manually once. Update checks from
+the corrected client then use the CA store shipped inside the application.
 
 When installing manually, use the package that matches the machine and do not
 mix Classic and Next files:
@@ -107,6 +114,9 @@ y una temporización ESP/UART más fiable.
   transmitidos corresponden siempre a los mismos bytes; si el fichero cambia
   durante el envío, la operación se cancela de forma limpia y se informa del
   problema.
+- Los clientes empaquetados incluyen y usan explícitamente un almacén CA
+  portable para consultar GitHub, corrigiendo `CERTIFICATE_VERIFY_FAILED`
+  cuando no existe la ruta de certificados OpenSSL de la máquina de build.
 
 ### Correcciones de los servidores Classic y Next
 
@@ -131,6 +141,11 @@ que la 1.1. El cliente empaquetado 1.1 puede actualizar la aplicación de
 escritorio y el servidor Spectrum conectado desde **About BridgeZX → Check
 Updates**. Los loaders Spectrum 1.1 siguen siendo válidos; una actualización
 normal del servidor solo sustituye `BRZX.BIN` o `BRZXN.BIN`.
+
+Si un cliente macOS empaquetado anterior muestra `CERTIFICATE_VERIFY_FAILED`,
+instala manualmente una vez el paquete de escritorio 1.1.1 correspondiente. A
+partir de entonces, las comprobaciones usan el almacén CA incluido en la
+aplicación corregida.
 
 Para una instalación manual, usa el paquete correspondiente a la máquina y no
 mezcles ficheros Classic y Next:

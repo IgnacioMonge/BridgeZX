@@ -309,6 +309,8 @@ def _pyinstaller_command(
         "bridgezx.gui",
         "--hidden-import",
         "bridgezx.gui.app",
+        "--collect-data",
+        "certifi",
         "--add-data",
         f"{resources}{data_separator}bridgezx/gui/resources",
         "--add-data",

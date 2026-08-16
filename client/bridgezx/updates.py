@@ -6,6 +6,7 @@ import hashlib
 import json
 import platform
 import re
+import ssl
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -14,6 +15,8 @@ from typing import Callable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
+
+import certifi
 
 from . import constants as C
 from .transfer import TransferResult, send_queue, validate_server_payload
@@ -143,6 +146,12 @@ def _open(opener, request: Request, timeout: float):
         raise UpdateNetworkError(f"GitHub request failed: {exc}") from exc
     except (URLError, TimeoutError, OSError) as exc:
         raise UpdateNetworkError(f"GitHub request failed: {exc}") from exc
+
+
+def _https_urlopen(request: Request, *, timeout: float):
+    """Open HTTPS with the CA bundle shipped inside the packaged client."""
+    context = ssl.create_default_context(cafile=certifi.where())
+    return urlopen(request, timeout=timeout, context=context)
 
 
 def current_client_platform(
@@ -343,7 +352,7 @@ def parse_update_manifest(
 
 
 def fetch_latest_release(
-    *, opener=urlopen, timeout: float = REQUEST_TIMEOUT_S
+    *, opener=_https_urlopen, timeout: float = REQUEST_TIMEOUT_S
 ) -> Release:
     """Fetch one release and expand its optional component manifest."""
     request = Request(
@@ -495,7 +504,7 @@ def download_release_asset(
     destination: Path,
     *,
     max_size: int,
-    opener=urlopen,
+    opener=_https_urlopen,
     timeout: float = REQUEST_TIMEOUT_S,
     download_progress: Callable[[int, int], None] | None = None,
     cancel: Callable[[], bool] | None = None,
@@ -585,7 +594,7 @@ def apply_update(
     release: Release,
     target: str,
     *,
-    opener=urlopen,
+    opener=_https_urlopen,
     timeout: float = REQUEST_TIMEOUT_S,
     progress: Callable[[str], None] | None = None,
     download_progress: Callable[[int, int], None] | None = None,

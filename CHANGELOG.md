@@ -28,6 +28,9 @@ the 1.1 loaders.
   payload always describe the same bytes. A file changed during preparation or
   sending now cancels the accepted operation cleanly instead of leaving an
   ambiguous queue state.
+- Bundled a portable CA store and use it explicitly for GitHub update checks,
+  avoiding certificate failures caused by non-portable build-machine OpenSSL
+  paths in packaged clients.
 - Standardized transfers on `TCP_NODELAY` and removed the experimental Nagle
   command-line switches.
 

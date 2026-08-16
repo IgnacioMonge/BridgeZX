@@ -68,6 +68,19 @@ class TestBuildTargetSelection(unittest.TestCase):
 
 
 class TestBuildDependencies(unittest.TestCase):
+    def test_pyinstaller_collects_certifi_ca_bundle(self) -> None:
+        command = build._pyinstaller_command(
+            ROOT,
+            Path("python"),
+            build.MACOS_ARM64,
+            ROOT / "build",
+            ROOT / "dist",
+            ROOT / "build-info.json",
+            ROOT / "app-icon.png",
+        )
+        collect = command.index("--collect-data")
+        self.assertEqual(command[collect + 1], "certifi")
+
     def test_macos_icon_falls_back_to_png_when_iconutil_rejects_iconset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -122,7 +135,9 @@ class TestBuildDependencies(unittest.TestCase):
 
     def test_cli_has_no_mandatory_qt_dependency(self) -> None:
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(project["project"]["dependencies"], [])
+        dependencies = project["project"]["dependencies"]
+        self.assertEqual(dependencies, ["certifi>=2026.7.22"])
+        self.assertNotIn("PySide6", " ".join(dependencies))
         extras = project["project"]["optional-dependencies"]
         self.assertIn("PySide6", " ".join(extras["gui"]))
         self.assertIn("pyinstaller", " ".join(extras["build"]).lower())

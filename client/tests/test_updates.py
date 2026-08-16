@@ -22,6 +22,7 @@ from bridgezx.updates import (
     Release,
     ReleaseAsset,
     UpdateError,
+    _https_urlopen,
     apply_update,
     current_client_platform,
     fetch_latest_release,
@@ -108,6 +109,22 @@ def component_release(
 
 
 class TestVersionsAndReleaseMetadata(unittest.TestCase):
+    def test_default_https_opener_uses_packaged_ca_bundle(self) -> None:
+        request = Mock()
+        context = Mock()
+        response = Response(b"")
+        with (
+            patch("bridgezx.updates.certifi.where", return_value="/bundle/cacert.pem"),
+            patch(
+                "bridgezx.updates.ssl.create_default_context", return_value=context
+            ) as create_context,
+            patch("bridgezx.updates.urlopen", return_value=response) as open_url,
+        ):
+            self.assertIs(_https_urlopen(request, timeout=3.0), response)
+
+        create_context.assert_called_once_with(cafile="/bundle/cacert.pem")
+        open_url.assert_called_once_with(request, timeout=3.0, context=context)
+
     def test_release_workflow_publishes_exact_update_payloads(self) -> None:
         workflow = (ROOT.parent / ".github" / "workflows" / "release.yml").read_text(
             encoding="utf-8"
