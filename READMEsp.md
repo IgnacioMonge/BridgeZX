@@ -1,6 +1,8 @@
 # BridgeZX
 
-<img src="assets/branding/bridgezx-logo.png" alt="" width="360">
+<p align="center">
+  <img src="assets/branding/bridgezx-logo.png" alt="BridgeZX" width="640">
+</p>
 
 BridgeZX copia ficheros por Wi-Fi desde un ordenador a la tarjeta SD de
 un ZX Spectrum o un Spectrum Next. En el Spectrum se ejecuta un servidor
@@ -11,6 +13,28 @@ de línea de comandos.
 
 Esta página es la guía de uso. Los últimos apartados son para quien
 quiera compilar BridgeZX o cambiar cómo funciona.
+
+### Novedades de la versión 1.1.2
+
+- Los datos UART ajenos ya no pueden desplazar los resultados: los errores de
+  fichero tienen prioridad y el ACK binario solo se acepta como respuesta
+  exacta de un byte.
+- Los envíos largos con varios lotes sobreviven a conexiones ajenas, cabeceras
+  externas incompletas, cancelaciones mal formadas y cierres de socket que no
+  pertenecen a la operación activa.
+- La cancelación y la actualización automática son más seguras en Windows,
+  Linux y macOS: los workers conservan la propiedad del socket, la extracción
+  está acotada y se puede cancelar, y se rechazan servidores para otro destino.
+- Spectrum Next recupera ahora el ESP después de un reinicio suave desde otro
+  TAP; los servidores eliminan trabajo duplicado de los manifiestos y conservan
+  más margen bajo el límite del cargador.
+- La capacidad y el uso de la SD se muestran y actualizan con seguridad. Los
+  banners del escritorio y del Spectrum también se han renovado. BRXQ v3 `q3`
+  y los cargadores 1.1 no cambian.
+- Classic y Next comparten ahora el nombre visible **BridgeZX**. El servidor
+  identifica por separado la máquina y muestra su versión de esxDOS o NEXTOS.
+  Los comandos y binarios no cambian: `BRZX`/`BRZX.BIN` para Classic y
+  `BRZXN`/`BRZXN.BIN` para Next.
 
 ## Índice
 
@@ -107,11 +131,11 @@ sustituyen el `.BIN`.
 
 | ZX clásico | Spectrum Next |
 |---|---|
-| ![Servidor Classic esperando ficheros](assets/screenshots/release-1.1/classic/00-server-ready-waiting-for-files.jpg) | ![Servidor Next esperando ficheros](assets/screenshots/release-1.1/next/00-server-ready-waiting-for-files.jpg) |
+| ![Servidor Classic esperando ficheros](assets/screenshots/release-1.1.2/classic/server-ready-sd-banner.png) | ![Servidor Next esperando ficheros](assets/screenshots/release-1.1.2/next/server-ready-sd-banner.png) |
 
-*Pantalla en espera. La cabecera muestra la IP y el puerto que
-escribirás en el ordenador. Classic se identifica como BridgeZX; Next,
-como BridgeNext.*
+*Pantalla en espera. La cabecera muestra la IP y el puerto que escribirás en el
+ordenador. La banda de información identifica Classic o Next, su versión de
+DOS, y la capacidad y el uso actual de la SD.*
 
 <a id="4-usar-el-cliente-de-escritorio"></a>
 ## 4. Usar el cliente de escritorio
@@ -129,41 +153,11 @@ Las carpetas se crean en la tarjeta SD tal como aparecen en la cola.
 Classic acorta cada componente de la ruta a 8.3. Next conserva el
 nombre ASCII largo después de adaptar los caracteres no compatibles.
 
-Las dos pantallas de abajo son la misma cola.
-
-| ZX clásico | Spectrum Next |
-|---|---|
-| ![Classic: nombres largos guardados como alias 8.3](assets/screenshots/release-1.1/classic/longnames-01-long-names-and-directories.jpg) | ![Next: la misma cola con nombres largos](assets/screenshots/release-1.1/next/longnames-01-long-names-and-directories.jpg) |
-
-*`Rainbow Islands.tap` pasa a `RAINBOW_.TAP` en Classic y se queda en
-`Rainbow Islands.tap` en Next. Los títulos de carpeta siguen la misma
-regla.*
-
-Next puede mostrar un árbol más profundo sin aplanar los nombres:
-
-<img src="assets/screenshots/release-1.1/next/longnames-02-deep-named-tree-in-progress.jpg" alt="Next: árbol de carpetas profundo con nombres largos" width="512">
-
-*Next. `Utilities and Tools / File Manager.dot`, y después
-`Documentation / NextZXOS Manual.txt`.*
-
-Classic, con el mismo tipo de árbol, muestra los nombres acortados y
-el directorio en el que están. Los signos de puntuación del nombre
-original se pliegan en esos alias 8.3:
-
-| Classic, a mitad de envío | Classic, más adelante en el mismo envío |
-|---|---|
-| ![Classic recibiendo una rama profunda](assets/screenshots/release-1.1/classic/multidir-01-deep-branch-receiving.jpg) | ![Classic recibiendo nombres con puntuación](assets/screenshots/release-1.1/classic/multidir-02-punctuation-names-progress.jpg) |
-
-Cuando ese envío termina, las dos máquinas muestran un solo resumen —
-número de ficheros, directorios creados, errores, tamaño, tiempo,
-velocidad media:
-
-| ZX clásico | Spectrum Next |
-|---|---|
-| ![Transferencia completada en Classic](assets/screenshots/release-1.1/classic/multidir-03-transfer-completed.jpg) | ![Transferencia completada en Next](assets/screenshots/release-1.1/next/multidir-01-transfer-completed.jpg) |
-
-*Doce ficheros, quince directorios, ningún error. Classic informa
-nombres 8.3 (`12_LAST.BIN`); Next, el original (`12 last file.bin`).*
+Por ejemplo, `Rainbow Islands.tap` pasa a `RAINBOW_.TAP` en Classic y se
+mantiene como `Rainbow Islands.tap` en Next. Los títulos de carpeta siguen la
+misma regla. Next conserva árboles profundos con nombres largos; Classic
+muestra nombres acortados deterministas y pliega la puntuación en sus alias
+8.3.
 
 <a id="6-enviar-muchos-ficheros"></a>
 ## 6. Enviar muchos ficheros
@@ -176,29 +170,15 @@ empalme, no un segundo envío.
 
 | ZX clásico | Spectrum Next |
 |---|---|
-| ![Classic: fichero 35 de 101](assets/screenshots/release-1.1/classic/bulk-01-receiving-over-100-file-queue.jpg) | ![Next: fichero 35 de 101](assets/screenshots/release-1.1/next/bulk-01-receiving-over-100-file-queue.jpg) |
+| ![Classic recibiendo una cola con varios lotes](assets/screenshots/release-1.1.2/classic/server-transfer-in-progress.png) | ![Next recibiendo una cola con varios lotes](assets/screenshots/release-1.1.2/next/server-transfer-in-progress.png) |
 
-*101 ficheros, un solo contador. La ventana actual son los ficheros
-31–35 de 101.*
+*Ambos servidores mantienen un contador, total y ETA únicos durante todos los
+lotes de manifiestos.*
 
-| ZX clásico | Spectrum Next |
-|---|---|
-| ![Classic: fichero 98 de 101](assets/screenshots/release-1.1/classic/bulk-02-first-batch-of-99-almost-done.jpg) | ![Next: fichero 98 de 101](assets/screenshots/release-1.1/next/bulk-02-first-batch-of-99-almost-done.jpg) |
+![Transferencia Classic completada](assets/screenshots/release-1.1.2/classic/server-transfer-completed.png)
 
-*Casi en el empalme: 98 de 101.*
-
-| ZX clásico | Spectrum Next |
-|---|---|
-| ![Classic preparando el lote siguiente](assets/screenshots/release-1.1/classic/bulk-03-preparing-next-batch.jpg) | ![Next preparando el lote siguiente](assets/screenshots/release-1.1/next/bulk-03-preparing-next-batch.jpg) |
-
-*Los primeros 99 ficheros ya están. El servidor está abriendo el
-resto.*
-
-| ZX clásico | Spectrum Next |
-|---|---|
-| ![Classic: 101 ficheros completados](assets/screenshots/release-1.1/classic/bulk-04-over-100-files-transfer-completed.jpg) | ![Next: 101 ficheros completados](assets/screenshots/release-1.1/next/bulk-04-over-100-files-transfer-completed.jpg) |
-
-*Terminado. El fichero 101 forma parte del mismo resumen que el 1.*
+*Una operación Classic completada conserva su resumen combinado de ficheros,
+directorios, errores, tamaño, tiempo y velocidad media.*
 
 <a id="7-velocidad-y-tiempo-restante"></a>
 ## 7. Velocidad y tiempo restante
@@ -206,18 +186,6 @@ resto.*
 `VEL` es la velocidad actual. `ETA` es el tiempo que queda para **todo
 lo que sigue en la cola**, no para el fichero que está bajo el cursor.
 La barra de abajo es el fichero actual.
-
-| ZX clásico | Spectrum Next |
-|---|---|
-| ![Classic: barra, velocidad y ETA](assets/screenshots/release-1.1/classic/eta-01-file-progress-bar-and-speed.jpg) | ![Next: barra, velocidad y ETA](assets/screenshots/release-1.1/next/eta-01-file-progress-bar-and-speed.jpg) |
-
-*Tres ficheros grandes. Classic a unos 6 KB/s, Next a unos 19 KB/s. El
-ETA es de los tres.*
-
-<img src="assets/screenshots/release-1.1/next/eta-02-operation-wide-eta.jpg" alt="Next: ETA de todo el envío" width="512">
-
-*Next, más adelante en un envío del mismo tipo. Está llegando el
-fichero 2 de 3; `ETA` es el resto de la cola entera.*
 
 Los números que ves dependen del UART, del firmware del ESP, del Wi-Fi
 y de la tarjeta SD. Son una lectura en vivo, no una promesa.
@@ -228,13 +196,6 @@ y de la tarjeta SD. Son una lectura en vivo, no una promesa.
 Cada fichero se comprueba después de escribirlo. Uno defectuoso se
 marca `FAIL` y se borra de la tarjeta SD. El resto de la cola sigue. El
 resumen final incluye el recuento de errores.
-
-| ZX clásico | Spectrum Next |
-|---|---|
-| ![Classic: un fichero falló y la cola continúa](assets/screenshots/release-1.1/classic/crc-01-rejected-file-queue-continues.jpg) | ![Next: un fichero falló y la cola continúa](assets/screenshots/release-1.1/next/crc-01-rejected-file-queue-continues.jpg) |
-
-*`LOADING.SCR` / `loading.scr` ha fallado. El fichero siguiente ya se
-está recibiendo.*
 
 Si cancelas desde el ordenador, o se cae la red, el cliente lo dice. No
 trata un envío a medias como un éxito.
@@ -254,12 +215,11 @@ copiar los dos ficheros a mano durante la instalación inicial, al pasar
 de la 1.0 a la 1.1 y cuando las notas de la versión indiquen que ha
 cambiado el cargador.
 
-| ZX clásico | Spectrum Next |
-|---|---|
-| ![Classic recibiendo un servidor nuevo](assets/screenshots/release-1.1/classic/update-01-receiving-new-server-payload.jpg) | ![Next recibiendo un servidor nuevo](assets/screenshots/release-1.1/next/update-01-receiving-new-server-payload.jpg) |
-
-*`UPDATING SERVER...` — el `.BIN` nuevo llega por el mismo enlace
-Wi-Fi que los ficheros normales.*
+BRXQ v3 comprueba el destino de la actualización y la integridad del
+contenido, pero no autentica al remitente. Ejecuta el servidor del Spectrum
+solo en una LAN de confianza. Una autenticación real exige una futura revisión
+del protocolo y un aprovisionamiento seguro de claves; un token estático
+compartido no crearía una frontera de seguridad útil.
 
 <a id="10-puerto-y-carpeta-de-destino"></a>
 ## 10. Puerto y carpeta de destino
@@ -396,7 +356,6 @@ no se sustituye por este procedimiento.
 | `client/bridgezx/gui/` | Ventana Qt |
 | `server/` | Cargador y binario Z80 (Classic por defecto) |
 | `server/build/next/` | Binario Next que produce `make -C server next-poc` |
-| `tools/` | Ayudas de captura usadas para las pantallas de arriba |
 | `client/tests/`, `server/tests/` | Pruebas unitarias y guardas de código |
 
 Las pruebas automáticas no sustituyen una pasada en hardware Spectrum

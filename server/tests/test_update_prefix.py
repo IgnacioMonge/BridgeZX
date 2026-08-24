@@ -41,11 +41,11 @@ def payload(signature: bytes, size: int = 32) -> bytes:
 
 
 class TestUpdatePrefix(unittest.TestCase):
-    def test_restart_signature_selects_target(self):
+    def test_prefix_signature_selects_target(self):
         restart = NET_SOURCE.split("restart_blob_src:", 1)[1].split(
             "restart_blob_end:", 1
         )[0]
-        signature = restart.split(".signature:", 1)[1].split(".msg:", 1)[0]
+        signature = restart.split(".signature:", 1)[1].split(".handle:", 1)[0]
         markers = (
             "IFDEF NEXT_UART",
             'db "BRN1"',

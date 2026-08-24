@@ -130,7 +130,7 @@ def validate_remote_path(remote: str, *, max_len: int = C.MAX_REL_PATH_LEN) -> N
 
 def is_brzx_autoupdate_name(remote: str) -> bool:
     """True only for reserved solo autoupdate name BRZX (leaf, no '/')."""
-    return remote.upper() == "BRZX" and "/" not in remote
+    return remote == "BRZX" and "/" not in remote
 
 
 def leaf_of(remote_path: str) -> str:

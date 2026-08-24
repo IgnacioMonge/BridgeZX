@@ -1,4 +1,4 @@
-# BridgeZX 1.1.1 client
+# BridgeZX 1.1.2 client
 
 [Español](READMEsp.md) · [Main BridgeZX guide](../README.md) · [Downloads](https://github.com/IgnacioMonge/BridgeZX/releases/latest)
 
@@ -57,32 +57,51 @@ Start the matching BridgeZX server on the Spectrum. Type its IP address
 in the client, add files or folders (or drop them on the queue), wait
 until the status says the Spectrum is ready, then press **Send queue**.
 
+After a successful probe, the banner shows a cropped studio image of the
+detected Classic or Next. Changing the IP, disconnecting or a failed probe
+restores the colour mosaic. The short fade does not interrupt the queue.
+
+![Windows client with a Classic queue ready](../assets/screenshots/release-1.1.2/desktop/windows-classic-queue-ready.png)
+
+*A prepared Classic queue before sending.*
+
 The **On Spectrum** column shows the exact path that will be written to
 the SD card. Classic uses deterministic 8.3 aliases. Next keeps the
 adapted long ASCII spelling and adds a suffix only when two names would
 otherwise collide.
 
 One send can contain up to 999 files. The Spectrum treats it as a single
-operation, with continuous numbering, combined totals and one final
-summary.
+operation, with continuous numbering, combined totals and one final summary.
 
-<img src="../assets/screenshots/release-1.1/desktop/macos-queue-of-999-files-ready.png" alt="macOS: a 999-file queue ready to send" width="760">
+| Windows to Classic ZX | Windows to Spectrum Next |
+|---|---|
+| ![Windows client downloading to a Classic ZX](../assets/screenshots/release-1.1.2/desktop/windows-classic-transfer-in-progress.png) | ![Windows client downloading to a Spectrum Next](../assets/screenshots/release-1.1.2/desktop/windows-next-transfer-in-progress.png) |
 
-*macOS. A 999-file queue, the limit, ready to send to a Spectrum Next.*
+*The detected machine appears in the banner while the queue shows each file,
+its adapted Spectrum path and result.*
 
-<img src="../assets/screenshots/release-1.1/desktop/windows-transfer-in-progress.png" alt="Windows: a transfer in progress" width="760">
+| Linux transfer | Linux after cancellation |
+|---|---|
+| ![Linux client during a transfer](../assets/screenshots/release-1.1.2/desktop/linux-transfer-in-progress.png) | ![Linux client after cancelling a transfer](../assets/screenshots/release-1.1.2/desktop/linux-transfer-cancelled.png) |
 
-*Windows. A transfer showing per-file status, speed, remaining time and
-the cancellation control.*
+*Cancellation leaves the server ready and the queue available for another
+send.*
+
+Closing the application during an active transfer asks for confirmation.
+Choosing **No** leaves the window and transfer running; choosing **Yes**
+cancels safely and exits.
 
 When you add a folder, BridgeZX reports what it queued and what it left
 out, including empty files, files over the size limit, hidden items and
 version-control directories. You can add several folders in one dialog.
 A problem with one file does not cancel the remaining queue.
 
-<img src="../assets/screenshots/release-1.1/desktop/linux-folder-scan-summary.jpg" alt="Linux: folder scan summary" width="760">
+| macOS folder scan | macOS transfer | About during transfer |
+|---|---|---|
+| ![macOS folder scan summary](../assets/screenshots/release-1.1.2/desktop/macos-folder-scan-summary.png) | ![macOS client during a transfer](../assets/screenshots/release-1.1.2/desktop/macos-transfer-in-progress.png) | ![BridgeZX About dialog during a macOS transfer](../assets/screenshots/release-1.1.2/desktop/macos-about-during-transfer.png) |
 
-*Linux. The summary after scanning a folder.*
+*Folder analysis reports every omission before sending. About can be opened
+without stopping the active transfer.*
 
 ## 3. Updates
 
@@ -92,16 +111,17 @@ the connected Spectrum server or both. It only offers components that
 are newer; protocol changes are offered as a paired update when both
 sides must change.
 
-<img src="../assets/screenshots/release-1.1/desktop/windows-about-and-version.png" alt="About BridgeZX, with version and Check Updates" width="760">
-
-<img src="../assets/screenshots/release-1.1/desktop/windows-update-check-up-to-date.png" alt="Update check: client and Next server are up to date" width="760">
-
 Downloads are verified with SHA-256. Packaged clients stage a complete
 replacement, keep the old bundle until the new application starts, and
 roll back after a failed startup. POSIX bundles are exchanged atomically;
 Windows records a RunOnce recovery transaction before renaming. A copy
 running from source is never overwritten; the dialog points to the
 packaged download instead.
+
+BRXQ v3 uploads check the target and payload integrity, but they do not
+authenticate the sender. Keep the Spectrum server on a trusted LAN. Proper
+authentication requires a future protocol revision and secure key
+provisioning, not a shared static token.
 
 A Spectrum server update replaces only `BRZX.BIN` or `BRZXN.BIN`. The
 server stages the new payload as `.NEW`, starts it and keeps a `.BAK`
@@ -209,7 +229,7 @@ python3 -m unittest discover -s tests -v
 
 ## 8. Technical notes
 
-- The current client version is 1.1.1 and the wire capability is `q3`.
+- The current client version is 1.1.2 and the wire capability is `q3`.
 - LAIN v2 framing carries correlated BRXQ v3 queue manifests and
   CRC-16/CCITT results.
 - The GUI and CLI share `bridgezx/transfer.py`; there is no separate

@@ -18,14 +18,15 @@ if str(ROOT) not in sys.path:
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import QCoreApplication, QEvent, Qt
-    from PySide6.QtGui import QAction
+    from PySide6.QtCore import QAbstractAnimation, QCoreApplication, QEvent, Qt
+    from PySide6.QtGui import QAction, QColor, QImage, QPixmap
     from PySide6.QtWidgets import QApplication
 except ImportError:
     QT_AVAILABLE = False
 else:
     QT_AVAILABLE = True
     from bridgezx.gui import app as gui
+    from bridgezx.gui.mosaic import CLASSIC_STRIP_SOURCE_RIGHT, faded_hardware_strip
     from bridgezx.transfer import (
         ProbeResult,
         ProbeStatus,
@@ -552,6 +553,90 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertTrue(window.btn_send.isEnabled())
         window.close()
 
+    def test_banner_follows_probe_target_and_fades_hardware_strip(self) -> None:
+        app, window = self.make_window()
+        classic = gui._resource("banner_classic.png")
+        next_photo = gui._resource("banner_next.png")
+        self.assertIsNotNone(classic)
+        self.assertIsNotNone(next_photo)
+        self.assertIn("classic", window.banner._hardware)
+        self.assertIn("next", window.banner._hardware)
+        self.assertIsNone(window.banner.target())
+        self.assertEqual(window.banner.accessibleName(), "BridgeZX")
+
+        src = QPixmap(240, 80)
+        src.fill(QColor(200, 40, 40))
+        strip = faded_hardware_strip(src, 120, 40, 48, 1.0)
+        self.assertEqual(strip.size().width(), 120)
+        self.assertEqual(strip.size().height(), 40)
+        image = strip.toImage().convertToFormat(QImage.Format_ARGB32)
+        left = image.pixelColor(0, 20)
+        right = image.pixelColor(image.width() - 1, 20)
+        self.assertLessEqual(left.alpha(), 2)
+        self.assertGreater(right.alpha(), 240)
+
+        marker = QImage(200, 40, QImage.Format_ARGB32)
+        marker.fill(QColor(12, 12, 16))
+        for x in range(178, 184):
+            for y in range(40):
+                marker.setPixelColor(x, y, QColor(40, 220, 80))
+        for x in range(184, 200):
+            for y in range(40):
+                marker.setPixelColor(x, y, QColor(240, 220, 0))
+        pix = QPixmap.fromImage(marker)
+        full = faded_hardware_strip(pix, 100, 20, 8, 1.0, 1.0)
+        cropped = faded_hardware_strip(
+            pix, 100, 20, 8, 1.0, CLASSIC_STRIP_SOURCE_RIGHT
+        )
+        full_right = full.toImage().pixelColor(99, 10)
+        crop_right = cropped.toImage().pixelColor(99, 10)
+        self.assertGreater(full_right.red() + full_right.green(), 300)
+        self.assertGreater(crop_right.green(), crop_right.red() + 40)
+
+        result = ProbeResult(
+            ProbeStatus.READY,
+            "Ready",
+            ip="192.0.2.45",
+            target="classic",
+        )
+        with (
+            patch.object(window, "_cleanup_thread", return_value=True),
+            patch.object(gui, "remember_ip"),
+            patch.object(gui, "load_config", return_value={"ip_history": [], "last_ip": ""}),
+        ):
+            window._on_probe(result)
+        self.assertEqual(window.banner.target(), "classic")
+        self.assertEqual(window.banner.accessibleName(), "BridgeZX — ZX Spectrum")
+        self.assertLess(window.banner._hardware_opacity, 1.0)
+        self.assertEqual(
+            window.banner._fade.state(), QAbstractAnimation.State.Running
+        )
+
+        window._on_ip_changed("192.0.2.8")
+        self.assertIsNone(window.banner.target())
+        self.assertEqual(window.banner.accessibleName(), "BridgeZX")
+
+        next_result = ProbeResult(
+            ProbeStatus.READY,
+            "Ready",
+            ip="192.0.2.8",
+            target="next",
+        )
+        with (
+            patch.object(window, "_cleanup_thread", return_value=True),
+            patch.object(gui, "remember_ip"),
+            patch.object(gui, "load_config", return_value={"ip_history": [], "last_ip": ""}),
+        ):
+            window._on_probe(next_result)
+        self.assertEqual(window.banner.target(), "next")
+        self.assertEqual(
+            window.banner.accessibleName(), "BridgeZX — ZX Spectrum Next"
+        )
+
+        window._on_probe_fail("timeout")
+        self.assertIsNone(window.banner.target())
+        self.assertEqual(window.banner.accessibleName(), "BridgeZX")
+
     def test_accessibility_and_queue_control_states(self) -> None:
         app = QApplication.instance() or QApplication([])
         gui.apply_dark_palette(app)
@@ -574,6 +659,27 @@ class TestGuiShutdown(unittest.TestCase):
             self.assertIsNone(window.menuWidget())
         self.assertEqual(window.banner.focusPolicy(), Qt.NoFocus)
         self.assertIsInstance(window.banner, gui.MosaicHeader)
+        self.assertEqual(window.banner.accessibleName(), "BridgeZX")
+        self.assertEqual(
+            window.banner._subtitle,
+            "Universal Multifile Downloader\nfor Spectrum ZX / Next",
+        )
+        banner_logo = gui._resource("banner_logo.png")
+        about_logo = gui._resource("logo.png")
+        self.assertIsNotNone(banner_logo)
+        self.assertIsNotNone(about_logo)
+        self.assertNotEqual(banner_logo, about_logo)
+        self.assertFalse(window.banner._logo.isNull())
+        self.assertEqual(
+            window.banner._logo.size(), gui.QPixmap(str(banner_logo)).size()
+        )
+        about = gui.AboutDialog(window)
+        try:
+            self.assertFalse(about._bg.isNull())
+            self.assertEqual(about._bg.size(), gui.QPixmap(str(about_logo)).size())
+        finally:
+            about.close()
+            about.deleteLater()
         self.assertEqual(window.ip.accessibleName(), "Server IP address")
         self.assertEqual(window.table.accessibleName(), "Transfer queue")
         # QTree headerItem instead of horizontalHeaderItem(0)
@@ -848,6 +954,17 @@ class TestGuiShutdown(unittest.TestCase):
         )
         self.assertEqual(transfer_errors, [])
 
+    def test_cancel_requests_socket_shutdown_without_closing_from_gui_thread(self) -> None:
+        for worker in (
+            gui.TransferWorker("192.0.2.1", ["a.tap"], target="next"),
+            gui.UpdateWorker(ip="192.0.2.1", target="next"),
+        ):
+            sock = Mock()
+            worker._active_sock.append(sock)
+            worker.cancel()
+            sock.shutdown.assert_called_once()
+            sock.close.assert_not_called()
+
     def test_transfer_worker_routes_completed_errors_without_failure_signals(self) -> None:
         worker = gui.TransferWorker("192.0.2.1", ["a.tap"], target="next")
         completed: list[TransferResult] = []
@@ -1052,6 +1169,18 @@ class TestGuiShutdown(unittest.TestCase):
             self.assertIsNone(window._worker)
             self.assertEqual(len(window._queue), 3)
             self.assertEqual(sorted(window._file_sizes.values()), [1, 1, 1])
+
+    def test_import_failure_clears_state_even_if_thread_cleanup_times_out(self) -> None:
+        app, window = self.make_window()
+        window._importing = True
+        with (
+            patch.object(window, "_cleanup_thread", return_value=False),
+            patch.object(gui.QMessageBox, "warning") as warning,
+        ):
+            window._on_paths_failed("scan failed")
+        self.assertFalse(window._importing)
+        self.assertFalse(window._import_progress_timer.isActive())
+        warning.assert_not_called()
 
     def test_cached_import_sizes_keep_refresh_and_send_off_filesystem(self) -> None:
         app, window = self.make_window()
@@ -1475,6 +1604,57 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertEqual(snapshots, [confirmed])
         self.assertEqual(finished, [result])
         self.assertEqual(cancelled, [])
+
+    def test_close_active_transfer_can_keep_window_open(self) -> None:
+        _app, window = self.make_window()
+        worker = gui.TransferWorker("192.0.2.1", ["a.tap"], target="classic")
+        thread = Mock()
+        thread.isRunning.return_value = True
+        window._worker = worker
+        window._thread = thread
+        event = Mock()
+
+        with (
+            patch.object(
+                gui, "update_message", return_value=gui.QMessageBox.No
+            ) as confirm,
+            patch.object(worker, "cancel") as cancel,
+        ):
+            window.closeEvent(event)
+
+        confirm.assert_called_once()
+        self.assertEqual(confirm.call_args.args[1], "Cancel transfer and quit?")
+        self.assertEqual(confirm.call_args.kwargs["default"], gui.QMessageBox.No)
+        cancel.assert_not_called()
+        event.ignore.assert_called_once()
+        event.accept.assert_not_called()
+        self.assertFalse(window._closing)
+        window._worker = None
+        window._thread = None
+
+    def test_close_active_transfer_can_cancel_and_quit(self) -> None:
+        _app, window = self.make_window()
+        worker = gui.TransferWorker("192.0.2.1", ["a.tap"], target="next")
+        thread = Mock()
+        thread.isRunning.return_value = True
+        window._worker = worker
+        window._thread = thread
+        event = Mock()
+
+        with (
+            patch.object(gui, "update_message", return_value=gui.QMessageBox.Yes),
+            patch.object(worker, "cancel") as cancel,
+            patch.object(window, "_cleanup_thread", return_value=True),
+            patch.object(window, "_cleanup_completed_client_updates"),
+        ):
+            window.closeEvent(event)
+
+        cancel.assert_called_once()
+        event.accept.assert_called_once()
+        event.ignore.assert_not_called()
+        self.assertTrue(window._closing)
+        window._worker = None
+        window._thread = None
 
     def test_close_cancels_recovery_worker(self) -> None:
         app = QApplication.instance() or QApplication([])
@@ -1967,3 +2147,87 @@ class TestGuiShutdown(unittest.TestCase):
             window._staged_client = staged
             self.assertTrue(window.close())
             self.assertFalse(stage.exists())
+
+
+@unittest.skipUnless(QT_AVAILABLE, "PySide6 is not installed")
+class TestDarkTitleBar(unittest.TestCase):
+    def test_colorref_packs_rrggbb_as_win32_bbggrr(self) -> None:
+        self.assertEqual(gui._colorref("#0b0f14"), 0x00140F0B)
+        self.assertEqual(gui._colorref("eef2f7"), 0x00F7F2EE)
+
+    def test_apply_dark_title_bar_is_safe_on_offscreen_windows(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        window = gui.MainWindow()
+        self.addCleanup(window.close)
+        gui.apply_dark_title_bar(window)
+
+    def test_apply_dark_palette_installs_native_title_bar_filter(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        gui.apply_dark_palette(app)
+        installed = any(
+            isinstance(child, gui._DarkTitleBarFilter) for child in app.children()
+        )
+        if sys.platform == "darwin":
+            self.assertFalse(installed)
+        else:
+            self.assertTrue(installed)
+        gui.apply_dark_palette(app)
+        self.assertEqual(
+            sum(
+                isinstance(child, gui._DarkTitleBarFilter) for child in app.children()
+            ),
+            0 if sys.platform == "darwin" else 1,
+        )
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows DWM title bar")
+    def test_windows_title_bar_requests_dark_caption(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        window = gui.MainWindow()
+        self.addCleanup(window.close)
+        seen: list[tuple[int, int]] = []
+
+        def fake(_hwnd: int, attribute: int, value: int) -> bool:
+            seen.append((attribute, value))
+            return True
+
+        with patch.object(gui, "_dwm_set_window_attribute", side_effect=fake):
+            gui.apply_dark_title_bar(window)
+
+        attributes = [attribute for attribute, _value in seen]
+        self.assertIn(gui._DWMWA_USE_IMMERSIVE_DARK_MODE, attributes)
+        self.assertNotIn(gui._DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, attributes)
+        self.assertIn(gui._DWMWA_CAPTION_COLOR, attributes)
+        self.assertIn(gui._DWMWA_TEXT_COLOR, attributes)
+        self.assertIn(gui._DWMWA_BORDER_COLOR, attributes)
+        by_attr = dict(seen)
+        self.assertEqual(by_attr[gui._DWMWA_USE_IMMERSIVE_DARK_MODE], 1)
+        self.assertEqual(by_attr[gui._DWMWA_CAPTION_COLOR], gui._colorref(gui.BG))
+        self.assertEqual(by_attr[gui._DWMWA_TEXT_COLOR], gui._colorref(gui.TEXT))
+        self.assertEqual(by_attr[gui._DWMWA_BORDER_COLOR], gui._colorref(gui.BG))
+
+    @unittest.skipIf(sys.platform == "darwin", "macOS uses the application color scheme")
+    def test_shown_dialog_receives_dark_title_bar(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        gui.apply_dark_palette(app)
+        with patch.object(gui, "apply_dark_title_bar") as apply:
+            dialog = gui.QDialog()
+            self.addCleanup(dialog.close)
+            dialog.setWindowTitle("About BridgeZX")
+            dialog.show()
+            app.processEvents()
+            self.assertTrue(
+                any(call.args and call.args[0] is dialog for call in apply.call_args_list)
+            )
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux X11 title bar")
+    def test_linux_title_bar_sets_gtk_dark_variant(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        window = gui.MainWindow()
+        self.addCleanup(window.close)
+        with (
+            patch.object(app, "platformName", return_value="xcb"),
+            patch.object(gui, "_x11_set_gtk_theme_variant", return_value=True) as x11,
+        ):
+            gui.apply_dark_title_bar(window)
+        x11.assert_called_once()
+        self.assertGreater(x11.call_args.args[0], 0)

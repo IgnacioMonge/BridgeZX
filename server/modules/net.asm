@@ -140,12 +140,17 @@ DRAIN_OK_TRIES   = 80        ; drainOK max polls (was 200)
 PASSIVE_RETRIES  = 3         ; recover a lost/interleaved passive +IPD notification
 
 ; =============================================================================
-; STARTUP — use the same dirty-state recovery path as warm restart/cancel.
+; STARTUP — Classic reuses the dirty-state restore path. Next cannot: a machine
+; soft reset leaves the ESP in the previous TAP's AT session, and CIPSERVER=1,p
+; returns OK without moving an inherited listen port.
 ; =============================================================================
 init:
+    IFDEF NEXT_UART
+    call Wifi_ResetInheritedEsp
+    ELSE
     call Wifi_RestoreListen
-    jr c, .err
-    jr showListeningInfo
+    ENDIF
+    jr nc, showListeningInfo
 
 .err:
     ld hl, .err_msg
@@ -463,14 +468,21 @@ recv_no_ui:
 .waitIPD_gotPlus:
     ; Match "IPD," after the '+'
     call StartXferTimeout
-    ld hl, .seq_ipd : call matchSeqDeadline : jp nz, .waitIPD_loop
+    ld hl, .seq_ipd : call matchSeqDeadline
+    jr z, .ipd_prefix_ok
+    ; A truncated foreign notification during WAIT_NEXT must not destroy the
+    ; correlated operation or restart its absolute lease.
+    jp .inter_manifest_local_drop
+.ipd_prefix_ok:
     ld a, #FF
     ld (incoming_socket_id), a
     jr .readSock
 .seq_ipd: db "IPD,", 0
 
 .readSock:
-    call readByteDeadline : jp nc, .waitIPD
+    call readByteDeadline : jr c, .readSock_byte_ok
+    jp .inter_manifest_local_drop
+.readSock_byte_ok:
     cp ',' : jr z, .sockDone
     cp '0' : jr c, .readSock
     cp '9'+1 : jr nc, .readSock
@@ -511,7 +523,7 @@ recv_no_ui:
     jr .cil1
 
 .lenParseTimeout:
-    pop hl : jp .waitIPD
+    pop hl : jp .inter_manifest_local_drop
 .lenParseInvalid:
     jp Wifi_ProtoAbort
 .storeAvail:
@@ -572,7 +584,7 @@ recv_no_ui:
     jr c, .finalize_update_rejected
     call flushUartQuick         ; clear ESP chatter before CIPSEND OK
     call sendAck
-    jr c, .update_success       ; committed; client correctly reports UNKNOWN
+    jp c, .update_success       ; committed; client correctly reports UNKNOWN
     ; Unlike a normal queue file, an update immediately replaces the running
     ; payload.  Wait until ESP-AT confirms that OK\r\n left its send path;
     ; otherwise the reload can tear down the socket before the CLI sees ACK.
@@ -623,6 +635,7 @@ recv_no_ui:
     ld hl, msg_status_wait_next
     ld c, ATTR_STATUS_NEUTRAL
     call Display.showStatus
+    call maybeQueryAndRefreshDiskUsageBar
 .finalize_reply_ready:
     call sendAck
     jp c, Wifi_ProtoAbort
@@ -672,6 +685,7 @@ recv_no_ui:
     push bc
     ; Replace only the live lower panel; keep table, chrome and status untouched.
     call QueueDrawCompletionInfo
+    call queryAndRefreshDiskUsageBar
     call OperationStateInit
     pop bc
     pop hl
@@ -705,8 +719,9 @@ recv_no_ui:
     call Display.showStatus
     call EsxDOS.deleteUpdateTemp
     jp c, Wifi_ProtoAbort
-    xor a
-    ld (update_mode), a
+    ; Keep update_mode set through status selection so CRC rejection cannot be
+    ; mistaken for a normal queue continuation. It is cleared after the
+    ; truthful rejection status is painted, before the listener is rearmed.
     jr .crc_fail_after_del
 
 .crc_fail_normal_del:
@@ -739,6 +754,15 @@ recv_no_ui:
     ld a, (operation_state_final_manifest)
     or a
     jr nz, .crc_fail_reply
+    ld a, (update_mode)
+    or a
+    jr z, .crc_fail_operation_status
+    ld hl, msg_err_update
+    ld c, ATTR_STATUS_FAIL
+    xor a
+    ld (update_mode), a
+    jr .crc_fail_show_status
+.crc_fail_operation_status:
     ; Manifestless BRZX updates do not own a correlated global operation.
     ; Remember CLOSED only for a real inter-manifest continuation wait.
     ld a, (operation_state_active)
@@ -748,6 +772,7 @@ recv_no_ui:
     ld (operation_state_expected_socket), a
     ld a, 1
     ld (operation_state_expected_close), a
+    call maybeQueryAndRefreshDiskUsageBar
 .crc_fail_wait_status:
     ld hl, msg_status_wait_next
     ld c, ATTR_STATUS_NEUTRAL
@@ -904,8 +929,12 @@ recv_no_ui:
     add hl, hl
     add hl, bc
     add hl, hl
-    ld c, a : ld b, 0
-    add hl, bc
+    IFDEF NEXT_UART
+        add hl, a
+    ELSE
+        ld c, a : ld b, 0
+        add hl, bc
+    ENDIF
     jr .passiveLen
 .passiveLenTimeout:
     pop hl
@@ -1276,22 +1305,65 @@ recv_no_ui:
     jp .finalize_transfer
 
 .closed_continue:
+    ; During an inter-manifest lease this CLOSED is not attributable to the
+    ; next manifest yet. Release only its local parser/socket state; preserve
+    ; the operation and the original lease deadline.
+    ld a, (operation_state_active)
+    or a
+    jr z, .closed_continue_local
+    ld a, (queue_manifest_loaded)
+    or a
+    jr nz, .closed_continue_local
+    ; Once a recognized BRXQUEUE/BRZX header has selected a parser mode, the
+    ; continuation is attributable even though its body is not complete yet.
+    ld a, (manifest_mode)
+    or a
+    jp nz, Wifi_ClosedAbort
+    ld a, (update_mode)
+    or a
+    jp nz, Wifi_ClosedAbort
+    jr .inter_manifest_local_drop
+.closed_continue_local:
     ld a, (hdr_pos) : or a : jp nz, Wifi_ClosedAbort
     ld a, (hdr_phase) : or a : jp nz, Wifi_ClosedAbort
     ld a, (fn_pos) : or a
     IFNDEF NEXT_UART
     jp nz, Wifi_ClosedAbort
     ELSE
-    jr nz, Wifi_ClosedAbort
+    jp nz, Wifi_ClosedAbort
     ENDIF
     ld a, (name_pos) : or a
-    jr nz, Wifi_ClosedAbort
+    jp nz, Wifi_ClosedAbort
     ld a, (file_opened) : or a
-    jr nz, Wifi_ClosedAbort
+    jp nz, Wifi_ClosedAbort
     ld a, (queue_manifest_loaded) : or a
-    jr nz, Wifi_ClosedAbort
+    jp nz, Wifi_ClosedAbort
     call ResetActiveSocket
     jp .waitIPD
+
+; Drop only a local, unattributable socket/parser attempt while WAIT_NEXT is
+; holding the operation-wide lease.  A live manifest has an attributable
+; continuation and must still take the fatal path on timeout/malformed input.
+.inter_manifest_local_drop:
+    ld a, (operation_state_active)
+    or a
+    jr z, .inter_drop_idle
+    ld a, (queue_manifest_loaded)
+    or a
+    jp nz, Wifi_ProtoAbort
+    ld a, (manifest_mode)
+    or a
+    jp nz, Wifi_ProtoAbort
+    ld a, (update_mode)
+    or a
+    jp nz, Wifi_ProtoAbort
+    call QueueResetLocalManifest
+    call ResetActiveSocket
+    ld a, #FF
+    ld (incoming_socket_id), a
+    jp recv_keep_ui_preserve_lease
+.inter_drop_idle:
+    jp .waitIPD_loop
 
 ; =============================================================================
 ; RUTINAS DE ABORTO (UNIFICADAS)
@@ -1563,6 +1635,26 @@ consumeChunk:
     ld b, a
     ld a, (hdr_buf+1)
     ld c, a
+    ; While WAIT_NEXT is active, defer malformed BRXCANCEL envelope metadata
+    ; to the bounded drain path.  The nine-byte name length identifies the
+    ; control candidate; a valid 0/1 envelope continues to normal name/magic
+    ; validation below. Idle malformed behavior remains fatal as before.
+    ld a, (operation_state_active)
+    or a
+    jr z, .meta_validate
+    ld a, (queue_manifest_loaded)
+    or a
+    jr nz, .meta_validate
+    ld a, (hdr_buf+2)
+    cp 9
+    jr nz, .meta_validate
+    ld a, b
+    or a
+    jr nz, .meta_cancel_candidate
+    ld a, c
+    cp 1
+    jr nz, .meta_cancel_candidate
+.meta_validate:
     ld a, (queue_manifest_loaded)
     or a
     jr z, .meta_store
@@ -1602,6 +1694,21 @@ consumeChunk:
 .p2_name_ok:
     xor a : ld (name_pos), a
     ld a, 3 : ld (hdr_phase), a : jp .loop
+.meta_cancel_candidate:
+    ; Keep the complete LAIN envelope in the normal filename phase.  The
+    ; payload remainder does not include these name bytes; rejecting here
+    ; would desynchronise the stream by draining the filename as payload.
+    ld a, b
+    ld (batch_curr), a
+    ld a, c
+    ld (batch_total), a
+    ld a, (hdr_buf+2)
+    ld (name_len), a
+    xor a
+    ld (name_pos), a
+    ld a, 3
+    ld (hdr_phase), a
+    jp .loop
 
 .phase3: ; FILENAME (queued leaf -> path_buf; control transfer -> fname_buf)
     ld a, (name_pos)
@@ -1678,7 +1785,15 @@ consumeChunk:
     jr nz, .p3_file
     ld a, (batch_curr)
     or a
-    jp nz, Wifi_ProtoAbort
+    jr z, .queue_manifest_index_ok
+    ; BRXQUEUE is the manifest envelope, whose LAIN index is always zero.
+    ; While WAIT_NEXT is active, drain an unrelated malformed envelope and
+    ; preserve the global operation/lease. Idle malformed behavior is retained.
+    ld a, (operation_state_active)
+    or a
+    jp z, Wifi_ProtoAbort
+    jp .p3_reject_unrelated
+.queue_manifest_index_ok:
     call StartQueueManifest
     jp .loop
 
@@ -2047,10 +2162,11 @@ consumeChunk:
     ld de, (operation_state_total_bytes + 2)
     pop af
     call EsxDOS.checkDiskSpace
-    cp 1
+    cp @EsxDOS.ESXDOS_DISK_FULL
     jr z, .manifest_disk_full
-    cp 2
+    cp @EsxDOS.ESXDOS_INTERNAL_DISK_QUERY
     jr z, .manifest_disk_query
+    call refreshDiskUsageBar
 .manifest_space_ok:
     xor a
     ld (file_opened), a
@@ -2117,11 +2233,11 @@ consumeChunk:
     ld hl, msg_badnamelen : call printMsgCR : jp Wifi_ProtoAbort
 
 .hierCreateFail:
-    cp 2
+    cp @EsxDOS.ESXDOS_INTERNAL_PROTECTED
     jr z, .fileCreateFail
-    cp 3
+    cp @EsxDOS.ESXDOS_INTERNAL_BAD_PATH
     jr z, .hier_soft_er
-    cp 4
+    cp @EsxDOS.ESXDOS_INTERNAL_LEAF_MISMATCH
     jr z, .hier_soft_er
     jr .generic_create_error
 
@@ -2134,8 +2250,9 @@ consumeChunk:
     jp .loop
 
 .fileCreateFail:
-    ; Verificar si es error de directorio protegido (A=2)
-    cp 2
+    ; Raw esxDOS ERR_NR values remain fatal; only our named protected result
+    ; enters the bounded drain/ER path.
+    cp @EsxDOS.ESXDOS_INTERNAL_PROTECTED
     jr nz, .generic_create_error
 
     ; --- DIRECTORIO PROTEGIDO ---
@@ -2169,36 +2286,18 @@ SelectLainNameBuffer:
 IsAutoUpdate:
     ld hl, fname_buf
 IsAutoUpdateAtHL:
-    ld a, (hl) : and #DF : cp 'B' : ret nz
-    inc hl
-    ld a, (hl) : and #DF : cp 'R' : ret nz
-    inc hl
-    ld a, (hl) : and #DF : cp 'Z' : ret nz
-    inc hl
-    ld a, (hl) : and #DF : cp 'X' : ret nz
-    inc hl
-    ld a, (hl) : or a
-    ret
+    ld de, msg_autoupdate_name
+    jr CompareAsciiz
 
 IsQueueManifest:
     ld hl, fname_buf
     ld de, msg_manifest_name
-.loop:
-    ld a, (de)
-    or a
-    jr z, .end
-    cp (hl)
-    ret nz
-    inc hl
-    inc de
-    jr .loop
-.end:
-    ld a, (hl)
-    ret
+    jr CompareAsciiz
 
 IsCancelFrame:
     ld hl, fname_buf
     ld de, msg_cancel_name
+CompareAsciiz:
 .loop:
     ld a, (de)
     or a
@@ -2279,15 +2378,15 @@ ManifestMatchesActiveOperation:
 
 ; BRXQ v3: resolve manifest path for batch_curr.
 ; The manifest path is authoritative; LAIN FN must match its exact leaf.
-; Cy=0 open; Cy=1 A=2 protected, 3 bad path, 4 leaf mismatch, else esx.
+; Cy=0 open; Cy=1 A=an internal classification or raw esxDOS code.
 ; Open the file for batch_curr using its BRXQ v3 manifest entry.
 ; Both leaf-only and hierarchical entries resolve through path_buf. Directories
 ; already exist: PrecreateManifestDirs made them at manifest ACK.
-; Cy=0 open; Cy=1 A=2 protected, 3 bad path, 4 leaf mismatch, else esx code.
+; Cy=0 open; Cy=1 A=an internal classification or raw esxDOS code.
 OpenHierarchicalFile:
     call QueueFindCurrentName
     jr nc, .ohf_have
-    ld a, 3
+    ld a, @EsxDOS.ESXDOS_INTERNAL_BAD_PATH
     scf
     ret
 .ohf_have:
@@ -2342,39 +2441,16 @@ OpenHierarchicalFile:
     jr nz, .ohf_leaf_bad
     ret
 .ohf_leaf_bad:
-    ld a, 4
+    ld a, @EsxDOS.ESXDOS_INTERNAL_LEAF_MISMATCH
     scf
     ret
 
 ; Create every directory the accepted manifest needs, while the client is idle
 ; waiting for the manifest ACK. Doing it at file-open time instead drops UART
 ; bytes on Classic, the same reason the disk-space precheck lives here.
-; Every entry is validated before any directory is created; only then is the
-; creation pass allowed to touch the SD.
+; QueueLoadManifest validated every entry before reaching this sole call site;
+; only this creation pass is allowed to touch the SD.
 PrecreateManifestDirs:
-    ; Validate every path before creating any directory. A malicious later
-    ; entry must not leave a partially-created tree behind.
-    ld hl, queue_buf + QUEUE_MANIFEST_HEADER_BYTES
-    ld a, (queue_buf + 5)
-    ld b, a
-.pmd_validate:
-    push bc
-    ld bc, QUEUE_MANIFEST_NAME_LEN_OFF
-    add hl, bc
-    ld c, (hl)
-    inc hl
-    push hl
-    push bc
-    ld b, c
-    call EsxDOS.buildPathBuf
-    pop bc
-    pop hl
-    jr c, .pmd_invalid
-    ld b, 0
-    add hl, bc
-    pop bc
-    djnz .pmd_validate
-
     ; Empty path_buf represents the root parent. It also forces the first
     ; nested path through MKDIR instead of comparing against the final path
     ; left behind by the validation pass.
@@ -2408,10 +2484,6 @@ PrecreateManifestDirs:
     add hl, bc                      ; HL = next entry
     pop bc
     djnz .pmd_loop
-    ret
-.pmd_invalid:
-    pop bc
-    scf
     ret
 
 StartQueueManifest:
@@ -2458,6 +2530,14 @@ StartQueueManifest:
 ; active manifest. Invalid sizes are drained and rejected without touching the
 ; correlated operation.
 StartCancelFrame:
+    ; The control envelope is fixed: index=0,total=1.  Invalid metadata is
+    ; drained and answered ER without touching the active operation.
+    ld a, (batch_curr)
+    or a
+    jr nz, .invalid
+    ld a, (batch_total)
+    cp 1
+    jr nz, .invalid
     ld hl, (xfer_rem_hi)
     ld a, h
     or l
@@ -2984,10 +3064,23 @@ Wifi_EnsureCommandMode:
 
 .escape: db "+++", 0
 
+    IFDEF NEXT_UART
+; Next cold start. A machine soft reset does not reset the ESP, so another
+; TAP can leave CIPMODE/CIPMUX/CIPSERVER answering AT while :6144 is closed.
+Wifi_ResetInheritedEsp:
+    call @Uart.espHardReset
+    call @Uart.init
+    xor a
+    ld (baud_230400_active), a
+    call Wifi_AfterEspReset
+    ret c
+    jp getMyIp
+    ENDIF
+
 ; =============================================================================
 ; Restore TCP listen after cancel / fail — NetManZX-hardened sequence.
 ; 1) recover command mode, including a correctly guarded +++ fallback
-; 2) soft: ATE0/CIPDINFO/CIPMUX + close + CIPSERVER on configured port
+; 2) soft: CIPMODE=0 + ATE0/CIPDINFO/CIPMUX + close + CIPSERVER on port
 ; 3) Next: physical ESP reset if command mode is still unreachable
 ; 4) hard: AT+RST, match full "ready", GOT IP, full reconfig (retries)
 ; =============================================================================
@@ -3019,6 +3112,11 @@ Wifi_RestoreListen:
 ; Close links and stop the server before restoring mux/passive mode.
 Wifi_RearmServer:
     call closeAllConnections
+    ; NetChessZX/MirrorShift leave CIPMODE=1. Mux/server changes are rejected
+    ; or silently ignored until transparent mode is cleared.
+    ld hl, msg_cipmode0
+    call espSendAtCmdZ
+    call checkOkErr ; ERROR if already 0 is fine
     ld hl, msg_at_server_off
     call espSendAtCmdZ
     call checkOkErr ; ERROR if already off is fine; still bounce on
@@ -3078,7 +3176,7 @@ Wifi_ResetESP:
     ld a, RESET_READY_TICKS
     call StartTimeout
 .wait_ready:
-    call .readBcUntilDeadline
+    call Wifi_ReadBcUntilDeadline
     jr nc, .rst_fail
     cp 'r' : jr nz, .wait_ready
     ld hl, recv_no_ui.seq_ready
@@ -3086,7 +3184,7 @@ Wifi_ResetESP:
     ld a, (hl)
     or a
     jr z, .ready_found
-    call .readBcUntilDeadline
+    call Wifi_ReadBcUntilDeadline
     jr nc, .rst_fail
     cp (hl)
     jr nz, .wait_ready
@@ -3094,19 +3192,23 @@ Wifi_ResetESP:
     jr .match_ready_tail
 .ready_found:
     pop af                 ; success — drop retry count
-    jr .wait_gotip_phase
+    jr Wifi_AfterEspReset
 .rst_fail:
     pop af
     dec a
-    jr z, .configure       ; last resort: reconfig even without ready
+    jr z, Wifi_ConfigureListen ; last resort: reconfig even without ready
     ld b, 50
 .rst_pause:
     halt
     djnz .rst_pause
     jr .retry_reset
 
-.wait_gotip_phase:
-    ; WIFI GOT IP — CIPSERVER often fails without association
+; After a physical or AT reset: use CIFSR if already associated, otherwise
+; wait for WIFI GOT IP, then bind the listener.
+Wifi_AfterEspReset:
+    call Wifi_FlushSilence
+    call getMyIp
+    jr nc, Wifi_ConfigureListen
     ld de, WAIT_GOTIP_MAX
 .wait_gotip:
     halt
@@ -3125,7 +3227,7 @@ Wifi_ResetESP:
     dec de
     ld a, d : or e
     jr nz, .wait_gotip
-    jr .configure
+    jr Wifi_ConfigureListen
 
 .got_ip:
     pop de
@@ -3134,7 +3236,7 @@ Wifi_ResetESP:
     halt
     djnz .stabilize
 
-.configure:
+Wifi_ConfigureListen:
     ld a, 3
 .configure_retry:
     push af
@@ -3161,7 +3263,7 @@ Wifi_ResetESP:
 
 ; One UART byte under BC byte budget and the deadline started by the caller.
 ; CF=1 got (BC--); CF=0 only when the byte budget or real deadline expires.
-.readBcUntilDeadline:
+Wifi_ReadBcUntilDeadline:
     ld a, b
     or c
     ret z
@@ -3251,10 +3353,11 @@ WaitTwoFrames:
 ; =============================================================================
 ; AT COMMAND STRINGS + TABLES
 ; =============================================================================
-seq_closed_tail: db "LOSED", 0
+seq_closed_tail = WaitUpdateClientClose.closed_tail + 2
 ; AT-prefixed strings: "AT" sent by espSendAtCmdZ helper, only tail stored here
 msg_at_rst: db "+RST", 0
 msg_ate0: db "E0", 0
+msg_cipmode0: db "+CIPMODE=0", 0
 msg_cipmux: db "+CIPMUX=1", 0
     IFDEF NEXT_UART
 msg_at_ciprecvmode1: db "+CIPRECVMODE=1", 0
@@ -3327,7 +3430,7 @@ RestartInstalledPayload:
     ld de, queue_buf
     ld bc, restart_blob_end - restart_blob_src
     ldir
-    jp queue_buf                    ; only FOPEN failure returns to our caller
+    jp queue_buf
 
 restart_blob_src:
     DISP queue_buf
@@ -3436,7 +3539,7 @@ restart_blob_src:
     pop hl
     or a
     sbc hl, de
-    jr c, .fatal
+    ret c
     push hl
     ld hl, (.read_ptr)
     add hl, de
@@ -3449,18 +3552,15 @@ restart_blob_src:
     scf
     ret
 
+; Return to UpdateRollbackStop so failure uses the normal red double-height
+; status band instead of printing ROM text over the banner.
 .fatal:
+    ld a, (.handle)
+    cp 255
+    ret z
     ld iy, #5C3A
-    ld hl, .msg
-.print:
-    ld a, (hl)
-    inc hl
-    or a
-    jr z, .hang
-    rst #10
-    jr .print
-.hang:
-    jr $
+    rst #8 : db #9B
+    ret
 
 .signature:
     IFDEF NEXT_UART
@@ -3468,7 +3568,6 @@ restart_blob_src:
     ELSE
     db "BRX1"
     ENDIF
-.msg: db 13, "Reload fail - reset", 13, 0
 .handle: db 255
 .read_ptr: dw 0
     ENT
@@ -3482,9 +3581,10 @@ msg_badhdr: db "Bad header", 0
 msg_badfn:  db "Bad FN", 0
 msg_badnamelen: db "Bad name", 0
 msg_status_del_upd: db "Deleting update", 0
+msg_autoupdate_name: db "BRZX", 0
 msg_manifest_name: db "BRXQUEUE", 0
 msg_cancel_name: db "BRXCANCEL", 0
-msg_cancel_magic: db "BRXC"
+msg_cancel_magic = msg_cancel_name
 msg_status_manifest: db "Receiving file list...", 0
 msg_status_preparing_transfer: db "Preparing files...", 0
 msg_status_wait_next: db "Preparing next batch of files...", 0

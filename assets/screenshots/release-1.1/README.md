@@ -33,15 +33,10 @@ the current tree.
 
 ### How they were produced
 
-`tools/capture.py` runs the real client transfer engine against the emulated
-server and pulls each frame through the ZEsarUX remote protocol
-(`save-screen`), so no window screenshot or manual crop is involved:
-
-```sh
-open -a "$HOME/Applications/ZXESPEmu/BridgeZX Classic v1.1.1.app"
-client/.venv/bin/python tools/capture.py classic idle multidir longnames \
-    crc bulk eta update
-```
+The release-only harness ran the real transfer engine against the emulated
+server and pulled frames through ZEsarUX `save-screen`. The generated images
+are retained here; the disposable capture harness remains available in Git
+history.
 
 Two emulator behaviours had to be corrected for the readouts to be truthful:
 

@@ -35,8 +35,6 @@ from .protocol import (
     build_queue_manifest_payload,
     build_queue_manifest_header,
     count_remote_directories,
-    is_lain_ack,
-    is_lain_file_error,
     lain_data_header,
     lain_handshake_packet,
     queue_manifest_payload_size,
@@ -112,13 +110,7 @@ class _PreparedBatch:
     sizes: tuple[int, ...]
     manifest_body: bytes | None
     manifest_header: bytes | None = None
-    op_id: int = 0
-    global_files: int = 0
-    global_bytes: int = 0
-    global_unique_dirs: int = 0
-    global_offset: int = 0
     ordinal: int = 0
-    total_manifests: int = 0
 
 
 @dataclass
@@ -246,6 +238,14 @@ def _abort_socket(sock: socket.socket) -> None:
         pass
 
 
+def _request_socket_shutdown(sock: socket.socket) -> None:
+    """Wake a worker blocked in socket I/O without closing its socket here."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 def _connect(
     ip: str,
     port: int,
@@ -343,7 +343,9 @@ def _recv_reply(
     cancel: Optional[Callable[[], bool]] = None,
 ) -> str:
     """Wait for Spectrum reply and retain the failure boundary."""
-    acc = ""
+    raw = bytearray()
+    contaminated = False
+    text_units = (b"OK\r\n", b"ACK\r\n", b"ER\r\n")
     deadline = time.monotonic() + timeout_s
     while True:
         if cancel and cancel():
@@ -363,13 +365,31 @@ def _recv_reply(
             return "oserror"
         if not data:
             return "eof"
-        acc += data.decode("ascii", errors="ignore")
-        if len(acc) > 64:
-            acc = acc[-64:]
-        if is_lain_ack(text=acc, data=data):
+        if contaminated:
+            continue
+        if len(raw) + len(data) > 64:
+            contaminated = True
+            raw.clear()
+            continue
+        raw.extend(data)
+        # Binary ACK is an exact initial raw reply unit.  Any prior or
+        # trailing byte makes it foreign data, never an embedded ACK marker.
+        if raw == b"\x06":
             return "ok"
-        if is_lain_file_error(text=acc, data=data):
+        # If a mixed reply arrives in one TCP chunk, the explicit ER unit
+        # outranks the trailing binary ACK marker.
+        if raw == b"ER\r\n\x06":
             return "er"
+        # Textual replies may arrive fragmented, but must start at byte zero,
+        # complete their CRLF terminator, and contain no foreign suffix.
+        if raw in text_units:
+            return "er" if raw == b"ER\r\n" else "ok"
+        if any(unit.startswith(raw) for unit in text_units):
+            continue
+        # A non-prefix raw reply is contaminated.  Keep reading until EOF or
+        # timeout, but never reinterpret later bytes as a valid response.
+        contaminated = True
+        raw.clear()
 
 
 _PROBE_METADATA_RE = re.compile(
@@ -829,6 +849,13 @@ def build_remote_path_map(
             raise InterruptedError("Import cancelled")
         p = Path(item).expanduser().resolve()
         if p.is_dir():
+            if Path(item).expanduser().is_symlink():
+                if skipped is None:
+                    raise ValueError(
+                        f"{p}: symbolic link directories are not imported"
+                    )
+                skipped.append(f"Skipped folder {p.name}: symbolic link directory")
+                continue
             if p.name.lower() in _SKIP_DIR_NAMES:
                 if skipped is not None:
                     skipped.append("tooling")
@@ -851,6 +878,14 @@ def build_remote_path_map(
                     if cancel and cancel():
                         raise InterruptedError("Import cancelled")
                     child_dir = base / name
+                    if child_dir.is_symlink():
+                        if skipped is None:
+                            raise ValueError(
+                                f"{child_dir}: symbolic link directories are not imported"
+                            )
+                        relative = child_dir.relative_to(p.parent)
+                        skipped.append(f"Skipped folder {relative}: symbolic link directory")
+                        continue
                     if name.lower() in _SKIP_DIR_NAMES:
                         if skipped is not None:
                             skipped.append("tooling")
@@ -1735,16 +1770,20 @@ def send_queue(
         # batches reference these immutable names, preserving logical queue
         # order and collisions.
         manifest_names = materialize_remote_paths(requested_names, target)
-        name_map = {
+        # Autoupdate reservation is based on the user-requested spelling.  A
+        # Classic materialization may uppercase a normal ``brzx`` data leaf;
+        # that must not turn ordinary queue data into control traffic.
+        logical_name_map = {
             str(path): remote
-            for path, remote in zip(file_paths, manifest_names)
+            for path, remote in zip(file_paths, requested_names)
         }
-        validate_transfer_plan(file_paths, name_map)
+        validate_transfer_plan(file_paths, logical_name_map)
         total_files = len(file_paths)
         total_payload = sum(sizes)
-        is_update = total_files == 1 and is_brzx_autoupdate_name(manifest_names[0])
+        is_update = total_files == 1 and is_brzx_autoupdate_name(requested_names[0])
 
         batches: list[_PreparedBatch] = []
+        op_id = 0
         if is_update:
             batches.append(
                 _PreparedBatch(
@@ -1753,11 +1792,7 @@ def send_queue(
                     remote_names=(manifest_names[0],),
                     sizes=(sizes[0],),
                     manifest_body=None,
-                    global_files=1,
-                    global_bytes=total_payload,
-                    global_offset=0,
                     ordinal=1,
-                    total_manifests=1,
                 )
             )
         else:
@@ -1765,7 +1800,6 @@ def send_queue(
                 raise ValueError("Queue names and sizes must have the same length")
             ranges = _partition_queue(manifest_names)
             global_unique_dirs = count_remote_directories(manifest_names)
-            op_id = 0
             while not op_id:
                 op_id = secrets.randbits(64)
             total_manifests = len(ranges)
@@ -1795,13 +1829,7 @@ def send_queue(
                         remote_names=names,
                         sizes=batch_sizes,
                         manifest_body=body,
-                        op_id=op_id,
-                        global_files=total_files,
-                        global_bytes=total_payload,
-                        global_unique_dirs=global_unique_dirs,
-                        global_offset=start,
                         ordinal=ordinal,
-                        total_manifests=total_manifests,
                     )
                 )
 
@@ -1816,7 +1844,7 @@ def send_queue(
                     expected_global_files=total_files,
                     expected_global_bytes=total_payload,
                     expected_global_unique_dirs=global_unique_dirs,
-                    expected_offset=batch.global_offset,
+                    expected_offset=batch.start_index,
                     expected_ordinal=batch.ordinal,
                     expected_total_manifests=total_manifests,
                 )
@@ -1914,11 +1942,11 @@ def send_queue(
                 handshake_target=target,
             )
         except InterruptedError:
-            if not is_update and batch.ordinal > 1 and batch.op_id:
-                _notify_operation_cancel(ip, port, batch.op_id)
+            if not is_update and batch.ordinal > 1 and op_id:
+                _notify_operation_cancel(ip, port, op_id)
             raise
-        if outcome.local_invalid and not is_update and batch.op_id:
-            _notify_operation_cancel(ip, port, batch.op_id)
+        if outcome.local_invalid and not is_update and op_id:
+            _notify_operation_cancel(ip, port, op_id)
         files_sent += outcome.files_sent
         files_failed += outcome.files_failed
         elapsed = time.monotonic() - state.started_at

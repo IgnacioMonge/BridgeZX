@@ -135,7 +135,11 @@ def _split_send_args(
 def cmd_probe(ip: Optional[str], port: int) -> int:
     if not ip:
         ip = _ip_from_history()
-    result = probe(ip, port=port)
+    try:
+        result = probe(ip, port=port)
+    except KeyboardInterrupt:
+        print("interrupted: probe cancelled", file=sys.stderr)
+        return 130
     print(f"{result.status.value}: {result.message}")
     if result.status is ProbeStatus.READY:
         remember_ip(ip)
@@ -189,7 +193,13 @@ def cmd_send(
 
 def cmd_gui() -> int:
     """Launch the multiplatform desktop UI."""
-    from .gui.app import main
+    try:
+        from .gui.app import main
+    except ModuleNotFoundError as exc:
+        if exc.name != "PySide6" and not (exc.name or "").startswith("PySide6."):
+            raise
+        print("error: PySide6 is required for the GUI; install the gui extra", file=sys.stderr)
+        return 2
     main()
     return 0
 
@@ -235,6 +245,23 @@ def cmd_update(
         validate_server_payload(src)
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 2
+    expected_signature = {"classic": b"BRX1", "next": b"BRN1"}[target]
+    try:
+        with src.open("rb") as stream:
+            signature = stream.read(7)[3:7]
+    except OSError as exc:
+        print(f"error: cannot read image: {exc}", file=sys.stderr)
+        return 2
+    # ``validate_server_payload`` owns general image validation.  Only a
+    # recognized BridgeZX signature needs the target-specific mismatch check;
+    # this keeps callers that provide a custom validator compatible.
+    if signature in {b"BRX1", b"BRN1"} and signature != expected_signature:
+        print(
+            f"error: {src.name} is a {signature.decode('ascii', 'replace')} image; "
+            f"--target {target} requires {expected_signature.decode('ascii')}",
+            file=sys.stderr,
+        )
         return 2
     # Copy to temp named BRZX so the reserved server autoupdate name matches.
     tmpdir = Path(tempfile.mkdtemp(prefix="bridgezx-upd-"))

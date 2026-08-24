@@ -22,9 +22,9 @@ class TestVersionContract(unittest.TestCase):
         self.assertEqual(
             versions,
             {
-                "RELEASE_VERSION": "1.1.1",
-                "CLIENT_VERSION": "1.1.1",
-                "SERVER_VERSION": "1.1.1",
+                "RELEASE_VERSION": "1.1.2",
+                "CLIENT_VERSION": "1.1.2",
+                "SERVER_VERSION": "1.1.2",
             },
         )
         self.assertIsNotNone(protocol)

@@ -5,6 +5,72 @@ All notable BridgeZX changes are documented here. The format follows
 client, Spectrum server, and wire capability versions are explicit and may
 advance independently.
 
+## [1.1.2] - 2026-08-24
+
+BridgeZX 1.1.2 is a reliability release. It hardens result parsing,
+multi-manifest isolation, cancellation, self-update and Next ESP recovery;
+reduces server work and payload size; and adds truthful SD status. BRXQ v3
+`q3` and the 1.1 loader contract remain unchanged.
+
+### Reliability and protocol hardening
+
+- Made file replies unambiguous: `ER` outranks ACK and a binary ACK is accepted
+  only as the exact one-byte reply, preventing one spurious UART byte from
+  shifting every later queue result.
+- Kept active global operations isolated from nonzero-index manifests, partial
+  foreign headers, malformed cancel envelopes and unrelated socket closures.
+- Clarified that independently versioned components interoperate by wire
+  capability, and documented q3 autoupdate's trusted-LAN security boundary.
+
+### Desktop client
+
+- When Probe reports a Classic or Next server, the right-hand banner mosaic
+  becomes a cropped studio image of that machine (48K rubber-key Spectrum or
+  Spectrum Next). The photo fades in and out over 280 ms instead of swapping
+  instantly; its left edge still dissolves into the wordmark and tagline.
+  Disconnect, a failed probe, or an IP change restores the colour squares.
+  The Classic rainbow badge sits almost on the window's right edge.
+- Replace the painted BridgeZX title in the desktop banner with the wordmark
+  graphic, sized to the banner height, and the two-line tagline
+  "Universal Multifile Downloader" / "for Spectrum ZX / Next" beside it. The
+  About dialog still uses the existing logo.
+- Force a dark native title bar on Windows (DWM immersive dark mode, plus
+  Windows 11 caption colours that match the Fusion background). On Linux,
+  request a dark frame through `_GTK_THEME_VARIANT` where the window manager
+  honours it. macOS already follows the application colour scheme.
+- Made GUI cancellation and worker cleanup ownership-safe, including recovery
+  when a Qt thread does not stop within the bounded wait.
+- Added target-specific CLI update validation, bounded extraction cancellation,
+  explicit reporting for skipped directory symlinks and clean CLI interruption
+  or missing-GUI-dependency errors.
+- Ask for confirmation before closing the desktop while a transfer is active;
+  declining keeps the transfer and window untouched.
+
+### Classic and Next servers
+
+- After a Next soft reset, cold start now GPIO-resets the ESP before opening
+  `:6144`. A leftover `CIPSERVER`/`CIPMODE` session from NetChessZX or
+  MirrorShift could answer AT and show **Waiting for files** while the desktop
+  probe saw the port closed. Soft restore now also sends `CIPMODE=0` before
+  mux/server changes.
+- Redesigned the Spectrum banner with a compact `.2` version suffix,
+  a unified BridgeZX name on Classic and Next, platform and esxDOS/NEXTOS
+  version identification, uppercase copyright text, and a fixed 12-character
+  SD meter. Each character has empty, quarter, half,
+  three-quarter and full states, giving 48 usage steps without moving the
+  surrounding text. Classic reads the real esxDOS medium, Next reads
+  NextZXOS/+3DOS, and ZEsarUX explicitly reports its virtual medium.
+- Refresh SD capacity and usage after completed transfers and between
+  manifests of long operations, only inside the idle reply window and never
+  while receiving a payload.
+- Moved the 128-byte BRXQ `path_buf` out of the payload image into uninit RAM
+  at `#7D80`, directly below `dir_buffer`. It was a `ds` reservation shipping
+  128 zero bytes inside every payload. `buildPathBuf` still rewrites and
+  NUL-terminates it before every read, `PrecreateManifestDirs` initializes it,
+  and a layout ASSERT guards its extent against `dir_buffer`.
+- Applied safe structural reductions to finish at 15,501 bytes for Classic and
+  16,187 bytes for Next. The loaders remain 684 and 690 bytes respectively.
+
 ## [1.1.1] - 2026-08-16
 
 BridgeZX 1.1.1 is a maintenance release for the 1.1 client and Spectrum
@@ -524,6 +590,7 @@ explain the accepted result.
 - Initial public BridgeZX release with an esxDOS server, Windows client,
   CRC-16 verification, direct SD writes and visual transfer feedback.
 
+[1.1.2]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.1.1...v1.1.2
 [1.1]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.0...v1.1
 [1.0]: https://github.com/IgnacioMonge/BridgeZX/compare/v0.5.3...v1.0
 [0.5.3]: https://github.com/IgnacioMonge/BridgeZX/releases/tag/v0.5.3

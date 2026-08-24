@@ -11,8 +11,8 @@ from . import constants as C
 from .crc import crc16_ccitt_bytes, crc16_ccitt_file, crc16_ccitt_file_snapshot
 from .names import format_fixed_ascii, format_spectrum_size, validate_remote_path
 
-_ACK_OK = re.compile(r"(?i)(?:^|[\r\n])\s*OK\s*(?:[\r\n]|$)")
-_ACK_ACK = re.compile(r"(?i)(?:^|[\r\n])\s*ACK\s*(?:[\r\n]|$)")
+_ACK_OK = re.compile(r"(?i)\AOK(?:\r\n)?\Z")
+_ACK_ACK = re.compile(r"(?i)\AACK(?:\r\n)?\Z")
 
 QUEUE_MANIFEST_VERSION = 3
 QUEUE_MANIFEST_SIZE_BYTES = 6
@@ -422,13 +422,16 @@ def build_file_frame(
 
 
 def is_lain_ack(text: str = "", data: bytes | None = None) -> bool:
-    if data and 0x06 in data:
-        return True
+    # The binary ACK is a complete one-byte reply unit.  Do not accept an ACK
+    # marker embedded in a TCP chunk containing arbitrary/foreign bytes.
+    if data is not None and 0x06 in data:
+        return data == b"\x06"
     if not text:
         return False
     return bool(_ACK_OK.search(text) or _ACK_ACK.search(text))
 
-_ACK_ER = re.compile('(?i)(?:^|[\\r\\n])\\s*ER\\s*(?:[\\r\\n]|$)')
+_ACK_ER = re.compile(r"(?i)\AER(?:\r\n(?:\x06)?|\x06)?\Z")
+
 
 def is_lain_file_error(text: str = "", data: bytes | None = None) -> bool:
     """Spectrum rejected this file (e.g. CRC) but is ready for the next one."""

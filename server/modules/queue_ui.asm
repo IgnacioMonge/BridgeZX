@@ -45,6 +45,7 @@ COMPLETION_SIZE_MAX = 7
 font64_y: db 0
 font64_col: db 0
 font64_y_offset: db 0
+font64_reduced: db 0
 font64_addr: dw 0
 queue_page_start: db 1
 queue_page_end: db 1
@@ -154,7 +155,7 @@ putStr64Max:
 drawChar64:
     cp 33
     ret c
-    cp 128
+    cp 133
     ret nc
     push af
     ld a, (font64_col)
@@ -173,12 +174,15 @@ drawChar64:
     sub 32
     ld e, a
     ld d, 0
-    ld l, a
-    ld h, 0
+    ld l, e
+    ld h, d
     add hl, hl
     add hl, de
     ld de, font64_packed
     add hl, de
+    ld a, (font64_reduced)
+    or a
+    jr nz, .reduced
     ld b, 3
 .byteLoop:
     ld a, (hl)
@@ -186,10 +190,7 @@ drawChar64:
     push hl
     push bc
     push af
-    rrca
-    rrca
-    rrca
-    rrca
+    highNibbleA
     and #0F
     call draw64Nibble
     pop af
@@ -200,12 +201,40 @@ drawChar64:
     djnz .byteLoop
     ret
 
+; Derive a 3x5 glyph from the packed 3x6 source: keep rows 0,1,2,5 and
+; OR rows 3+4. This preserves 0/8/G as distinct shapes without another font.
+.reduced:
+    ld b, 1
+    call .byteLoop             ; rows 0 and 1; HL now points at rows 2/3
+    ld a, (hl)
+    inc hl
+    push hl
+    push af
+    highNibbleA
+    and #0F
+    call draw64Nibble          ; row 2
+    pop af
+    and #0F
+    call font64Lookup
+    ld b, c                    ; row 3
+    pop hl
+    ld a, (hl)
+    push af
+    highNibbleA
+    and #0F
+    call font64Lookup          ; row 4
+    ld a, b
+    or c
+    ld c, a
+    call draw64Pattern         ; merged row 3+4
+    pop af
+    and #0F
+    jp draw64Nibble            ; row 5
+
 draw64Nibble:
-    ld e, a
-    ld d, 0
-    ld hl, font64_lut
-    add hl, de
-    ld c, (hl)
+    call font64Lookup
+
+draw64Pattern:
     ld hl, (font64_addr)
     ld a, (font64_col)
     bit 0, a
@@ -231,23 +260,25 @@ draw64Nibble:
     ld (font64_addr), hl
     ret
 
+font64Lookup:
+    ld e, a
+    ld d, 0
+    ld hl, font64_lut
+    add hl, de
+    ld c, (hl)
+    ret
+
 font64NextScan:
+    inc h
     ld a, h
     and 7
-    cp 7
-    jr z, .wrapRow
-    inc h
-    ret
-.wrapRow:
-    ld a, h
-    and #F8
-    ld h, a
+    ret nz
     ld a, l
     add a, #20
     ld l, a
-    ret nc
+    ret c
     ld a, h
-    add a, 8
+    sub 8
     ld h, a
     ret
 
@@ -293,17 +324,16 @@ QueueShowTopStatusInline:
     pop hl
     jp (hl)
 
-; Status text lives on Spectrum row 2 only; credit on row 3 (right).
-; Connection updates must NEVER clear/redraw row 3 — that was the copyright flicker.
+; Status text lives on the left; disk usage owns the persistent right field.
 ; =============================================================================
 ; Top status band (rows 2-3)
-; Row 2: status text LEFT + credit RIGHT (font64 col 45+)
+; Row 2: status text LEFT + disk total/bar RIGHT (font64 col 44+)
 ; Row 3: lower 1px rule only
 ;
 ; IMPORTANT: every status update must wipe the FULL left field before paint,
 ; otherwise a shorter string leaves remnants of the previous one.
 ; =============================================================================
-; Cells 0..21 = status field (font64 cols 0..43). Credit uses col 45+ (cell 22 R).
+; Cells 0..21 = status field (font64 cols 0..43). Disk starts at col 44.
 TOP_STATUS_LEFT_CELLS = 22
 
 QueueDrawTopStatus:
@@ -326,10 +356,8 @@ QueueDrawListeningStatus:
     ld (font64_y_offset), a
     ld a, 2
     ld e, 0
-    ld hl, msg_listening_on
-    call drawStr64At
     ld hl, ipAddr
-    call putStr64
+    call drawStr64At
     ld a, ':'
     call putChar64
     ld hl, server_port_text
@@ -342,7 +370,7 @@ QueueDrawListeningStatus:
     ei
     ret
 
-DEST_NAME_MAX = 16
+DEST_NAME_MAX = 19
 QueueDrawDestination:
     ld hl, EsxDOS.dir_buffer
     ld a, (update_mode)
@@ -372,7 +400,7 @@ QueueResetElideMax:
     ld (elide_max), a
     ret
 
-; Wipe full status field, ensure chrome; credit restored only if missing.
+; Wipe the full left field while preserving the persistent disk field.
 QueuePrepareTopStatus:
     di
     call clearTopStatusField
@@ -410,7 +438,7 @@ clearTopStatusField:
     djnz .ctf_r3
     ret
 
-QueueEnsureTopChromeCredit:
+QueueEnsureTopChrome:
     di
     ld c, #47
     ld a, 2
@@ -424,26 +452,12 @@ QueueEnsureTopChromeCredit:
     ld a, 3
     ld e, 4
     call Display.draw_hline_only
-    call QueueDrawCredit
     ei
     ret
 
-; Credit on ROW 2 right. Painted once; status wipes never touch these cells.
-CREDIT_COL64 = 45          ; 64 - len("(c) M.I. MONGE 2026") = 19
-QueueDrawCredit:
-    ld a, 2
-    ld (font64_y_offset), a
-    ld a, 2
-    ld e, CREDIT_COL64
-    ld hl, msg_credit
-    call drawStr64At
-    xor a
-    ld (font64_y_offset), a
-    ret
-
 QueueDrawInitialShell:
-    ; Lock top chrome + credit before any "Initializing..." message
-    call QueueEnsureTopChromeCredit
+    ; Lock top chrome before any "Initializing..." message.
+    call QueueEnsureTopChrome
     call QueueResetShellState
     call QueueDrawStaticTable
     jp showStatusConnecting
@@ -1289,16 +1303,7 @@ QueueCachePagePointer:
     push hl
     ld d, h
     ld e, l
-    ld c, 0
-.page:
-    cp QUEUE_VISIBLE_FILES
-    jr c, .index
-    sub QUEUE_VISIBLE_FILES
-    inc c
-    jr .page
-.index:
-    ld a, c
-    cp QUEUE_MAX_PAGES
+    call QueuePageIndex
     jr nc, .done
     add a, a
     ld c, a
@@ -1317,6 +1322,20 @@ QueueCachePagePointer:
     pop hl
     pop de
     pop bc
+    ret
+
+; A=display line. Out: A=page index, C=page index, carry if in range.
+QueuePageIndex:
+    ld c, 0
+.page:
+    cp QUEUE_VISIBLE_FILES
+    jr c, .index
+    sub QUEUE_VISIBLE_FILES
+    inc c
+    jr .page
+.index:
+    ld a, c
+    cp QUEUE_MAX_PAGES
     ret
 
 ; A = file index (1..99). Out: A = display line.
@@ -1340,11 +1359,7 @@ QueueLineForIndex:
 
 ; A = display line. Out: A = screen row, or Cy=1 when off the current page.
 QueueRowForLineVisible:
-    ld b, a
-    ld a, (queue_top_line)
-    ld c, a
-    ld a, b
-    sub c
+    call QueueLineOffsetFromTop
     ret c
     cp QUEUE_VISIBLE_FILES
     jr nc, .qrlv_hidden
@@ -1353,6 +1368,15 @@ QueueRowForLineVisible:
     ret
 .qrlv_hidden:
     scf
+    ret
+
+; A=display line. Out: A=line offset from current page, carry if before it.
+QueueLineOffsetFromTop:
+    ld b, a
+    ld a, (queue_top_line)
+    ld c, a
+    ld a, b
+    sub c
     ret
 
 ; Soft-update current file: text attrs only (keep minibar cells), move marker glyph.
@@ -1440,13 +1464,7 @@ QueueDrawActiveMarkerAtRow:
     ld e, QUEUE_MARKER_CELL
     call Display.findAddr
     ld b, 8
-.copy:
-    ld a, (hl)
-    ld (de), a
-    inc hl
-    inc d
-    djnz .copy
-    ret
+    jp QueueCopyMarkerBitmap
 
 ; A=row, E=ULA attribute column, C=attribute.
 QueueSetAttrCellAtRow:
@@ -1471,6 +1489,7 @@ QueueDrawResultMarkerAtRow:
     call Display.findAddr
     ld hl, queue_result_marker_bitmap
     ld b, 8
+QueueCopyMarkerBitmap:
 .copy:
     ld a, (hl)
     ld (de), a
@@ -1526,11 +1545,7 @@ QueueEnsureCurrentPage:
 ; with its first file. Avoid clearing row 16 twice when real content occupies it.
 QueueClearPagePaddingRow:
     ld a, (queue_total_lines)
-    ld b, a
-    ld a, (queue_top_line)
-    ld c, a
-    ld a, b
-    sub c
+    call QueueLineOffsetFromTop
     cp QUEUE_VISIBLE_FILES
     ret c
     ld a, (queue_last_row_drawn)
@@ -1545,11 +1560,7 @@ QueueClearUnusedPageRows:
     ld a, (queue_total_lines)
     or a
     ret z
-    ld b, a
-    ld a, (queue_top_line)
-    ld c, a
-    ld a, b
-    sub c                      ; lines left from the top of this page
+    call QueueLineOffsetFromTop ; lines left from the top of this page
     ret c
     cp QUEUE_VISIBLE_FILES
     ret nc                     ; page full
@@ -1983,16 +1994,7 @@ QueueDrawManifestPage:
 ; Return the first variable-length BRXQ record for queue_top_line's page.
 QueueLoadPagePointer:
     ld a, (queue_top_line)
-    ld c, 0
-.page:
-    cp QUEUE_VISIBLE_FILES
-    jr c, .index
-    sub QUEUE_VISIBLE_FILES
-    inc c
-    jr .page
-.index:
-    ld a, c
-    cp QUEUE_MAX_PAGES
+    call QueuePageIndex
     jr nc, .fallback
     add a, a
     ld e, a
@@ -2092,9 +2094,13 @@ QueueDrawElidedName:
     ld b, a                     ; B = chars kept after the '~'
     ld a, c
     sub b                       ; bytes to drop from the head
-    ld e, a
-    ld d, 0
-    add hl, de
+    IFDEF NEXT_UART
+        add hl, a
+    ELSE
+        ld e, a
+        ld d, 0
+        add hl, de
+    ENDIF
     push hl
 .qden_sep:
     ld a, (hl)
@@ -2237,8 +2243,7 @@ QueueAttrForEntry:
     or a
     jr z, .white
     cp b
-    jr z, .current
-    jr .white
+    jr nz, .white
 .current:
     ld a, #46
     ret
@@ -2248,11 +2253,7 @@ QueueAttrForEntry:
 
 QueueRowForIndex:
     call QueueLineForIndex
-    ld b, a
-    ld a, (queue_top_line)
-    ld c, a
-    ld a, b
-    sub c
+    call QueueLineOffsetFromTop
     jr c, .clamp_lo
     cp QUEUE_VISIBLE_FILES
     jr nc, .clamp_hi
@@ -2602,14 +2603,14 @@ font64_packed:
     db #66,#68,#06,#66,#62,#06,#88,#82,#06,#26,#66,#06,#64,#17,#08,#12
     ; Private UI glyph: code 127 = lower-left corner.
     db #58,#42,#52,#24,#78,#99,#90,#00,#66,#00,#36,#00,#00,#55,#58,#00
-msg_listening_on: db "IP:", 0
+    ; Disk usage boxes: full, 3/4, 1/2, 1/4, empty; filled bottom-up.
+    db #88,#88,#88,#86,#88,#88,#86,#68,#88,#86,#66,#88,#86,#66,#68
 msg_destination: db "  > ", 0
 ; Intentional adjacency: the continuation status renders "CRC fail - next...".
 msg_status_crc_cont: db "CRC fail - next"
 msg_ellipsis: db "...", 0
-msg_credit: db "(c) M.I. MONGE 2026", 0
 msg_queue_header:
-    db "NO    NAME                      PROGRESS            SIZE    CRC", 0
+    db "No.   NAME                      PROGRESS            SIZE    CRC", 0
 msg_footer_files: db "FILES ", 0
 msg_files_unknown: db "--/--", 0
 msg_completion_files = msg_footer_files
@@ -2624,7 +2625,7 @@ msg_999_plus: db "999+", 0
 msg_footer_size = msg_completion_size
 msg_speed_label: db "VEL ", 0
 msg_speed_unit = msg_completion_speed_unit + 1
-msg_speed_unknown: db "--", 0
+msg_speed_unknown = msg_files_unknown + 3
 msg_speed_subone: db "<1", 0
 msg_eta_unknown: db "--:--:--", 0
 msg_eta_label: db "ETA ", 0

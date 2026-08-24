@@ -72,7 +72,6 @@ open_ok:
     ld de, PAYLOAD_HEADER_LEN
     or a
     sbc hl, de
-    jp c, size_error
     ld a, h
     or l
     jr z, read_done

@@ -10,9 +10,23 @@ ESX_GETCD = #A8             ; Obtener directorio actual
 ESX_CHDIR = #A9
 ESX_MKDIR = #AA
 ESX_RENAME = #B0
+ESX_DOSVERSION = #88
+ESX_DRIVEINFO = #8A
+ESX_P3DOS = #94
+IDE_CAPACITY = #01B4
+ZESARUX_ESXDOS_VERSION = #0850
 
 FMODE_READ = #01
 FMODE_CREATE = #0E
+
+; Internal classifications never overlap the documented esxDOS ERR_NR values.
+; Keep raw firmware failures untouched so callers can treat them as fatal.
+ESXDOS_INTERNAL_PROTECTED      = #E0
+ESXDOS_INTERNAL_BAD_PATH       = #E1
+ESXDOS_INTERNAL_LEAF_MISMATCH  = #E2
+ESXDOS_INTERNAL_DISK_QUERY     = #E3
+ESXDOS_INTERNAL_CWD_FAILURE    = #E4
+ESXDOS_DISK_FULL               = 1
     IFDEF NEXT_UART
 BIN_PATH_DRIVE = '$'
     ELSE
@@ -31,7 +45,14 @@ BIN_PATH_DRIVE = '*'
 ; ====================================================================
 checkProtectedDir:
     call getCurrentDir
-    ret c                       ; Sin CWD fiable, no escribir
+    jr nc, .cwd_ok
+    ; Preserve the fatal distinction: a firmware CWD failure is not a
+    ; protected destination and must not enter the soft per-file ER path.
+    ld a, ESXDOS_INTERNAL_CWD_FAILURE
+    scf
+    ret
+.cwd_ok:
+    ret
 
 ; Validate the cached CWD plus open_path as one effective destination.
 ; QueueLoadManifest calls this entry after one successful getCurrentDir.
@@ -146,6 +167,7 @@ checkProtectedPath:
     ret
     
 .is_protected:
+    ld a, ESXDOS_INTERNAL_PROTECTED
     scf                         ; Carry = 1 (Protegido)
     ret
 
@@ -274,7 +296,10 @@ getCurrentDir:
 ; matters and no per-file CHDIR runs while the client streams payload.
 ; ====================================================================
 PATH_MAX = MAX_REL_PATH         ; must match client MAX_REL_PATH_LEN
-path_buf: ds PATH_MAX + 1       ; ASCIIZ CWD-relative path
+; ASCIIZ CWD-relative path. No image copy is needed: buildPathBuf rewrites and
+; NUL-terminates it before every read, and PrecreateManifestDirs zeroes byte 0
+; before the samePathParent scan. dot.asm guards the extent against dir_buffer.
+path_buf = #7D80                ; 128 bytes — uninit RAM
     IFNDEF NEXT_UART
 path_component_state: db 0       ; Classic: base length before the dot, or 0
     ENDIF
@@ -353,7 +378,7 @@ buildPathBuf:
     or a
     ret
 .bp_bad:
-    ld a, 3
+    ld a, ESXDOS_INTERNAL_BAD_PATH
     scf
     ret
 
@@ -625,9 +650,9 @@ prepareFileHL:
     call checkProtectedDir
 prepareFileProtectedResult:
     jr nc, .dir_ok
-    
-    ; Directorio protegido - retornar código 2, sin mensaje
-    ld a, 2
+    cp ESXDOS_INTERNAL_PROTECTED
+    ret nz                      ; CWD/firmware failure remains fatal.
+    ld a, ESXDOS_INTERNAL_PROTECTED
     scf
     ret
     
@@ -720,7 +745,8 @@ closeOnly:
 ;; ====================================================================
 ; Comprobación de espacio en disco
 ; Input: A = drive, DEHL = bytes required. F_GETFREE returns 512-byte blocks in BCDE.
-; Output: A=0 enough space; A=1 insufficient space; A=2 query failed.
+; Output: A=0 enough space; A=ESXDOS_DISK_FULL insufficient space;
+; A=ESXDOS_INTERNAL_DISK_QUERY query failed.
 ; ====================================================================
 checkDiskSpace:
     push af
@@ -746,6 +772,27 @@ checkDiskSpace:
     ESX ESX_GETFREE
     jr c, .check_failed
 
+    ; Cache every preflight result so the banner reflects space consumed by
+    ; completed operations without another standalone FAT scan.
+    ld a, b
+    cp #7F
+    jr nz, .cache_free
+    ld a, c
+    cp #FF
+    jr nz, .cache_free
+    ld a, d
+    cp #FF
+    jr nz, .cache_free
+    ld a, e
+    cp #FF
+    jr z, .free_ready
+.cache_free:
+    ld (disk_free), de
+    ld (disk_free + 2), bc
+    ld a, 1
+    ld (disk_have_free), a
+.free_ready:
+
     pop hl              ; required high word
     ld a, b
     cp h
@@ -760,8 +807,6 @@ checkDiskSpace:
     jr nz, .cmp_lo_done
     ld a, e
     cp l
-    jr c, .disk_full
-    jr .space_ok
 
 .cmp_lo_done:
     jr c, .disk_full
@@ -778,7 +823,7 @@ checkDiskSpace:
 .check_failed:
     pop de
     pop hl
-    ld a, 2
+    ld a, ESXDOS_INTERNAL_DISK_QUERY
     ret
 
 .disk_full:
@@ -951,7 +996,228 @@ deleteUpdateTemp:
     call unlink_path
     ret
 
-msg_upd_ren: db "Rollback - reset", 0
+msg_upd_ren: db "Reload fail - reset", 0
 
+; ====================================================================
+; Banner metadata. Classic uses M_DRIVEINFO for capacity and F_GETFREE for the
+; immediate usage bar; Next uses F_GETFREE plus +3DOS IDE_CAPACITY.
+; ====================================================================
+
+; M_DOSVERSION. Cy=1 on esxDOS <= 0.8.6 (broken hook). Cy=0 otherwise:
+; NextZXOS returns B='N', C='X', D=major, E=BCD minor (e.g. $0207).
+; esxDOS 0.8.7+ returns HL as packed BCD nibbles
+; (0.8.9 revision 0 -> $0890).
+queryDosVersion:
+    IFNDEF NEXT_UART
+    ld a, (disk_virtual)
+    or a
+    jr z, .real
+    ld hl, ZESARUX_ESXDOS_VERSION ; launcher's default esxmmc085.rom
+    or a
+    ret
+.real:
+    ld hl, (disk_total)
+    ld a, h
+    or l
+    ld hl, (disk_total + 2)
+    or h
+    or l
+    scf
+    ret z                        ; call #88 only after a real drive response
+    ENDIF
+    xor a
+    ESX ESX_DOSVERSION
+    ret
+
+; Fill disk_total and/or disk_free. Cy=1 if neither could be read.
+; Keep interrupts enabled: NextZXOS SD I/O can fail or hang while DI.
+queryDiskUsage:
+    xor a
+    ld (disk_have_free), a
+    ld (disk_virtual), a
+    ld hl, 0
+    ld (disk_total), hl
+    ld (disk_total + 2), hl
+    ld (disk_free), hl
+    ld (disk_free + 2), hl
+    IFDEF NEXT_UART
+    call refreshDiskFree
+    xor a
+    call queryDiskCapacity
+    jr nc, .ok
+    ld a, 1
+    call queryDiskCapacity
+    ELSE
+    ld hl, path_buf
+    push hl : pop ix             ; external esxDOS calls take pointers in IX
+    ESX ESX_DRIVEINFO
+    jr c, .ok
+    or a
+    jr z, .ok
+    ld hl, (path_buf + 3)
+    ld de, (path_buf + 5)
+    ld a, h
+    and l
+    and d
+    and e
+    inc a
+    jr nz, .store_total
+    ld a, 1                     ; ZEsarUX reports an all-ones virtual card
+    ld (disk_virtual), a
+    jr .ok
+.store_total:
+    ld (disk_total), hl
+    ld (disk_total + 2), de
+    call refreshDiskFree
+    ENDIF
+.ok:
+    ld a, (disk_virtual)
+    or a
+    ret nz
+    ld a, (disk_have_free)
+    or a
+    ret nz
+    ld hl, (disk_total)
+    ld a, h
+    or l
+    ld hl, (disk_total + 2)
+    or h
+    or l
+    scf
+    ret z
+    or a
+    ret
+
+refreshDiskFree:
+    ld a, '*'
+    ESX ESX_GETFREE
+    ret c
+    ; ZEsarUX esxDOS handler returns BCDE=$7FFFFFFF ("ample space").
+    ld a, b
+    cp #7F
+    jr nz, .store_free
+    ld a, c
+    cp #FF
+    jr nz, .store_free
+    ld a, d
+    cp #FF
+    jr nz, .store_free
+    ld a, e
+    cp #FF
+    jr nz, .store_free
+    ld a, 1
+    ld (disk_virtual), a
+    ret
+.store_free:
+    ld (disk_free), de
+    ld (disk_free + 2), bc
+    ld a, 1
+    ld (disk_have_free), a
+    or a
+    ret
+
+    IFDEF NEXT_UART
+; A=unit 0/1. +3DOS IDE_CAPACITY via M_P3DOS: C'=unit, DEHL=512-byte
+; sectors, Fc=1 success (opposite polarity to esxDOS). M_P3DOS owns the
+; temporary RAM7 stack for C=7.
+queryDiskCapacity:
+    exx
+    ld b, 0
+    ld c, a
+    exx
+    ld de, IDE_CAPACITY
+    ld c, 7
+    ESX ESX_P3DOS
+    ccf
+    ret c
+    ld a, h
+    or l
+    or d
+    or e
+    scf
+    ret z
+    ld (disk_total), hl
+    ld (disk_total + 2), de
+    or a
+    ret
+    ENDIF
+
+; A=available quarter-segments on entry; occupied quarter-segments on return.
+; Cy=1 when total/free are unknown.
+usedDiskQuarters:
+    push af
+    ld a, (disk_have_free)
+    or a
+    jr z, .unknown
+    ; Pick the highest useful 16-bit window from both sector counts, then keep
+    ; total below 1024 so free*52 fits without u32 maths.
+    ld a, (disk_total + 3)
+    or a
+    jr z, .middle
+    ld bc, (disk_total + 2)
+    ld hl, (disk_free + 2)
+    jr .normalize
+.middle:
+    ld a, (disk_total + 2)
+    or a
+    jr z, .low
+    ld bc, (disk_total + 1)
+    ld hl, (disk_free + 1)
+    jr .normalize
+.low:
+    ld bc, (disk_total)
+    ld hl, (disk_free)
+.normalize:
+    ld a, b
+    and #FC
+    jr nz, .shift
+.ready:
+    ld a, b
+    or c
+    jr z, .zero
+    or a
+    sbc hl, bc
+    jr nc, .zero
+    add hl, bc
+.multiply:
+    pop af
+    push af
+    push bc
+    ld c, a
+    ld de, hl
+    ld hl, 0
+    ld b, 6                     ; maximum is 52 quarter-segments
+.mul:
+    srl c
+    jr nc, .mul_next
+    add hl, de
+.mul_next:
+    sla e
+    rl d
+    djnz .mul
+    pop bc
+    call Wifi.Div16
+    pop af
+    sub l                       ; ceil((total-free)*quarters/total)
+    ret
+.shift:
+    srl b
+    rr c
+    srl h
+    rr l
+    jr .normalize
+.zero:
+    pop af
+    xor a
+    ret
+.unknown:
+    pop af
+    scf
+    ret
+
+disk_have_free: db 0
+disk_virtual: db 0
+disk_free:  dw 0, 0
+disk_total: dw 0, 0
 
     endmodule

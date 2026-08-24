@@ -9,6 +9,8 @@
 ; Color attribute constants for banner
 ATTR_BANNER_TOP  = 01000111b  ; White on black, BRIGHT (top)
 ATTR_BANNER_BOT  = 00000111b  ; White on black, no BRIGHT (bottom)
+ATTR_BANNER_META_TOP = 01000111b  ; White on black, BRIGHT (platform)
+ATTR_BANNER_META_BOT = 00000111b  ; White on black (copyright)
 
 ; Current ink attribute for character rendering
 ; Updated by INK control codes in putStr
@@ -258,7 +260,7 @@ decompressChar:
     ld c, a
     ld hl, font_lut
     ld a, c
-    rrca : rrca : rrca : rrca
+    highNibbleA
     and #0F
     add a, l : ld l, a
     ld a, (hl)
@@ -293,8 +295,12 @@ decompressChar:
     inc hl
     push hl
     ld hl, glyph_buf
-    ld d, 0 : ld e, a
-    add hl, de
+    IFDEF NEXT_UART
+        add hl, a
+    ELSE
+        ld d, 0 : ld e, a
+        add hl, de
+    ENDIF
     ld (hl), b
     pop hl
     jr .excScan
@@ -474,19 +480,6 @@ clrscr:
     ld hl, 0
     ld (coords), hl
     ret
-
-; ============================================
-; stretchRows01 - Stretch row 0 to double-height across rows 0-1
-; Must be called AFTER rendering text/graphics in row 0
-; Each scanline is duplicated: top 4 -> row 0, bottom 4 -> row 1
-; ============================================
-stretchRows01:
-    ld hl, #4700        ; src: row0 scanline 7
-    ld de, #4720        ; dst: row1 scanline 7
-    call stretchFour
-    ld hl, #4300        ; src: row0 scanline 3
-    ld de, #4700        ; dst: row0 scanline 7
-    jr stretchFour
 
 ; stretchFour disables interrupts internally — safe from any caller
 stretchFour:

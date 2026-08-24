@@ -1,6 +1,8 @@
 # BridgeZX
 
-<img src="assets/branding/bridgezx-logo.png" alt="" width="360">
+<p align="center">
+  <img src="assets/branding/bridgezx-logo.png" alt="BridgeZX" width="640">
+</p>
 
 BridgeZX copies files over Wi-Fi from a computer onto the SD card of a
 ZX Spectrum or a Spectrum Next. A small server runs on the Spectrum;
@@ -11,6 +13,27 @@ command-line client.
 
 This page is the user guide. The last chapters are for people who want
 to build BridgeZX or change how it works.
+
+### New in 1.1.2
+
+- Transfer results cannot be shifted by stray UART data: file errors take
+  precedence and binary ACK is accepted only as an exact one-byte reply.
+- Long multi-batch sends survive unrelated connections, incomplete foreign
+  headers, malformed cancellation packets and socket closures that do not
+  belong to the active operation.
+- Cancellation and self-update are safer across Windows, Linux and macOS:
+  workers retain socket ownership, archive extraction is bounded and
+  cancellable, and target-mismatched server images are rejected.
+- Spectrum Next now recovers the ESP after a soft reset from another TAP, the
+  servers do less duplicate manifest work, and their payloads retain more room
+  below the loader boundary.
+- SD capacity and usage are now reported and refreshed safely. The desktop and
+  Spectrum banners have also been updated. BRXQ v3 `q3` and the 1.1 loaders are
+  unchanged.
+- Classic and Next now share the visible **BridgeZX** name. The server identifies
+  the machine separately and shows its esxDOS or NEXTOS version. Commands and
+  binaries remain unchanged: `BRZX`/`BRZX.BIN` for Classic and
+  `BRZXN`/`BRZXN.BIN` for Next.
 
 ## Contents
 
@@ -102,10 +125,11 @@ updates normally replace only the `.BIN`.
 
 | Classic ZX | Spectrum Next |
 |---|---|
-| ![Classic server waiting for files](assets/screenshots/release-1.1/classic/00-server-ready-waiting-for-files.jpg) | ![Next server waiting for files](assets/screenshots/release-1.1/next/00-server-ready-waiting-for-files.jpg) |
+| ![Classic server waiting for files](assets/screenshots/release-1.1.2/classic/server-ready-sd-banner.png) | ![Next server waiting for files](assets/screenshots/release-1.1.2/next/server-ready-sd-banner.png) |
 
-*Idle screen. The header shows the IP and port you will type on the
-computer. Classic identifies itself as BridgeZX; Next as BridgeNext.*
+*Idle screen. The header shows the IP and port you will type on the computer.
+The information band identifies Classic or Next, its DOS version, and the SD
+capacity and current usage.*
 
 ## 4. Use the desktop client
 
@@ -120,39 +144,10 @@ Folders are created on the SD card as they appear in the queue. Classic
 shortens every piece of the path to 8.3. Next keeps the long ASCII
 spelling after unsupported characters have been adapted.
 
-The two screens below are the same queue.
-
-| Classic ZX | Spectrum Next |
-|---|---|
-| ![Classic: long names stored as 8.3 aliases](assets/screenshots/release-1.1/classic/longnames-01-long-names-and-directories.jpg) | ![Next: the same queue with long names](assets/screenshots/release-1.1/next/longnames-01-long-names-and-directories.jpg) |
-
-*`Rainbow Islands.tap` becomes `RAINBOW_.TAP` on Classic and stays
-`Rainbow Islands.tap` on Next. Folder titles follow the same rule.*
-
-Next can show a deeper tree without flattening the names:
-
-<img src="assets/screenshots/release-1.1/next/longnames-02-deep-named-tree-in-progress.jpg" alt="Next: a deep folder tree with long names" width="512">
-
-*Next. `Utilities and Tools / File Manager.dot`, then
-`Documentation / NextZXOS Manual.txt`.*
-
-Classic, with the same kind of tree, shows the shortened names and the
-directory they sit in. Punctuation in the original names is folded into
-those 8.3 aliases:
-
-| Classic, mid-transfer | Classic, later in the same send |
-|---|---|
-| ![Classic receiving a deep branch](assets/screenshots/release-1.1/classic/multidir-01-deep-branch-receiving.jpg) | ![Classic receiving names with punctuation](assets/screenshots/release-1.1/classic/multidir-02-punctuation-names-progress.jpg) |
-
-When that send finishes, both machines show one summary — file count,
-directories created, errors, size, time, average speed:
-
-| Classic ZX | Spectrum Next |
-|---|---|
-| ![Classic transfer completed](assets/screenshots/release-1.1/classic/multidir-03-transfer-completed.jpg) | ![Next transfer completed](assets/screenshots/release-1.1/next/multidir-01-transfer-completed.jpg) |
-
-*Twelve files, fifteen directories, no errors. Classic reports 8.3
-names (`12_LAST.BIN`); Next reports the original (`12 last file.bin`).*
+For example, `Rainbow Islands.tap` becomes `RAINBOW_.TAP` on Classic and
+stays `Rainbow Islands.tap` on Next. Folder titles follow the same rule.
+Next can retain a deep long-name tree; Classic shows deterministic shortened
+names and folds punctuation into the corresponding 8.3 aliases.
 
 ## 6. Sending many files
 
@@ -164,45 +159,21 @@ not a second transfer.
 
 | Classic ZX | Spectrum Next |
 |---|---|
-| ![Classic: file 35 of 101](assets/screenshots/release-1.1/classic/bulk-01-receiving-over-100-file-queue.jpg) | ![Next: file 35 of 101](assets/screenshots/release-1.1/next/bulk-01-receiving-over-100-file-queue.jpg) |
+| ![Classic receiving a multi-batch queue](assets/screenshots/release-1.1.2/classic/server-transfer-in-progress.png) | ![Next receiving a multi-batch queue](assets/screenshots/release-1.1.2/next/server-transfer-in-progress.png) |
 
-*101 files, one counter. The current window is files 31–35 of 101.*
+*Both servers keep one operation-wide counter, total and ETA across manifest
+batches.*
 
-| Classic ZX | Spectrum Next |
-|---|---|
-| ![Classic: file 98 of 101](assets/screenshots/release-1.1/classic/bulk-02-first-batch-of-99-almost-done.jpg) | ![Next: file 98 of 101](assets/screenshots/release-1.1/next/bulk-02-first-batch-of-99-almost-done.jpg) |
+![Classic transfer completed](assets/screenshots/release-1.1.2/classic/server-transfer-completed.png)
 
-*Almost at the join: 98 of 101.*
-
-| Classic ZX | Spectrum Next |
-|---|---|
-| ![Classic preparing the next batch](assets/screenshots/release-1.1/classic/bulk-03-preparing-next-batch.jpg) | ![Next preparing the next batch](assets/screenshots/release-1.1/next/bulk-03-preparing-next-batch.jpg) |
-
-*The first 99 files are in. The server is opening the rest.*
-
-| Classic ZX | Spectrum Next |
-|---|---|
-| ![Classic: 101 files completed](assets/screenshots/release-1.1/classic/bulk-04-over-100-files-transfer-completed.jpg) | ![Next: 101 files completed](assets/screenshots/release-1.1/next/bulk-04-over-100-files-transfer-completed.jpg) |
-
-*Done. File 101 is part of the same summary as file 1.*
+*A completed Classic operation keeps its combined file, directory, error,
+size, time and average-speed summary.*
 
 ## 7. Speed and remaining time
 
 `VEL` is the current speed. `ETA` is the time left for **everything
 still in the queue**, not for the file under the cursor. The bar at the
 bottom is the current file.
-
-| Classic ZX | Spectrum Next |
-|---|---|
-| ![Classic: progress bar, speed and ETA](assets/screenshots/release-1.1/classic/eta-01-file-progress-bar-and-speed.jpg) | ![Next: progress bar, speed and ETA](assets/screenshots/release-1.1/next/eta-01-file-progress-bar-and-speed.jpg) |
-
-*Three large files. Classic at about 6 KB/s, Next at about 19 KB/s.
-The ETA is for the three of them.*
-
-<img src="assets/screenshots/release-1.1/next/eta-02-operation-wide-eta.jpg" alt="Next: ETA for the whole send" width="512">
-
-*Next, later in the same kind of send. File 2 of 3 is arriving; `ETA`
-is the remainder of the whole queue.*
 
 The numbers you see depend on the UART, the ESP firmware, the Wi-Fi
 and the SD card. They are a live reading, not a promise.
@@ -212,13 +183,6 @@ and the SD card. They are a live reading, not a promise.
 Each file is checked after it is written. A bad file is marked `FAIL`
 and removed from the SD card. The rest of the queue continues. The
 final summary includes the error count.
-
-| Classic ZX | Spectrum Next |
-|---|---|
-| ![Classic: one file failed, queue continues](assets/screenshots/release-1.1/classic/crc-01-rejected-file-queue-continues.jpg) | ![Next: one file failed, queue continues](assets/screenshots/release-1.1/next/crc-01-rejected-file-queue-continues.jpg) |
-
-*`LOADING.SCR` / `loading.scr` failed. The next file is already being
-received.*
 
 If you cancel from the computer, or the network drops, the client
 reports that. It does not treat a half-finished send as a success.
@@ -235,12 +199,11 @@ can go back if the new one does not come up. Copy both files manually
 on the first installation, when moving from 1.0 to 1.1, and whenever
 the release notes say that the loader changed.
 
-| Classic ZX | Spectrum Next |
-|---|---|
-| ![Classic receiving a new server](assets/screenshots/release-1.1/classic/update-01-receiving-new-server-payload.jpg) | ![Next receiving a new server](assets/screenshots/release-1.1/next/update-01-receiving-new-server-payload.jpg) |
-
-*`UPDATING SERVER...` — the new `.BIN` is arriving over the same
-Wi-Fi link used for ordinary files.*
+BRXQ v3 checks the update target and payload integrity, but it does not
+authenticate the sender. Run the Spectrum server only on a trusted LAN.
+Real sender authentication requires a future protocol revision and secure
+key provisioning; a shared static token would not provide a useful security
+boundary.
 
 ## 10. Port and destination folder
 
@@ -367,7 +330,6 @@ image can be undone. The loader is not replaced this way.
 | `client/bridgezx/gui/` | Qt window |
 | `server/` | Z80 loader and payload (Classic by default) |
 | `server/build/next/` | Next payload produced by `make -C server next-poc` |
-| `tools/` | Capture helpers used to take the screenshots above |
 | `client/tests/`, `server/tests/` | Unit tests and source guards |
 
 Automated tests do not replace a run on real Spectrum hardware.

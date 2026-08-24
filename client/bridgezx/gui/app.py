@@ -12,12 +12,16 @@ from os.path import basename
 from pathlib import Path
 
 from PySide6.QtCore import (
+    QEasingCurve,
     QEvent,
     QModelIndex,
+    QPropertyAnimation,
+    Property,
     Qt,
     QThread,
     Signal,
     QObject,
+    QRect,
     QRectF,
     QSize,
     QLocale,
@@ -60,7 +64,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .mosaic import paint_mosaic_banner
+from .mosaic import CLASSIC_STRIP_SOURCE_RIGHT, paint_mosaic_banner
 
 from .. import __version__
 from .. import constants as C
@@ -89,7 +93,7 @@ from ..transfer import (
     ProbeResult,
     ProbeStatus,
     TransferResult,
-    _abort_socket,
+    _request_socket_shutdown,
     build_remote_path_map,
     group_by_remote_dir,
     natural_name_key,
@@ -241,6 +245,156 @@ class SafeDirectoryDialog(QFileDialog):
         return super().eventFilter(watched, event)
 
 
+# Windows 10 20H1+ / 11 DWM caption attributes (winuser/dwmapi).
+_DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19
+_DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+_DWMWA_BORDER_COLOR = 34
+_DWMWA_CAPTION_COLOR = 35
+_DWMWA_TEXT_COLOR = 36
+
+
+def _colorref(hex_color: str) -> int:
+    """Pack #RRGGBB into a Win32 COLORREF (0x00BBGGRR)."""
+    digits = hex_color.removeprefix("#")
+    red = int(digits[0:2], 16)
+    green = int(digits[2:4], 16)
+    blue = int(digits[4:6], 16)
+    return red | (green << 8) | (blue << 16)
+
+
+def _dwm_set_window_attribute(hwnd: int, attribute: int, value: int) -> bool:
+    """Set one DWM window attribute. False if the OS rejects it."""
+    try:
+        import ctypes
+
+        dwmapi = ctypes.WinDLL("dwmapi")
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.HRESULT
+        data = ctypes.c_uint32(value)
+        result = dwmapi.DwmSetWindowAttribute(
+            hwnd,
+            attribute,
+            ctypes.byref(data),
+            ctypes.sizeof(data),
+        )
+    except (AttributeError, OSError, ValueError, TypeError):
+        return False
+    return result == 0
+
+
+def _apply_windows_dark_title_bar(hwnd: int) -> None:
+    # Prefer the current immersive-dark attribute; fall back to the 19
+    # value used before Windows 10 20H1. Caption/text/border colours
+    # exist only on Windows 11 and are ignored elsewhere.
+    if not _dwm_set_window_attribute(hwnd, _DWMWA_USE_IMMERSIVE_DARK_MODE, 1):
+        _dwm_set_window_attribute(hwnd, _DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, 1)
+    _dwm_set_window_attribute(hwnd, _DWMWA_CAPTION_COLOR, _colorref(BG))
+    _dwm_set_window_attribute(hwnd, _DWMWA_TEXT_COLOR, _colorref(TEXT))
+    _dwm_set_window_attribute(hwnd, _DWMWA_BORDER_COLOR, _colorref(BG))
+
+
+def _x11_set_gtk_theme_variant(xid: int) -> bool:
+    """Ask GTK-aware window managers for a dark frame via X11."""
+    try:
+        import ctypes
+
+        xlib = ctypes.cdll.LoadLibrary("libX11.so.6")
+    except OSError:
+        return False
+    xlib.XOpenDisplay.restype = ctypes.c_void_p
+    xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    xlib.XInternAtom.restype = ctypes.c_ulong
+    xlib.XInternAtom.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_int,
+    ]
+    xlib.XChangeProperty.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+    ]
+    display = xlib.XOpenDisplay(None)
+    if not display:
+        return False
+    try:
+        variant = xlib.XInternAtom(display, b"_GTK_THEME_VARIANT", 0)
+        utf8 = xlib.XInternAtom(display, b"UTF8_STRING", 0)
+        xlib.XChangeProperty(
+            display,
+            xid,
+            variant,
+            utf8,
+            8,
+            0,
+            b"dark",
+            4,
+        )
+        xlib.XFlush(display)
+    except OSError:
+        return False
+    finally:
+        xlib.XCloseDisplay(display)
+    return True
+
+
+def _apply_linux_dark_title_bar(xid: int) -> None:
+    app = QApplication.instance()
+    if app is None or app.platformName() != "xcb":
+        return
+    _x11_set_gtk_theme_variant(xid)
+
+
+def apply_dark_title_bar(widget: QWidget) -> None:
+    """Paint native window chrome dark to match the Fusion palette.
+
+    macOS already follows QStyleHints.colorScheme. Windows needs DWM
+    immersive dark mode (and Win11 caption colours). Linux window
+    managers that honour `_GTK_THEME_VARIANT` can follow; Wayland
+    server-side decorations stay compositor-owned.
+    """
+    if widget is None or not widget.isWindow():
+        return
+    try:
+        handle = int(widget.winId())
+    except RuntimeError:
+        return
+    if handle == 0:
+        return
+    if sys.platform == "win32":
+        _apply_windows_dark_title_bar(handle)
+    elif sys.platform.startswith("linux"):
+        _apply_linux_dark_title_bar(handle)
+
+
+class _DarkTitleBarFilter(QObject):
+    """Re-apply dark chrome when a top-level window gets a native handle."""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # type: ignore[override]
+        if event.type() in (QEvent.Type.Show, QEvent.Type.WinIdChange):
+            if isinstance(watched, QWidget) and watched.isWindow():
+                apply_dark_title_bar(watched)
+        return False
+
+
+def _install_dark_title_bars(app: QApplication) -> None:
+    if sys.platform == "darwin":
+        return
+    if any(isinstance(child, _DarkTitleBarFilter) for child in app.children()):
+        return
+    app.installEventFilter(_DarkTitleBarFilter(app))
+
+
 def apply_dark_palette(app: QApplication) -> None:
     style_hints = app.styleHints()
     if hasattr(style_hints, "setColorScheme"):
@@ -265,6 +419,7 @@ def apply_dark_palette(app: QApplication) -> None:
     pal.setColor(QPalette.PlaceholderText, dim)
     app.setPalette(pal)
     app.setStyle("Fusion")
+    _install_dark_title_bars(app)
 
 
 def _fmt_bytes(n: int) -> str:
@@ -413,12 +568,14 @@ class TransferWorker(QObject):
         self.remote_names = remote_names
         self.target = target
         self._cancel = False
-        self._active_sock: list = []  # live socket for hard cancel
+        self._active_sock: list = []
 
     def cancel(self) -> None:
+        # Cancellation is requested by the GUI thread.  The worker owns the
+        # socket and closes it in send_queue's worker-thread cleanup path.
         self._cancel = True
         for sock in list(self._active_sock):
-            _abort_socket(sock)
+            _request_socket_shutdown(sock)
 
     def run(self) -> None:
         try:
@@ -476,9 +633,11 @@ class UpdateWorker(QObject):
         self._active_sock: list = []
 
     def cancel(self) -> None:
+        # Request socket shutdown from the GUI thread; only the worker thread
+        # owns final socket close while apply_update is using it.
         self._cancel = True
         for sock in list(self._active_sock):
-            _abort_socket(sock)
+            _request_socket_shutdown(sock)
 
     def run(self) -> None:
         try:
@@ -743,6 +902,14 @@ class MosaicHeader(QWidget):
     """Full-width Spectrum mosaic banner that opens the About dialog."""
 
     clicked = Signal()
+    _HARDWARE_ASSETS = {
+        "classic": "banner_classic.png",
+        "next": "banner_next.png",
+    }
+    _TARGET_NAMES = {
+        "classic": "BridgeZX — ZX Spectrum",
+        "next": "BridgeZX — ZX Spectrum Next",
+    }
 
     def __init__(
         self,
@@ -750,7 +917,9 @@ class MosaicHeader(QWidget):
         *,
         height: int = 70,
         title: str = "BridgeZX",
-        subtitle: str | None = "Universal Multifile Downloader for ZX Spectrum",
+        subtitle: str | None = (
+            "Universal Multifile Downloader\nfor Spectrum ZX / Next"
+        ),
         title_pt: int = 30 if sys.platform == "darwin" else 28,
         subtitle_pt: int = 12 if sys.platform == "darwin" else 9,
         clickable: bool = True,
@@ -761,34 +930,192 @@ class MosaicHeader(QWidget):
         self._title_pt = title_pt
         self._subtitle_pt = subtitle_pt
         self._clickable = clickable
+        self._target: str | None = None
+        self._visible_target: str | None = None
+        self._pending_target: str | None = None
+        self._hardware_opacity = 0.0
+        self._logo = QPixmap()
+        logo_path = _resource("banner_logo.png")
+        if logo_path is not None:
+            self._logo = QPixmap(str(logo_path))
+        self._hardware: dict[str, QPixmap] = {}
+        for key, name in self._HARDWARE_ASSETS.items():
+            path = _resource(name)
+            if path is None:
+                continue
+            pix = QPixmap(str(path))
+            if not pix.isNull():
+                self._hardware[key] = pix
         self.setFixedHeight(height)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFocusPolicy(Qt.NoFocus)
+        self.setAccessibleName(title)
         if clickable:
             self.setCursor(Qt.PointingHandCursor)
             self.setToolTip("About BridgeZX")
+        self._fade = QPropertyAnimation(self, b"hardwareOpacity", self)
+        self._fade.setDuration(280)
+        self._fade.finished.connect(self._on_hardware_fade_finished)
+
+    def target(self) -> str | None:
+        return self._target
+
+    def _get_hardware_opacity(self) -> float:
+        return self._hardware_opacity
+
+    def _set_hardware_opacity(self, value: float) -> None:
+        self._hardware_opacity = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    hardwareOpacity = Property(float, _get_hardware_opacity, _set_hardware_opacity)
+
+    def set_target(self, target: str | None) -> None:
+        wanted = target if target in self._hardware else None
+        if wanted == self._target:
+            return
+        self._target = wanted
+        self._pending_target = wanted
+        self.setAccessibleName(self._TARGET_NAMES.get(wanted, self._title))
+        self._run_hardware_fade()
+
+    def _run_hardware_fade(self) -> None:
+        dest = self._pending_target
+        showing = self._visible_target
+        opacity = self._hardware_opacity
+        self._fade.stop()
+        if dest == showing:
+            end = 1.0 if dest is not None else 0.0
+            if abs(opacity - end) < 0.02:
+                self._hardware_opacity = end
+                self.update()
+                return
+            self._fade.setEasingCurve(
+                QEasingCurve.Type.OutCubic if end > opacity else QEasingCurve.Type.InCubic
+            )
+            self._fade.setStartValue(opacity)
+            self._fade.setEndValue(end)
+            self._fade.start()
+            return
+        if showing is not None and opacity > 0.02:
+            self._fade.setEasingCurve(QEasingCurve.Type.InCubic)
+            self._fade.setStartValue(opacity)
+            self._fade.setEndValue(0.0)
+            self._fade.start()
+            return
+        self._visible_target = dest
+        self._hardware_opacity = 0.0
+        if dest is None:
+            self.update()
+            return
+        self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+        self._fade.start()
+
+    def _on_hardware_fade_finished(self) -> None:
+        if self._pending_target == self._visible_target:
+            return
+        if self._hardware_opacity > 0.02:
+            return
+        self._visible_target = self._pending_target
+        self._hardware_opacity = 0.0
+        if self._pending_target is None:
+            self.update()
+            return
+        self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+        self._fade.start()
 
     def paintEvent(self, event: QPaintEvent) -> None:  # type: ignore[override]
         del event
+        tall = self.height() >= 70
+        darwin = sys.platform == "darwin"
+        if tall:
+            title_x, title_y = 18, (6 if darwin else 0)
+            subtitle_x, subtitle_y = 22, (44 if darwin else 50)
+        else:
+            title_x, title_y = 12, 10
+            subtitle_x, subtitle_y = 22, 36
+        use_logo = not self._logo.isNull()
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.TextAntialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        hardware = (
+            self._hardware.get(self._visible_target)
+            if self._visible_target
+            else None
+        )
         paint_mosaic_banner(
             painter,
             self.rect(),
-            title=self._title,
-            subtitle=self._subtitle,
+            title="" if use_logo else self._title,
+            subtitle=(
+                None
+                if use_logo
+                else (
+                    " ".join(self._subtitle.splitlines())
+                    if self._subtitle
+                    else None
+                )
+            ),
             title_pt=self._title_pt,
             subtitle_pt=self._subtitle_pt,
-            title_x=18 if self.height() >= 70 else 12,
-            title_y=(6 if sys.platform == "darwin" else 0)
-            if self.height() >= 70
-            else 10,
-            subtitle_x=22,
-            subtitle_y=(44 if sys.platform == "darwin" else 50)
-            if self.height() >= 70
-            else 36,
+            title_x=title_x,
+            title_y=title_y,
+            subtitle_x=subtitle_x,
+            subtitle_y=subtitle_y,
             border_color=QColor(BORDER),
+            hardware=hardware,
+            device_pixel_ratio=self.devicePixelRatioF(),
+            hardware_opacity=self._hardware_opacity,
+            hardware_source_right=(
+                CLASSIC_STRIP_SOURCE_RIGHT
+                if self._visible_target == "classic"
+                else 1.0
+            ),
         )
+        if use_logo:
+            pad_x, pad_y = (16, 4) if tall else (10, 3)
+            logo_h = max(20, self.height() - pad_y * 2)
+            logo_w = max(
+                1, int(self._logo.width() * logo_h / max(1, self._logo.height()))
+            )
+            logo_y = (self.height() - logo_h) // 2
+            painter.drawPixmap(QRect(pad_x, logo_y, logo_w, logo_h), self._logo)
+            lines = (
+                [line for line in self._subtitle.splitlines() if line]
+                if self._subtitle
+                else []
+            )
+            if lines:
+                font = painter.font()
+                if sys.platform == "win32":
+                    font.setFamilies(
+                        [
+                            "Segoe UI Variable Text",
+                            "Segoe UI",
+                            "Helvetica Neue",
+                            "Arial",
+                        ]
+                    )
+                else:
+                    font.setFamily("Segoe UI, Helvetica Neue, Arial, sans-serif")
+                font.setBold(False)
+                font.setPointSize(9 if tall else 8)
+                painter.setFont(font)
+                painter.setPen(QColor(80, 228, 255))
+                metrics = painter.fontMetrics()
+                line_step = max(metrics.ascent() - 1, 10)
+                block_h = (
+                    metrics.ascent()
+                    + metrics.descent()
+                    + line_step * (len(lines) - 1)
+                )
+                text_x = pad_x + logo_w + 14
+                text_y = (self.height() - block_h) // 2 + metrics.ascent()
+                for index, line in enumerate(lines):
+                    painter.drawText(text_x, text_y + index * line_step, line)
         painter.end()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
@@ -1026,7 +1353,7 @@ class MainWindow(QMainWindow):
         self._update_server_state = "none"
         self._close_after_update = False
         self._completed_update_cleanups: list[CompletedUpdateCleanup] = []
-        self._server_target: str | None = None
+        self._server_target_value: str | None = None
         self._send_locked = False
         self._busy = False
         self._send_mode = True
@@ -1325,6 +1652,17 @@ class MainWindow(QMainWindow):
         self._update_send_enabled()
         self._update_queue_controls()
         self.ip.setFocus()
+
+    @property
+    def _server_target(self) -> str | None:
+        return getattr(self, "_server_target_value", None)
+
+    @_server_target.setter
+    def _server_target(self, value: str | None) -> None:
+        self._server_target_value = value
+        banner = getattr(self, "banner", None)
+        if banner is not None:
+            banner.set_target(value)
 
     # ------------------------------------------------------------------ drag on window
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
@@ -1791,32 +2129,34 @@ class MainWindow(QMainWindow):
 
     def _on_paths_planned(self, payload: object) -> None:
         self._import_progress_timer.stop()
+        self._importing = False
         if self._closing:
             self._cleanup_thread()
             return
-        if not self._cleanup_thread():
-            return
-        self._importing = False
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setStyleSheet(_progress_style(GREEN))
+        if not self._cleanup_thread():
+            self._update_send_enabled()
+            self._update_queue_controls()
+            return
         planned, skipped, sizes = payload  # type: ignore[misc]
         self._apply_planned_paths(planned, skipped, sizes)
 
     def _on_paths_failed(self, message: str) -> None:
         self._import_progress_timer.stop()
+        self._importing = False
         if self._closing:
             self._cleanup_thread()
             return
-        if not self._cleanup_thread():
-            return
-        self._importing = False
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setStyleSheet(_progress_style(GREEN))
         self.status.setText(f"Folder not added — {message}")
         self._update_send_enabled()
         self._update_queue_controls()
+        if not self._cleanup_thread():
+            return
         QMessageBox.warning(self, "Queue", message)
 
     def _apply_planned_paths(
@@ -2105,9 +2445,19 @@ class MainWindow(QMainWindow):
         worker.moveToThread(thread)
         thread.started.connect(run_slot)
         thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda thr=thread: self._on_thread_finished(thr))
         self._thread = thread
         self._worker = worker
         thread.start()
+
+    def _on_thread_finished(self, thread: QThread) -> None:
+        """Retire references after a worker really exits, including late exits."""
+        if self._thread is not thread:
+            return
+        self._thread = None
+        self._worker = None
+        self._xfer_worker = None
+        thread.deleteLater()
 
     def _probe(self, *, manual: bool = False) -> None:
         self._ip_probe_timer.stop()
@@ -3312,12 +3662,27 @@ class MainWindow(QMainWindow):
         self._close_if_requested()
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        active_worker = self._worker
+        worker_running = self._thread is not None and self._thread.isRunning()
+        if isinstance(active_worker, TransferWorker) and worker_running:
+            answer = update_message(
+                self,
+                "Cancel transfer and quit?",
+                "The current transfer has not finished. Closing BridgeZX will "
+                "cancel it. Files already confirmed remain on the SD card.",
+                title="BridgeZX",
+                icon=QMessageBox.Warning,
+                buttons=QMessageBox.Yes | QMessageBox.No,
+                default=QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                event.ignore()
+                return
         self._closing = True
         self._import_progress_timer.stop()
-        active_worker = self._worker
         cancel = getattr(active_worker, "cancel", None)
         if isinstance(active_worker, (UpdateWorker, ClientUpdateWorker)) and (
-            self._thread is not None and self._thread.isRunning()
+            worker_running
         ):
             self._close_after_update = True
             if callable(cancel):
@@ -3341,6 +3706,11 @@ class MainWindow(QMainWindow):
 
 
 def main() -> None:
+    if sys.platform.startswith("linux"):
+        import os
+
+        # Hint GTK-themed decorations and native GTK dialogs before QPA starts.
+        os.environ.setdefault("GTK_THEME", "Adwaita:dark")
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
@@ -3355,6 +3725,7 @@ def main() -> None:
     win = MainWindow()
     if not icon.isNull():
         win.setWindowIcon(icon)
+    apply_dark_title_bar(win)
     win.show()
     completed_update = acknowledge_client_update()
     protected = (completed_update,) if completed_update is not None else ()

@@ -5,14 +5,22 @@
 
 ## 1. Compatibility
 
-Normal transfers require `BRIDGEZX/2`, capability `q3`, matching target, and
-matching product version. BRXQ v2, `BRXQUEUEdd`, `dir1`, `BRIDGEZX/1`, bare
-`OK`, and manifestless normal files are incompatible. No mixed mode exists.
+Normal transfers require `BRIDGEZX/2`, capability `q3`, and a matching target.
+Desktop and Spectrum component versions are independently releasable; the wire
+capability, not version-string equality, is the compatibility boundary. BRXQ v2,
+`BRXQUEUEdd`, `dir1`, `BRIDGEZX/1`, bare `OK`, and manifestless normal files are
+incompatible. No mixed mode exists.
 
 The manifestless `BRZX` autoupdate control transfer is outside this protocol and
 never updates the loader. It is accepted only while no BRXQ operation is active.
 A manifest-backed file whose LAIN leaf is `BRZX` remains ordinary queue data;
 user-controlled data names never select a control path.
+
+`BRZX` is an exact, case-sensitive control name. Its target header, length and
+CRC provide compatibility and integrity, not authenticity. q3 therefore assumes
+that peers able to reach the ESP listener are trusted. Authenticating an already
+installed q3 server would require a separately versioned protocol plus prior
+secret/key provisioning; a clear-text token is not an authentication boundary.
 
 ## 2. LAIN envelope
 
@@ -106,6 +114,12 @@ aborts that operation. A foreign or unattributable manifest/file receives ER,
 releases only its local socket/parser state, and cannot renew or abort the
 active operation.
 
+Before enough bytes exist to attribute a newly accepted continuation, a partial
+LAIN header that times out or whose socket closes is treated as unattributable:
+only that socket/parser state is released and the absolute lease keeps running.
+Once a continuation is attributable to the active operation, malformed framing,
+timeout, closure or storage failure aborts it normally.
+
 ## 6. Connection lifecycle
 
 One TCP data connection transports one manifest and its files. After the last
@@ -139,9 +153,10 @@ Payload:
 | 0 | 4 | `BRXC` |
 | 4 | 8 | little-endian `op_id` |
 
-A matching cancel receives ACK and terminates the operation. Invalid or foreign
-cancel receives ER and cannot mutate or renew the active operation. During an
-open file/manifest session, cancellation remains an abortive socket close.
+A matching cancel with the exact envelope above receives ACK and terminates the
+operation. Invalid-envelope or foreign cancel receives ER and cannot mutate or
+renew the active operation. During an open file/manifest session, cancellation
+remains an abortive socket close.
 
 ## 8. Server state and UI
 
@@ -164,6 +179,7 @@ and shows one terminal screen.
 | Known CRC `ER` | delete bad file; count processed+failed+declared bytes; continue |
 | Setup ER in same-`op_id` continuation | reply ER, then abort global operation |
 | Foreign/unattributable manifest or file | reply ER if possible; preserve operation and lease |
+| Pre-attribution partial header timeout/close | release local socket/parser; preserve operation and lease |
 | Foreign/invalid cancel | reply ER, preserve operation |
 | Link/timeout/storage fatal | abort; no later manifest |
 | Lost reply after payload | client reports UNKNOWN; never retry |
@@ -187,4 +203,5 @@ and may overwrite them; skip-existing and resume are explicitly unsupported.
 
 | Date | Change |
 |---|---|
+| 2026-08-17 | Make capability compatibility and trusted-LAN autoupdate explicit; isolate pre-attribution partial continuations and require the exact cancel envelope. |
 | 2026-08-11 | Replace independent BRXQ v2 sessions with correlated BRXQ v3 global operations and `BRXCANCEL`. |

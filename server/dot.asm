@@ -8,6 +8,17 @@
         DEFINE FAST_UART
     ENDIF
 
+    macro highNibbleA
+        IFDEF NEXT_UART
+            swapnib
+        ELSE
+            rrca
+            rrca
+            rrca
+            rrca
+        ENDIF
+    endm
+
 text
     jp start
     IFDEF NEXT_UART
@@ -31,7 +42,7 @@ text
         include "drivers/divmmc.asm"
     ENDIF
 
-; Uninit RAM buffers (#7E00-#7F8F) — see modules (net/ui/esxdos/display)
+; Uninit RAM buffers (#7D80-#7F8F) — see modules (net/ui/esxdos/display)
 ; Main receive buffer occupies #C000-#DFFF; CRC and queue work RAM follow it.
 ; Runtime read cap and reserved buffer size must match (see Wifi.haveData).
 ; CRC-16 table (Wifi.crc16_table) sits at #E000, after the 8K RX buffer.
@@ -56,6 +67,7 @@ STACK_MIN_GAP = #0400
     ASSERT Wifi.queue_page_ptrs_end <= queue_buf, "Queue page pointer cache overlaps queue buffer!"
     ASSERT queue_buf + QUEUE_BUF_SIZE + STACK_MIN_GAP <= stack_top, "Queue end leaves no stack gap!"
     ASSERT stack_top < #FC00, "Stack overlaps IM2 area!"
+    ASSERT EsxDOS.path_buf + EsxDOS.PATH_MAX + 1 <= EsxDOS.dir_buffer, "path_buf overlaps dir_buffer!"
     ASSERT EsxDOS.dir_buffer + EsxDOS.DIR_BUFFER_SIZE <= Display.glyph_buf, "dir_buffer overlaps #7F00 scratch!"
     ASSERT Display.glyph_buf + 8 <= Wifi.hdr_buf, "glyph_buf overlaps hdr_buf!"
     ASSERT Wifi.hdr_buf + 10 <= Wifi.fn_buf, "hdr_buf overlaps fn_buf!"

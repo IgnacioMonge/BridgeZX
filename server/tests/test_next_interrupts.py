@@ -2,7 +2,9 @@ import unittest
 from pathlib import Path
 
 
-NEXT = Path(__file__).resolve().parents[1] / "drivers" / "next.asm"
+SERVER = Path(__file__).resolve().parents[1]
+NEXT = SERVER / "drivers" / "next.asm"
+BOOT = SERVER / "boot.asm"
 
 
 class TestNextInterruptContract(unittest.TestCase):
@@ -31,6 +33,18 @@ class TestNextInterruptContract(unittest.TestCase):
         self.assertLess(baud.index("di"), baud.index("in a, (c)"))
         self.assertLess(baud.index("in a, (c)"), baud.index("ei"))
         self.assertLess(baud.index("ei"), baud.index("ret"))
+
+    def test_cold_esp_reset_runs_after_im2_is_live(self):
+        boot = BOOT.read_text(encoding="utf-8")
+        next_uart = NEXT.read_text(encoding="utf-8")
+        label = next_uart.index("espHardReset:")
+        reset = next_uart[label:].split("setBaud115200:", 1)[0]
+        self.assertIn("Requires working frame interrupts", next_uart[label - 160:label])
+        self.assertIn("\n    halt\n", reset)
+        self.assertLess(
+            boot.index("call Wifi.setup_im2"),
+            boot.index("call Wifi.init"),
+        )
 
 
 if __name__ == "__main__":

@@ -177,11 +177,14 @@ class TestClientUpdateStaging(unittest.TestCase):
             )
 
     def test_macos_ditto_output_is_revalidated(self) -> None:
+        process = Mock()
+        process.communicate.return_value = (b"", b"")
+        process.returncode = 0
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch.object(client_update.sys, "platform", "darwin"),
             patch.object(client_update, "_validate_zip"),
-            patch.object(client_update.subprocess, "run"),
+            patch.object(client_update.subprocess, "Popen", return_value=process),
             patch.object(client_update, "_validate_extracted_tree") as validate,
         ):
             destination = Path(tmp) / "extracted"
@@ -190,6 +193,51 @@ class TestClientUpdateStaging(unittest.TestCase):
                 Path(tmp) / "client.zip", destination, "macos-arm64"
             )
         validate.assert_called_once_with(destination)
+
+    def test_macos_ditto_checks_cancel_before_start(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(client_update.sys, "platform", "darwin"),
+            patch.object(client_update, "_validate_zip"),
+            patch.object(client_update.subprocess, "Popen") as popen,
+            self.assertRaises(InterruptedError),
+        ):
+            destination = Path(tmp) / "extracted"
+            destination.mkdir()
+            client_update._extract_zip(
+                Path(tmp) / "client.zip",
+                destination,
+                "macos-arm64",
+                cancel=lambda: True,
+            )
+        popen.assert_not_called()
+
+    def test_macos_ditto_cancel_terminates_and_reaps_process(self) -> None:
+        process = Mock()
+        process.poll.side_effect = [None, None]
+        process.communicate.side_effect = [
+            client_update.subprocess.TimeoutExpired("ditto", 0.05),
+            (b"", b""),
+        ]
+        cancelled = Mock(side_effect=[False, False, True])
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(client_update.sys, "platform", "darwin"),
+            patch.object(client_update, "_validate_zip"),
+            patch.object(client_update.subprocess, "Popen", return_value=process),
+            self.assertRaises(InterruptedError),
+        ):
+            destination = Path(tmp) / "extracted"
+            destination.mkdir()
+            client_update._extract_zip(
+                Path(tmp) / "client.zip",
+                destination,
+                "macos-arm64",
+                cancel=cancelled,
+            )
+        process.terminate.assert_called_once()
+        process.kill.assert_not_called()
+        self.assertEqual(process.communicate.call_count, 2)
 
     def test_post_extract_validation_rejects_an_escaping_link(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -267,16 +315,24 @@ class TestClientUpdateStaging(unittest.TestCase):
                 info = tarfile.TarInfo("BridgeZX/BridgeZX")
                 info.size = 1
                 packaged.addfile(info, io.BytesIO(b"x"))
-            with (
-                patch.object(
-                    tarfile.TarFile,
-                    "extractall",
-                    side_effect=TypeError("unexpected keyword argument 'filter'"),
-                ) as extract,
-                self.assertRaisesRegex(ClientUpdateError, "safe TAR extraction"),
-            ):
+            # Extraction is performed member-by-member so cancellation checks
+            # remain effective; the unsafe bulk API must not be consulted.
+            with patch.object(tarfile.TarFile, "extractall") as extract:
                 client_update._extract_tar(archive, destination)
-            extract.assert_called_once()
+            extract.assert_not_called()
+            self.assertEqual((destination / "BridgeZX" / "BridgeZX").read_bytes(), b"x")
+
+    def test_archive_extraction_polls_cancellation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "client.tar.gz"
+            destination = Path(tmp) / "extracted"
+            destination.mkdir()
+            with tarfile.open(archive, "w:gz") as packaged:
+                info = tarfile.TarInfo("BridgeZX/BridgeZX")
+                info.size = 1
+                packaged.addfile(info, io.BytesIO(b"x"))
+            with self.assertRaises(InterruptedError):
+                client_update._extract_tar(archive, destination, cancel=lambda: True)
 
     def test_install_preflight_reports_real_parent_rename_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

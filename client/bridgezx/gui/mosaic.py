@@ -1,4 +1,4 @@
-"""Spectrum-coloured procedural mosaic used by the desktop banner."""
+"""Desktop banner mosaic and the Classic/Next hardware photo strips."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import random
 import sys
 from functools import lru_cache
 
-from PySide6.QtCore import Qt, QRect
+from PySide6.QtCore import Qt, QRect, QRectF
 from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPixmap
 
 
@@ -19,6 +19,10 @@ _MOSAIC_COLORS = (
 
 _REF_W = 620
 _REF_H = 70
+# Classic still has dark studio padding past the rainbow badge; keep
+# that stripe almost on the window's right edge.
+CLASSIC_STRIP_SOURCE_RIGHT = 0.922
+_STRIP_CACHE: tuple[tuple[int, int, int, int, float, float], QPixmap] | None = None
 
 
 @lru_cache(maxsize=1)
@@ -86,6 +90,74 @@ def mosaic_pixmap(width: int = _REF_W, height: int = _REF_H) -> QPixmap:
     return QPixmap.fromImage(image)
 
 
+def hardware_strip_width(banner_w: int, banner_h: int) -> int:
+    """Right-hand photo width: about half the banner, at least a 6:1 strip."""
+    banner_w = max(1, int(banner_w))
+    banner_h = max(1, int(banner_h))
+    return min(banner_w, max(int(banner_w * 0.55), banner_h * 6))
+
+
+def faded_hardware_strip(
+    source: QPixmap,
+    width: int,
+    height: int,
+    fade_px: int,
+    dpr: float = 1.0,
+    source_right: float = 1.0,
+) -> QPixmap:
+    """Cover-fit ``source`` into a strip whose left edge fades into the mosaic."""
+    global _STRIP_CACHE
+    width = max(1, int(width))
+    height = max(1, int(height))
+    dpr = max(1.0, float(dpr))
+    fade_px = max(1, int(fade_px))
+    source_right = max(0.5, min(1.0, float(source_right)))
+    key = (id(source), width, height, fade_px, round(dpr, 3), round(source_right, 4))
+    cached = _STRIP_CACHE
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    phys_w = max(1, int(round(width * dpr)))
+    phys_h = max(1, int(round(height * dpr)))
+    fade_phys = max(1, min(phys_w, int(round(fade_px * dpr))))
+    if source.isNull() or source.width() <= 0 or source.height() <= 0:
+        empty = QPixmap(phys_w, phys_h)
+        empty.fill(Qt.transparent)
+        empty.setDevicePixelRatio(dpr)
+        return empty
+
+    src_h = source.height()
+    used_w = max(1, int(round(source.width() * source_right)))
+    src_rect = QRectF(0, 0, used_w, src_h)
+    image = QImage(phys_w, phys_h, QImage.Format_ARGB32_Premultiplied)
+    image.fill(Qt.transparent)
+    scale = max(phys_w / used_w, phys_h / src_h)
+    dw = used_w * scale
+    dh = src_h * scale
+    dx = phys_w - dw
+    dy = (phys_h - dh) / 2.0
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    painter.drawPixmap(QRectF(dx, dy, dw, dh), source, src_rect)
+    painter.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+    fade = QLinearGradient(0, 0, fade_phys, 0)
+    fade.setColorAt(0.00, QColor(0, 0, 0, 0))
+    fade.setColorAt(0.22, QColor(0, 0, 0, 40))
+    fade.setColorAt(0.55, QColor(0, 0, 0, 160))
+    fade.setColorAt(0.82, QColor(0, 0, 0, 235))
+    fade.setColorAt(1.00, QColor(0, 0, 0, 255))
+    painter.fillRect(0, 0, fade_phys, phys_h, fade)
+    if fade_phys < phys_w:
+        painter.fillRect(
+            fade_phys, 0, phys_w - fade_phys, phys_h, QColor(0, 0, 0, 255)
+        )
+    painter.end()
+
+    pix = QPixmap.fromImage(image)
+    pix.setDevicePixelRatio(dpr)
+    _STRIP_CACHE = (key, pix)
+    return pix
+
+
 def paint_mosaic_banner(
     painter: QPainter,
     rect: QRect,
@@ -99,13 +171,35 @@ def paint_mosaic_banner(
     subtitle_x: int = 22,
     subtitle_y: int = 44,
     border_color: QColor | None = None,
+    hardware: QPixmap | None = None,
+    device_pixel_ratio: float = 1.0,
+    hardware_opacity: float = 1.0,
+    hardware_source_right: float = 1.0,
 ) -> None:
-    """Draw the scaled mosaic and its title and subtitle."""
+    """Draw the scaled mosaic, optional hardware strip, and title."""
     width, height = rect.width(), rect.height()
     if width <= 0 or height <= 0:
         return
     pixmap = mosaic_pixmap(max(_REF_W, width), _REF_H)
     painter.drawPixmap(rect, pixmap, pixmap.rect())
+    if (
+        hardware is not None
+        and not hardware.isNull()
+        and hardware_opacity > 0.01
+    ):
+        strip_w = hardware_strip_width(width, height)
+        fade_px = max(40, int(strip_w * 0.28))
+        strip = faded_hardware_strip(
+            hardware,
+            strip_w,
+            height,
+            fade_px,
+            device_pixel_ratio,
+            hardware_source_right,
+        )
+        painter.setOpacity(max(0.0, min(1.0, hardware_opacity)))
+        painter.drawPixmap(rect.right() - strip_w + 1, rect.top(), strip)
+        painter.setOpacity(1.0)
 
     if border_color is None:
         border_color = QColor(42, 42, 54)

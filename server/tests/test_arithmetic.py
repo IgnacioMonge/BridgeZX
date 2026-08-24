@@ -14,6 +14,12 @@ QUEUE_UI_SOURCE = (
 UI_SOURCE = (
     Path(__file__).resolve().parents[1] / "modules" / "ui.asm"
 ).read_text(encoding="utf-8")
+ESXDOS_SOURCE = (
+    Path(__file__).resolve().parents[1] / "modules" / "esxdos.asm"
+).read_text(encoding="utf-8")
+NET_SOURCE = (
+    Path(__file__).resolve().parents[1] / "modules" / "net.asm"
+).read_text(encoding="utf-8")
 
 ETA_MAX_SECONDS = 99 * 3600 + 59 * 60 + 59
 
@@ -194,7 +200,14 @@ class TestServerArithmetic(unittest.TestCase):
         self.assertNotIn("call ShiftRightN_32", stats)
         self.assertIn("ld (calc_done_lo), hl", stats)
         self.assertIn("ld (calc_total_lo), hl", stats)
+        self.assertIn("ld hl, (session_elapsed_sec)", stats)
+        self.assertIn("ld a, (session_elapsed_ticks)", stats)
         self.assertIn(".rate_min:\n    ld hl, 1", stats)
+        self.assertNotIn("operation_state_sd_write_ticks", QUEUE_UI_SOURCE)
+        self.assertNotIn("StartSdIoTimer", NET_SOURCE)
+        self.assertNotIn("StopSdIoTimer", NET_SOURCE)
+        self.assertNotIn("StartSdIoTimer", ESXDOS_SOURCE)
+        self.assertNotIn("StopSdIoTimer", ESXDOS_SOURCE)
 
     def test_completion_row_is_operation_wide_and_saturates_time(self):
         row = completion_row_z80(40, 6, 8, "14.2M", 14 * 60 + 31, 16)
@@ -402,7 +415,6 @@ class TestServerArithmetic(unittest.TestCase):
         for text in ("", "x", "12x", "2049", "00000"):
             with self.subTest(text=text):
                 self.assertIsNone(decimal_length_z80(text, 4, 2048))
-
 
 if __name__ == "__main__":
     unittest.main()

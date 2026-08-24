@@ -367,7 +367,13 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         layout = (SERVER / "payload_layout.inc").read_text(encoding="utf-8")
         self.assertIn("MAX_REL_PATH = 127", layout)
         self.assertIn("PATH_MAX = MAX_REL_PATH", esx)
-        self.assertIn("path_buf: ds PATH_MAX + 1", esx)
+        # path_buf lives in uninit RAM, so its PATH_MAX + 1 extent is guarded at
+        # assembly time instead of by a `ds` directive reserving image bytes.
+        self.assertIn("path_buf = #7D80", esx)
+        self.assertIn(
+            "ASSERT EsxDOS.path_buf + EsxDOS.PATH_MAX + 1 <= EsxDOS.dir_buffer",
+            (SERVER / "dot.asm").read_text(encoding="utf-8"),
+        )
         self.assertIn("cp PATH_MAX + 1\n    jr nc, .bp_bad", bp)
         # No component may start with '.', which blocks "." and ".."
         self.assertIn("cp '.'                      ; blocks", bp)
@@ -409,11 +415,10 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         )
         self.assertIn("jr c, .manifest_invalid", accept)
         self.assertIn("PrecreateManifestDirs:", net)
-        self.assertIn(".pmd_validate:", net)
-        self.assertLess(net.index(".pmd_validate:"), net.index(".pmd_loop:"))
         precreate = section(
             "modules/net.asm", "PrecreateManifestDirs:", "StartQueueManifest:"
         )
+        self.assertNotIn(".pmd_validate:", precreate)
         self.assertIn("ld (@EsxDOS.path_buf), a", precreate)
         self.assertLess(
             precreate.index("ld (@EsxDOS.path_buf), a"),
@@ -421,7 +426,7 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         )
         self.assertIn("call EsxDOS.samePathParent", precreate)
         self.assertIn("jr z, .pmd_advance", precreate)
-        self.assertIn("call EsxDOS.buildPathBuf", precreate)
+        self.assertEqual(1, precreate.count("call EsxDOS.buildPathBuf"))
         self.assertIn("call nc, EsxDOS.makePathDirs", precreate)
         parent_cache = section(
             "modules/esxdos.asm", "samePathParent:", "makePathDirs:"
@@ -445,6 +450,13 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
             load.index("call nc, EsxDOS.checkProtectedPath"),
             load.index("ld (queue_manifest_loaded), a"),
         )
+        manifest_complete = section(
+            "modules/net.asm", ".manifest_queue_complete:", ".manifest_disk_full:"
+        )
+        self.assertLess(
+            manifest_complete.index("call QueueLoadManifest"),
+            manifest_complete.index("call PrecreateManifestDirs"),
+        )
         # The per-file open must not touch the CWD or write to the SD.
         open_gate = section(
             "modules/net.asm",
@@ -466,7 +478,7 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         self.assertNotIn("call EsxDOS.setFilenameFromWifi", ohf)
         self.assertIn("ld de, @EsxDOS.path_buf", ohf)
         self.assertIn("cp (hl)", ohf)
-        self.assertIn("ld a, 4\n    scf\n    ret", ohf)
+        self.assertIn("ld a, @EsxDOS.ESXDOS_INTERNAL_LEAF_MISMATCH\n    scf\n    ret", ohf)
         # MKDIR only exists in the manifest-time helper.
         mpd = section("modules/esxdos.asm", "makePathDirs:", "; ======")
         self.assertIn("ESX ESX_MKDIR", mpd)
@@ -629,9 +641,9 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         self.assertIn("add a, QUEUE_NAME_COL - 1", header)
         self.assertNotIn("TREE_LINE_CHAR", queue)
 
-        font = section("modules/queue_ui.asm", "font64_packed:", "msg_listening_on:")
+        font = section("modules/queue_ui.asm", "font64_packed:", "msg_destination:")
         packed = [int(token[1:], 16) for token in re.findall(r"#[0-9A-Fa-f]{2}", font)]
-        self.assertEqual(len(packed), 96 * 3)
+        self.assertEqual(len(packed), 101 * 3)
         # The corner's horizontal stroke ends one pixel before the next cell,
         # leaving a clean gap before the directory name.
         self.assertEqual(packed[(127 - 32) * 3 : (127 - 31) * 3], [0x55, 0x58, 0x00])
@@ -724,9 +736,18 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
             ".hierCreateFail:",
             ".fileCreateFail:",
         )
-        self.assertIn("cp 2\n    jr z, .fileCreateFail", hier_fail)
-        self.assertIn("cp 3\n    jr z, .hier_soft_er", hier_fail)
-        self.assertIn("cp 4\n    jr z, .hier_soft_er", hier_fail)
+        self.assertIn(
+            "cp @EsxDOS.ESXDOS_INTERNAL_PROTECTED\n    jr z, .fileCreateFail",
+            hier_fail,
+        )
+        self.assertIn(
+            "cp @EsxDOS.ESXDOS_INTERNAL_BAD_PATH\n    jr z, .hier_soft_er",
+            hier_fail,
+        )
+        self.assertIn(
+            "cp @EsxDOS.ESXDOS_INTERNAL_LEAF_MISMATCH\n    jr z, .hier_soft_er",
+            hier_fail,
+        )
 
 
 if __name__ == "__main__":

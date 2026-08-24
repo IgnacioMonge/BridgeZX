@@ -1,187 +1,190 @@
-# BridgeZX 1.1.1 — Reliability Update
+# BridgeZX 1.1.2 — Transfer Reliability and Recovery
 
-## English
+BridgeZX 1.1.2 concentrates on correctness when transfers, cancellation,
+updates and competing network traffic meet awkward timing. It also recovers a
+Spectrum Next from stale ESP state, reduces server overhead and payload size,
+and adds accurate SD status. BRXQ v3 `q3` and the 1.1 loaders remain compatible.
 
-BridgeZX 1.1.1 is a maintenance release for the desktop client and both
-Spectrum servers. It keeps the BRXQ v3 `q3` protocol used by 1.1 and focuses on
-transfer recovery, client responsiveness and more reliable ESP/UART timing.
+## What matters in 1.1.2
 
-### Desktop client fixes
+- File results can no longer shift because of an embedded ACK byte or stale
+  ESP chatter: complete errors take priority and binary ACK must be the exact
+  one-byte response.
+- A long operation remains intact when another connection sends a partial or
+  foreign header, an invalid cancellation envelope, or closes an unrelated
+  socket.
+- GUI cancellation no longer closes worker-owned sockets from the wrong thread.
+  Desktop update extraction is bounded, validated and cancellable, and server
+  images for the wrong target are rejected before transfer.
+- Closing the desktop during an active transfer now asks before cancelling;
+  declining leaves the transfer running.
+- Spectrum Next resets stale ESP state left by another TAP instead of showing a
+  false ready screen on a listener that the desktop cannot reach.
+- Redundant manifest work and initialized scratch storage were removed, leaving
+  more timing and payload headroom inside the fixed loader layout.
 
-- A transfer that fails during preparation now returns the progress bar and
-  status area to their idle state after the error dialog is closed.
-- Cancelling a transfer no longer leaves the application stuck in **Cancel**
-  mode. Recovery checks can be stopped, and an automatic probe after changing
-  the server IP always restores **Send queue**.
-- The **Add folders** chooser is lighter and more responsive on macOS,
-  especially when navigating from the **Look in** selector.
-- The yellow preparation animation is now a short moving segment instead of an
-  oversized band across the progress bar.
-- Each file is read once into a bounded snapshot. Its CRC and transmitted data
-  therefore always refer to the same bytes, and a file changed during a send is
-  reported and cancelled cleanly.
-- Packaged clients include and explicitly use a portable CA store for GitHub
-  update checks, fixing `CERTIFICATE_VERIFY_FAILED` on systems where the build
-  interpreter's OpenSSL certificate path does not exist.
+## Desktop transfer and update safety
 
-### Classic and Next server fixes
+- Cancellation and Qt worker cleanup are ownership-safe, including bounded
+  recovery when a worker thread does not stop normally.
+- Command-line updates validate the selected target. Extraction cancellation,
+  directory-symlink reporting, interruption and missing GUI dependencies now
+  have explicit outcomes.
+- As a secondary interface refresh, the banner uses the BridgeZX wordmark and
+  shows the detected Classic or Next. Windows and Linux request native dark
+  title bars where supported; macOS follows the application colour scheme.
 
-- Classic uses wall-clock deadlines while parsing ESP `+IPD` notifications,
-  and both targets wait more reliably for the `AT+CIPSEND` prompt.
-- Next no longer risks consuming the next asynchronous `+IPD` notification
-  while finishing a passive receive command.
-- Wi-Fi disconnect/recovery messages received between manifests no longer
-  abort an otherwise healthy 100–999-file operation.
-- Classic paints the first **Receiving 1/N** status before payload bytes can
-  arrive, avoiding a long redraw while its UART is active.
-- CRC-error, socket-close and filesystem-close paths now restore the listener
-  and clean temporary files consistently instead of leaking stale recovery
-  state into the next send.
-- The Next turbo transition no longer opens the IM2 interrupt window inside the
-  UART driver.
+## Classic and Next servers
 
-### Updating from 1.1
+- Next cold start GPIO-resets a stale ESP session, and soft recovery restores
+  `CIPMODE=0` before rebuilding the server.
+- Safe structural reductions leave the Classic payload at 15,501 bytes and the
+  Next payload at 16,187 bytes. Their loaders remain 684 and 690 bytes.
+- The SD display has a fixed 12-character structure. Empty, quarter, half,
+  three-quarter and full glyphs provide 48 usage steps without changing its
+  width. Usage is refreshed after a completed transfer and between manifests
+  of a long operation, never while receiving a payload.
+- The visual refresh gives Classic and Next the same BridgeZX product name,
+  while a separate line identifies the machine and its esxDOS or NEXTOS
+  version. The compact `.2` suffix and uppercase copyright are also shown.
+  Existing commands and binaries remain `BRZX`/`BRZX.BIN` for Classic and
+  `BRZXN`/`BRZXN.BIN` for Next.
 
-BridgeZX 1.1.1 uses the same `q3` wire protocol and payload layout as 1.1. The
-packaged 1.1 client can update the desktop application and the connected
-Spectrum server through **About BridgeZX → Check Updates**. The 1.1 Spectrum
-loaders remain valid; a normal server update replaces only `BRZX.BIN` or
-`BRZXN.BIN`.
+## Reliability
 
-If an earlier packaged macOS client reports `CERTIFICATE_VERIFY_FAILED`,
-install the matching 1.1.1 desktop package manually once. Update checks from
-the corrected client then use the CA store shipped inside the application.
+- A file error reply now outranks ACK, and a binary ACK is accepted only as the
+  exact one-byte response.
+- Active global operations remain isolated from foreign connection manifests,
+  partial headers, malformed cancel envelopes and unrelated socket closures.
+- Independently versioned components negotiate by wire capability. BRXQ v3
+  checks target and payload integrity but does not authenticate the sender;
+  keep the Spectrum server on a trusted LAN.
 
-When installing manually, use the package that matches the machine and do not
-mix Classic and Next files:
+## Updating from 1.1 or 1.1.1
 
-- Classic: `BRZX` and `BRZX.BIN`
-- Next: `BRZXN` and `BRZXN.BIN`
+The wire capability, memory contract and loaders are compatible. A packaged
+desktop client can update itself and the connected server. A normal server
+update sends only `BRZX.BIN` or `BRZXN.BIN`; installing the supplied loaders is
+optional for existing 1.1 users. Users coming from 1.0 must replace loader and
+payload together once.
 
-Users coming directly from 1.0 must replace both the loader and payload once.
+## Downloads
 
-### Downloads
-
-| Use | Asset |
+| Target | File |
 |---|---|
-| Classic ZX server | `BridgeZX-1.1.1-ZX.zip` |
-| Spectrum Next server | `BridgeZX-1.1.1-Next.zip` |
-| Windows x64 client | `BridgeZX-1.1.1-Windows-x64.zip` |
-| Linux x86_64 client | `BridgeZX-1.1.1-Linux-x86_64.tar.gz` |
-| Apple Silicon client | `BridgeZX-1.1.1-macOS-arm64.zip` |
-| Intel Mac client | `BridgeZX-1.1.1-macOS-x86_64.zip` |
-| Classic update payload | `brzx-1.1.1.bin` |
-| Next update payload | `brzxn-1.1.1.bin` |
-| Component update manifest | `bridgezx-update.json` |
+| Classic ZX server | `BridgeZX-1.1.2-ZX.zip` |
+| Spectrum Next server | `BridgeZX-1.1.2-Next.zip` |
+| Windows x64 | `BridgeZX-1.1.2-Windows-x64.zip` |
+| Linux x86_64 | `BridgeZX-1.1.2-Linux-x86_64.tar.gz` |
+| macOS Apple Silicon | `BridgeZX-1.1.2-macOS-arm64.zip` |
+| macOS Intel | `BridgeZX-1.1.2-macOS-x86_64.zip` |
+| Classic update payload | `brzx-1.1.2.bin` |
+| Next update payload | `brzxn-1.1.2.bin` |
+| Update manifest | `bridgezx-update.json` |
 
-The release also includes `brzx.bin` and `brzxn.bin` compatibility aliases for
-the current server payloads.
+Stable aliases `brzx.bin` and `brzxn.bin` point to the current server
+payloads. Desktop applications are unsigned. Debian, Ubuntu and Linux Mint may
+need `libxcb-cursor0`. The per-file limit remains 2 MiB.
 
-Published desktop applications are unsigned. Windows SmartScreen may require
-**More info → Run anyway**. On macOS, Control-click the application and choose
-**Open**. Debian, Ubuntu and Linux Mint require `libxcb-cursor0`.
-
-The strict limit remains **2 MiB per file**. Real Wi-Fi/UART/SD hardware is
-most reliable with smaller games and assets; the size limit is not a throughput
-guarantee.
-
-Full details: [CHANGELOG.md](https://github.com/IgnacioMonge/BridgeZX/blob/v1.1.1/CHANGELOG.md) ·
-Setup: [README.md](https://github.com/IgnacioMonge/BridgeZX/blob/v1.1.1/README.md) ·
-Client guide: [client/README.md](https://github.com/IgnacioMonge/BridgeZX/blob/v1.1.1/client/README.md)
+Full history: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
-## Español
+# BridgeZX 1.1.2 — Fiabilidad y recuperación de transferencias
 
-BridgeZX 1.1.1 es una versión de mantenimiento para el cliente de escritorio y
-los dos servidores Spectrum. Conserva el protocolo BRXQ v3 `q3` de la versión
-1.1 y se centra en la recuperación de transferencias, la respuesta del cliente
-y una temporización ESP/UART más fiable.
+BridgeZX 1.1.2 se centra en la corrección cuando transferencias, cancelaciones,
+actualizaciones y tráfico de red simultáneo coinciden en momentos difíciles.
+También recupera un Spectrum Next de estados obsoletos del ESP, reduce el
+trabajo y tamaño de los servidores y añade información precisa de la SD. BRXQ
+v3 `q3` y los cargadores 1.1 siguen siendo compatibles.
 
-### Correcciones del cliente de escritorio
+## Lo importante de la versión 1.1.2
 
-- Una transferencia que falla durante la preparación devuelve la barra de
-  progreso y el área de estado a su estado inicial después de cerrar el diálogo
-  de error.
-- Cancelar una transferencia ya no deja la aplicación bloqueada en modo
-  **Cancel**. La comprobación de recuperación también se puede detener y un
-  probe automático después de cambiar la IP siempre restaura **Send queue**.
-- El selector **Add folders** es más ligero y responde mejor en macOS,
-  especialmente al navegar desde el selector **Look in**.
-- La animación amarilla de preparación utiliza ahora un segmento corto en
-  movimiento, en vez de una franja desproporcionada sobre la barra.
-- Cada fichero se lee una sola vez en un snapshot acotado. Su CRC y los datos
-  transmitidos corresponden siempre a los mismos bytes; si el fichero cambia
-  durante el envío, la operación se cancela de forma limpia y se informa del
-  problema.
-- Los clientes empaquetados incluyen y usan explícitamente un almacén CA
-  portable para consultar GitHub, corrigiendo `CERTIFICATE_VERIFY_FAILED`
-  cuando no existe la ruta de certificados OpenSSL de la máquina de build.
+- Los resultados ya no pueden desplazarse por un byte ACK incrustado o ruido
+  obsoleto del ESP: los errores completos tienen prioridad y el ACK binario
+  debe ser la respuesta exacta de un byte.
+- Una operación larga permanece intacta si otra conexión envía una cabecera
+  parcial o ajena, una cancelación incorrecta o cierra un socket no relacionado.
+- La cancelación de la GUI ya no cierra desde el hilo incorrecto sockets que
+  pertenecen al worker. La extracción de actualizaciones está acotada, validada
+  y se puede cancelar; los servidores para otro destino se rechazan antes del
+  envío.
+- Cerrar el escritorio durante una transferencia activa pide confirmación antes
+  de cancelar; rechazar el cierre deja el envío en marcha.
+- Spectrum Next reinicia el estado obsoleto que deja otro TAP en el ESP, en vez
+  de mostrar una falsa espera sobre un puerto inaccesible para el escritorio.
+- Se han eliminado trabajo redundante de manifiestos y almacenamiento temporal
+  inicializado, dejando más margen temporal y de payload dentro del cargador.
 
-### Correcciones de los servidores Classic y Next
+## Seguridad de transferencias y actualizaciones del cliente
 
-- Classic usa deadlines de tiempo real al analizar notificaciones ESP `+IPD`,
-  y ambos targets esperan de forma más fiable el prompt de `AT+CIPSEND`.
-- Next ya no puede consumir la siguiente notificación `+IPD` asíncrona al
-  terminar un comando de recepción pasiva.
-- Los mensajes de desconexión o recuperación Wi-Fi recibidos entre manifiestos
-  ya no abortan una operación sana de entre 100 y 999 ficheros.
-- Classic pinta el primer estado **Receiving 1/N** antes de que puedan llegar
-  bytes del payload, evitando un redibujado largo con el UART activo.
-- Las rutas de error CRC, cierre de socket y cierre de fichero restauran ahora
-  el listener y limpian los temporales de forma coherente, sin arrastrar estado
-  de recuperación obsoleto al siguiente envío.
-- La transición turbo de Next ya no abre la ventana de interrupciones IM2
-  dentro del driver UART.
+- La cancelación y la limpieza de workers Qt gestionan correctamente su
+  propiedad, incluida la recuperación acotada si un hilo no se detiene con
+  normalidad.
+- Las actualizaciones por línea de comandos validan el destino elegido. La
+  cancelación de la extracción, los enlaces simbólicos de directorio omitidos,
+  las interrupciones y la ausencia de dependencias de la GUI tienen resultados
+  explícitos.
+- Como renovación secundaria de la interfaz, el banner usa el logotipo BridgeZX
+  y muestra el Classic o Next detectado. Windows y Linux solicitan barras de
+  título oscuras nativas cuando están disponibles; macOS sigue el esquema de
+  color de la aplicación.
 
-### Actualización desde la 1.1
+## Servidores Classic y Next
 
-BridgeZX 1.1.1 usa el mismo protocolo `q3` y la misma distribución de payload
-que la 1.1. El cliente empaquetado 1.1 puede actualizar la aplicación de
-escritorio y el servidor Spectrum conectado desde **About BridgeZX → Check
-Updates**. Los loaders Spectrum 1.1 siguen siendo válidos; una actualización
-normal del servidor solo sustituye `BRZX.BIN` o `BRZXN.BIN`.
+- El arranque en frío de Next reinicia por GPIO una sesión obsoleta del ESP; la
+  recuperación suave restaura `CIPMODE=0` antes de reconstruir el servidor.
+- Las reducciones estructurales seguras dejan el payload Classic en 15.501
+  bytes y el de Next en 16.187 bytes. Sus cargadores se mantienen en 684 y 690
+  bytes.
+- La pantalla de la SD conserva una estructura fija de 12 caracteres. Los
+  glifos vacío, cuarto, mitad, tres cuartos y lleno ofrecen 48 pasos de uso sin
+  cambiar el ancho. El uso se actualiza tras completar una transferencia y
+  entre manifiestos de una operación larga, nunca mientras se recibe un
+  payload.
+- La renovación visual unifica Classic y Next bajo el nombre BridgeZX, mientras
+  otra línea identifica la máquina y su versión de esxDOS o NEXTOS. También se
+  muestran el sufijo compacto `.2` y el copyright en mayúsculas. Los comandos y
+  binarios existentes siguen siendo `BRZX`/`BRZX.BIN` para Classic y
+  `BRZXN`/`BRZXN.BIN` para Next.
 
-Si un cliente macOS empaquetado anterior muestra `CERTIFICATE_VERIFY_FAILED`,
-instala manualmente una vez el paquete de escritorio 1.1.1 correspondiente. A
-partir de entonces, las comprobaciones usan el almacén CA incluido en la
-aplicación corregida.
+## Fiabilidad
 
-Para una instalación manual, usa el paquete correspondiente a la máquina y no
-mezcles ficheros Classic y Next:
+- Una respuesta de error de fichero prevalece ahora sobre ACK, y un ACK
+  binario solo se acepta como respuesta exacta de un byte.
+- Las operaciones globales activas quedan aisladas de manifiestos de conexiones
+  ajenas, cabeceras parciales, sobres de cancelación incorrectos y cierres de
+  sockets no relacionados.
+- Los componentes con versiones independientes negocian mediante la capacidad
+  del protocolo. BRXQ v3 comprueba el destino y la integridad del payload, pero
+  no autentica al remitente; mantén el servidor Spectrum en una LAN de
+  confianza.
 
-- Classic: `BRZX` y `BRZX.BIN`
-- Next: `BRZXN` y `BRZXN.BIN`
+## Actualización desde 1.1 o 1.1.1
 
-Quien actualice directamente desde la 1.0 debe sustituir una vez tanto el
-loader como el payload.
+La capacidad del protocolo, el contrato de memoria y los cargadores son
+compatibles. Un cliente de escritorio empaquetado puede actualizarse y
+actualizar el servidor conectado. Una actualización normal del servidor solo
+envía `BRZX.BIN` o `BRZXN.BIN`; instalar los cargadores incluidos es opcional
+para usuarios de 1.1. Quien venga de 1.0 debe sustituir una vez cargador y
+payload conjuntamente.
 
-### Descargas
+## Descargas
 
-| Uso | Fichero |
+| Destino | Fichero |
 |---|---|
-| Servidor ZX Classic | `BridgeZX-1.1.1-ZX.zip` |
-| Servidor Spectrum Next | `BridgeZX-1.1.1-Next.zip` |
-| Cliente Windows x64 | `BridgeZX-1.1.1-Windows-x64.zip` |
-| Cliente Linux x86_64 | `BridgeZX-1.1.1-Linux-x86_64.tar.gz` |
-| Cliente Mac Apple Silicon | `BridgeZX-1.1.1-macOS-arm64.zip` |
-| Cliente Mac Intel | `BridgeZX-1.1.1-macOS-x86_64.zip` |
-| Payload de actualización Classic | `brzx-1.1.1.bin` |
-| Payload de actualización Next | `brzxn-1.1.1.bin` |
+| Servidor ZX Classic | `BridgeZX-1.1.2-ZX.zip` |
+| Servidor Spectrum Next | `BridgeZX-1.1.2-Next.zip` |
+| Windows x64 | `BridgeZX-1.1.2-Windows-x64.zip` |
+| Linux x86_64 | `BridgeZX-1.1.2-Linux-x86_64.tar.gz` |
+| macOS Apple Silicon | `BridgeZX-1.1.2-macOS-arm64.zip` |
+| macOS Intel | `BridgeZX-1.1.2-macOS-x86_64.zip` |
+| Payload de actualización Classic | `brzx-1.1.2.bin` |
+| Payload de actualización Next | `brzxn-1.1.2.bin` |
 | Manifiesto de actualización | `bridgezx-update.json` |
 
-La release también incluye los alias compatibles `brzx.bin` y `brzxn.bin` para
-los payloads actuales de los servidores.
+Los alias estables `brzx.bin` y `brzxn.bin` apuntan a los payloads actuales.
+Las aplicaciones de escritorio no están firmadas. Debian, Ubuntu y Linux Mint
+pueden necesitar `libxcb-cursor0`. El límite por fichero sigue siendo 2 MiB.
 
-Las aplicaciones de escritorio publicadas no están firmadas. Windows
-SmartScreen puede exigir **Más información → Ejecutar de todas formas**. En
-macOS, haz Control-clic sobre la aplicación y elige **Abrir**. Debian, Ubuntu y
-Linux Mint requieren `libxcb-cursor0`.
-
-El límite estricto sigue siendo de **2 MiB por fichero**. El hardware
-Wi-Fi/UART/SD real es más fiable con juegos y recursos pequeños; el límite de
-tamaño no garantiza el rendimiento.
-
-Detalles completos: [CHANGELOG.md](https://github.com/IgnacioMonge/BridgeZX/blob/v1.1.1/CHANGELOG.md) ·
-Instalación: [READMEsp.md](https://github.com/IgnacioMonge/BridgeZX/blob/v1.1.1/READMEsp.md) ·
-Guía del cliente: [client/READMEsp.md](https://github.com/IgnacioMonge/BridgeZX/blob/v1.1.1/client/READMEsp.md)
+Historial completo: [CHANGELOG.md](CHANGELOG.md)

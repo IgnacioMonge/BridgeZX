@@ -156,6 +156,27 @@ class TestNames(unittest.TestCase):
             "QATAR_AI.PDF",
         )
 
+    def test_brzx_control_reservation_is_exact_case(self):
+        self.assertTrue(is_brzx_autoupdate_name("BRZX"))
+        self.assertFalse(is_brzx_autoupdate_name("brzx"))
+
+    def test_nested_directory_symlinks_are_skipped_and_reported(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "games"
+            root.mkdir()
+            target = Path(td) / "outside"
+            target.mkdir()
+            (target / "hidden.tap").write_bytes(b"x")
+            link = root / "linked"
+            try:
+                link.symlink_to(target, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"symlinks unavailable: {exc}")
+            skipped: list[str] = []
+            planned = build_remote_path_map([root], skipped=skipped)
+            self.assertEqual(planned, [])
+            self.assertTrue(any("symbolic link directory" in item for item in skipped))
+
     def test_collisions(self):
         paths = ["/a/GAME.TAP", "/b/GAME.TAP"]
         names = resolve_filename_collisions(paths)
@@ -1166,15 +1187,21 @@ class TestConfigAndCli(unittest.TestCase):
             self.assertEqual(sent["bytes"], payload)
 
     def test_cmd_update_default_paths_select_target(self):
-        payload = b"default payload"
         repo_root = Path(cli.__file__).resolve().parents[2]
-        for target, relative in (
-            ("classic", Path("server/build/brzx.bin")),
-            ("next", Path("server/build/next/brzxn.bin")),
+        for target, relative, signature in (
+            ("classic", Path("server/build/brzx.bin"), b"BRX1"),
+            ("next", Path("server/build/next/brzxn.bin"), b"BRN1"),
         ):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as td:
+                payload = b"\0\0\0" + signature + b" default payload"
                 sent = {}
                 expected = repo_root / relative
+                original_open = Path.open
+
+                def open_payload(path, *args, **kwargs):
+                    if path == expected:
+                        return io.BytesIO(payload)
+                    return original_open(path, *args, **kwargs)
 
                 def copy_payload(source, destination):
                     sent["source"] = Path(source)
@@ -1196,6 +1223,7 @@ class TestConfigAndCli(unittest.TestCase):
                         "pathlib.Path.stat",
                         return_value=SimpleNamespace(st_size=len(payload)),
                     ),
+                    patch("pathlib.Path.open", autospec=True, side_effect=open_payload),
                     patch("shutil.copy2", side_effect=copy_payload),
                     patch.object(cli, "validate_server_payload"),
                     patch.object(cli, "cmd_send", side_effect=capture_send),
@@ -1331,6 +1359,61 @@ class TestConfigAndCli(unittest.TestCase):
             else:
                 remember.assert_not_called()
 
+    def test_cmd_probe_ctrl_c_returns_130_without_traceback(self):
+        with (
+            patch.object(cli, "probe", side_effect=KeyboardInterrupt),
+            patch("sys.stderr", new_callable=io.StringIO) as error,
+        ):
+            self.assertEqual(cli.cmd_probe("192.0.2.1", 7000), 130)
+        self.assertIn("interrupted", error.getvalue())
+
+    def test_cmd_gui_reports_missing_pyside_cleanly(self):
+        real_import = __import__
+
+        def missing_gui(name, *args, **kwargs):
+            if name == "PySide6" or name.startswith("PySide6."):
+                raise ModuleNotFoundError("PySide6 missing", name="PySide6")
+            return real_import(name, *args, **kwargs)
+
+        # The GUI test module may already have imported the Qt module during
+        # unittest discovery; remove only these cache entries for this import
+        # boundary test and restore them immediately afterwards.
+        names = [
+            name
+            for name in tuple(sys.modules)
+            if name == "bridgezx.gui.app" or name == "PySide6" or name.startswith("PySide6.")
+        ]
+        saved = {name: sys.modules.pop(name) for name in names}
+        try:
+            with (
+                patch("builtins.__import__", side_effect=missing_gui),
+                patch("sys.stderr", new_callable=io.StringIO) as error,
+            ):
+                self.assertEqual(cli.cmd_gui(), 2)
+        finally:
+            sys.modules.update(saved)
+        self.assertIn("PySide6", error.getvalue())
+
+    def test_cmd_update_rejects_wrong_explicit_target_before_send(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "next.bin"
+            payload = bytearray(32)
+            payload[3:7] = b"BRN1"
+            source.write_bytes(payload)
+            with (
+                patch.object(cli, "validate_server_payload"),
+                patch.object(cli, "cmd_send") as send,
+                patch("sys.stderr", new_callable=io.StringIO) as error,
+            ):
+                self.assertEqual(
+                    cli.cmd_update(
+                        "192.0.2.1", str(source), 7000, target="classic"
+                    ),
+                    2,
+                )
+            send.assert_not_called()
+            self.assertIn("requires BRX1", error.getvalue())
+
     def test_cmd_history_empty_and_marked_last(self):
         with (
             patch.object(cli, "load_config", return_value={}),
@@ -1383,6 +1466,7 @@ class TestProtocol(unittest.TestCase):
         self.assertTrue(is_lain_ack(data=bytes([6])))
         self.assertFalse(is_lain_ack(text="BOOK"))
         self.assertFalse(is_lain_ack(text="OKAY"))
+        self.assertFalse(is_lain_ack(text="noise\r\nOK\r\n"))
 
     def test_file_error(self):
         self.assertTrue(is_lain_file_error(text="ER\r\n"))
@@ -1390,6 +1474,29 @@ class TestProtocol(unittest.TestCase):
         self.assertTrue(is_lain_file_error(text="ER", data=b"ER"))
         self.assertFalse(is_lain_file_error(text="OK\r\n"))
         self.assertFalse(is_lain_file_error(text="ERROR"))
+        self.assertFalse(is_lain_file_error(text="noise\r\nER\r\n"))
+
+    def test_reply_parser_prioritizes_er_and_rejects_embedded_binary_ack(self):
+        class ReplySocket:
+            def __init__(self, chunks):
+                self.chunks = iter(chunks)
+
+            def settimeout(self, _timeout):
+                pass
+
+            def recv(self, _size):
+                return next(self.chunks, b"")
+
+        self.assertEqual(_recv_reply(ReplySocket([b"ER\x06"]), 1.0), "eof")
+        self.assertEqual(_recv_reply(ReplySocket([b"ER\r\n\x06"]), 1.0), "er")
+        self.assertEqual(_recv_reply(ReplySocket([b"noise\x06noise"]), 1.0), "eof")
+        self.assertEqual(_recv_reply(ReplySocket([b"foreign", b"\x06"]), 1.0), "eof")
+        self.assertEqual(_recv_reply(ReplySocket([b"\xff", b"\x06"]), 1.0), "eof")
+        self.assertEqual(_recv_reply(ReplySocket([b"noise\r\nOK\r\n"]), 1.0), "eof")
+        self.assertEqual(_recv_reply(ReplySocket([b"ER\r\nnoise"]), 1.0), "eof")
+        self.assertEqual(_recv_reply(ReplySocket([b"O", b"K\r\n"]), 1.0), "ok")
+        self.assertEqual(_recv_reply(ReplySocket([b"A", b"CK\r", b"\n"]), 1.0), "ok")
+        self.assertEqual(_recv_reply(ReplySocket([b"O", b"K"]), 1.0), "eof")
 
     def test_manifest(self):
         with tempfile.TemporaryDirectory() as td:

@@ -3,14 +3,36 @@
 ; Ported from NetManZX
 ; ============================================
 
-; Visible title; emulator build identity is carried by the launcher name.
-; Keep <= 27 chars (badge overwrites cells 28-31 on row 0).
+; The 6px title is exactly 72px. Its next cell holds the derived 3x5 patch
+; digit; the right nibble stays blank before the 4px banner metadata.
+BANNER_STRETCH_COLS = 9
+BANNER_PATCH_CELL = 9
+BANNER_PATCH_COL64 = BANNER_PATCH_CELL * 2
+BANNER_META_CELL = 10
+BANNER_META_CELLS = 17
+BANNER_META_COL64 = 21
+
+; Right side of the top information band. An 8-character capacity field and
+; 12 bar glyphs share all 20 font64 columns with a fixed boundary.
+DISK_FIELD_CELL = 22
+DISK_FIELD_CELLS = 10
+DISK_FIELD_HEIGHT = 7
+DISK_FIELD_COL64 = 44
+DISK_BAR_COL64 = 52
+DISK_BAR_SEGMENTS = 12
+DISK_BAR_MAX_QUARTERS = DISK_BAR_SEGMENTS * 4
+DISK_FIELD_END_COL64 = 64
+DISK_GLYPH_FULL = 128
+DISK_GLYPH_THREE_QUARTER = 129
+DISK_GLYPH_HALF = 130
+DISK_GLYPH_QUARTER = 131
+DISK_GLYPH_EMPTY = 132
+DISK_FIELD_ADDR = #4240 + DISK_FIELD_CELL
+
+    include "banner_patch.inc"
+
 msg_banner:
-    IFDEF NEXT_UART
-        db "BridgeNext "
-    ELSE
-        db "BridgeZX "
-    ENDIF
+    db "BridgeZX "
     include "version.inc"
 
 start:
@@ -24,12 +46,13 @@ start:
     call Display.clrscr
     call Wifi.setup_im2
 
-    ; Double-height banner: rows 0-1
+    ; Double-height title on the left; badge on the right. The gap holds the
+    ; platform/version line and copyright; disk usage lives below.
     setLineColor 0, Display.ATTR_BANNER_TOP
     setLineColor 1, Display.ATTR_BANNER_BOT
     gotoXY 0, 0
     printMsg msg_banner
-    call Display.stretchRows01
+    call stretchBannerTitle
     call drawBadge
     call Wifi.QueueDrawInitialShell
 
@@ -60,6 +83,8 @@ start:
     db #9B
     pop bc
     djnz .close_handles
+
+    call drawBannerMeta
 
     ld a, (warm_restart_mode)
     or a
@@ -278,6 +303,410 @@ drawBadge:
     pop bc
     djnz .scanLoop
     ret
+
+; Stretch only the title cells so rows 0-1 stay independent in the gap.
+stretchBannerTitle:
+    ld a, BANNER_STRETCH_COLS
+    ld hl, #4700
+    ld de, #4720
+    call Display.stretchFourCols
+    ld a, BANNER_STRETCH_COLS
+    ld hl, #4300
+    ld de, #4700
+    jp Display.stretchFourCols
+
+; Platform and copyright occupy the title gap. Disk usage lives in the right
+; side of the information band and is refreshed after every free-space check.
+drawBannerMeta:
+    xor a
+    ld c, Display.ATTR_BANNER_META_TOP
+    call paintBannerMetaAttr
+    ld a, 1
+    ld c, Display.ATTR_BANNER_META_BOT
+    call paintBannerMetaAttr
+    xor a
+    ld (Wifi.font64_y_offset), a
+    ld (Wifi.font64_y), a
+    inc a
+    ld (Wifi.font64_reduced), a
+    IF BANNER_PATCH_LEVEL > 0
+    ld a, BANNER_PATCH_COL64
+    ld (Wifi.font64_col), a
+    ld a, '.'
+    call Wifi.putChar64
+    ld a, '0' + BANNER_PATCH_LEVEL
+    call Wifi.drawChar64
+    ENDIF
+    call EsxDOS.queryDiskUsage
+    call drawBannerPlatform
+    ld hl, msg_credit
+    ld a, 1
+    ld e, BANNER_META_COL64
+    call Wifi.drawStr64At         ; ASCIIZ tail returns A=0
+    ld (Wifi.font64_reduced), a
+    jp drawDiskUsage
+
+drawBannerPlatform:
+    IFDEF NEXT_UART
+        ld hl, msg_platform_next
+    ELSE
+        ld hl, msg_platform_classic
+    ENDIF
+    xor a
+    ld e, BANNER_META_COL64
+    call Wifi.drawStr64At
+    call EsxDOS.queryDosVersion
+    jr c, .close
+    IFDEF NEXT_UART
+        ld a, b
+        cp 'N'
+        jr nz, .close
+        ld a, c
+        cp 'X'
+        jr nz, .close
+        ld a, d
+        or e
+        jr z, .close
+        push de
+        ld a, ' '
+        call Wifi.putChar64
+        pop de
+        ld a, d
+        push de
+        call Wifi.DrawByte_64
+        ld a, '.'
+        call Wifi.putChar64
+        pop de
+        ld a, e
+        call putBcd2
+    ELSE
+        ld a, h
+        or l
+        jr z, .close
+        call maybePutEsxVersion
+    ENDIF
+.close:
+    ld a, ')'
+    jp Wifi.putChar64
+
+drawDiskUsage:
+    call clearDiskUsageField
+    ld a, 2
+    ld (Wifi.font64_y_offset), a
+    ld hl, (EsxDOS.disk_total)
+    ld a, h
+    or l
+    ld hl, (EsxDOS.disk_total + 2)
+    or h
+    or l
+    jr nz, .known
+    ld a, (EsxDOS.disk_virtual)
+    or a
+    jr z, .done
+    ld hl, msg_disk_virtual
+    ld a, 2
+    ld e, DISK_FIELD_COL64
+    call Wifi.drawStr64At
+    jr .done
+.known:
+    ld hl, msg_disk_prefix
+    ld a, 2
+    ld e, DISK_FIELD_COL64
+    call Wifi.drawStr64At
+    call putDiskTotal
+    ld a, DISK_BAR_COL64
+    ld (Wifi.font64_col), a
+    ld b, DISK_BAR_SEGMENTS
+    ld a, DISK_BAR_MAX_QUARTERS
+    ld (disk_bar_max_quarters), a
+    push bc
+    call EsxDOS.usedDiskQuarters
+    pop bc
+    jr c, .done
+    ld (disk_bar_quarters), a
+    call drawDiskUsageBar
+.done:
+    xor a
+    ld (Wifi.font64_y_offset), a
+    ret
+
+clearDiskUsageField:
+    ld hl, DISK_FIELD_ADDR
+    ld c, DISK_FIELD_HEIGHT
+.scanline:
+    push hl
+    ld b, DISK_FIELD_CELLS
+    xor a
+.cell:
+    ld (hl), a
+    inc l
+    djnz .cell
+    pop hl
+    call Wifi.font64NextScan
+    dec c
+    jr nz, .scanline
+    ret
+
+; Refresh the cached free space once after a complete operation.
+queryAndRefreshDiskUsageBar:
+    call EsxDOS.refreshDiskFree
+    ret c
+
+; Repaint from the first changed five-state box. Changes are infrequent and
+; this compact tail redraw keeps the Next payload within its loader boundary.
+refreshDiskUsageBar:
+    ld a, (disk_bar_max_quarters)
+    or a
+    ret z
+    rrca
+    rrca
+    ld b, a
+    push bc
+    call EsxDOS.usedDiskQuarters
+    pop bc
+    ret c
+    ld c, a                     ; new occupied quarter-segments
+    ld a, (disk_bar_quarters)
+    cp c
+    ret z                       ; no screen writes when the glyphs are unchanged
+    cp #FF
+    jr z, .all
+    cp c
+    jr c, .range
+    ld a, c
+.range:
+    and #FC
+    ld e, a
+    rrca
+    rrca
+    ld d, a                     ; first changed box
+    ld a, b
+    sub d
+    ld b, a                     ; redraw through the right edge
+    jr .position
+.all:
+    ld de, 0                    ; first successful sample draws the whole bar
+.position:
+    ld a, c
+    ld (disk_bar_quarters), a
+    ld a, DISK_BAR_COL64
+    add a, d
+    ld (Wifi.font64_col), a
+    ld a, c
+    sub e
+    ld c, a                     ; new state at the first changed box
+    ld a, 2
+    ld (Wifi.font64_y), a
+    ld (Wifi.font64_y_offset), a
+    call drawDiskUsageBarSegments
+    xor a
+    ld (Wifi.font64_y_offset), a
+    ret
+
+; Called after a complete non-final manifest while the client still waits for
+; ACK/ER. Project this manifest onto cached free sectors; the comparatively
+; slow F_GETFREE runs only if that projection reaches another visual state.
+; Sub-sector remainders are deliberately deferred to the authoritative final
+; sample, avoiding a persistent accumulator for at most 511 bytes per batch.
+maybeQueryAndRefreshDiskUsageBar:
+    ld a, (disk_bar_max_quarters)
+    or a
+    ret z
+    ld hl, (queue_buf + 6)
+    ld de, (queue_buf + 8)
+    ld b, 9
+    call Wifi.ShiftRightN_32
+
+    ; Keep disk_free as the projection until a real query replaces it. The
+    ; initial whole-operation preflight guarantees no normal underflow.
+    ex de, hl                    ; DE=sector low word, HL=sector high word
+    push hl
+    ld hl, (EsxDOS.disk_free)
+    or a
+    sbc hl, de
+    ex (sp), hl                  ; stack=projected low, HL=sector high word
+    ex de, hl
+    ld hl, (EsxDOS.disk_free + 2)
+    sbc hl, de
+    jr nc, .projected
+    pop hl                       ; discard the uncommitted projected low word
+    jr .query                    ; external consumption: sample immediately
+.projected:
+    ld (EsxDOS.disk_free + 2), hl
+    pop hl
+    ld (EsxDOS.disk_free), hl
+
+    ld a, (disk_bar_max_quarters)
+    call EsxDOS.usedDiskQuarters
+    ld c, a
+    ld a, (disk_bar_quarters)
+    cp c
+    ret nc
+.query:
+    jp queryAndRefreshDiskUsageBar
+
+; A=occupied quarter-segments, B=visible segments. The font renderer keeps the bar
+; on the label baseline; monochrome patterns avoid attribute clashes.
+drawDiskUsageBar:
+    ld c, a
+drawDiskUsageBarSegments:
+.segment:
+    ld a, c
+    sub 4
+    jr nc, .full
+    ld c, 0
+    neg
+    add a, DISK_GLYPH_FULL      ; 128..132 = full through empty
+    jr .draw
+.full:
+    ld c, a
+    ld a, DISK_GLYPH_FULL
+.draw:
+    call Wifi.putChar64
+    djnz .segment
+    ret
+
+; A=row, C=attribute. Paint the title/badge gap (ULA cells 10-26).
+paintBannerMetaAttr:
+    call Display.attrRowBase
+    add a, BANNER_META_CELL
+    ld l, a
+    ld b, BANNER_META_CELLS
+    ld a, c
+.loop:
+    ld (hl), a
+    inc l
+    djnz .loop
+    ret
+
+; disk_total contains 512-byte sectors. Keep the label within SD:999GB;
+; capacities from 1000GB are compacted to 1TB.
+putDiskTotal:
+    ld b, 21
+    call .shift
+    ld bc, 1000
+    or a
+    sbc hl, bc
+    jr c, .gb
+    ld hl, 1
+    ld de, msg_unit_tb
+    jr .emit
+.gb:
+    add hl, bc
+    ld de, msg_unit_gb
+.emit:
+    push de
+    ld a, h
+    or a
+    jr nz, .number
+    ld a, l
+    cp 10
+    jr nc, .number
+    ld a, DISK_FIELD_COL64 + 4  ; skip the transparent pad without clobbering HL
+    ld (Wifi.font64_col), a
+.number:
+    call putU16
+    pop hl
+    jp Wifi.putStr64
+.shift:
+    ld hl, (EsxDOS.disk_total)
+    ld de, (EsxDOS.disk_total + 2)
+    jp Wifi.ShiftRightN_32
+
+; A = BCD byte, always two digits.
+putBcd2:
+    push af
+    highNibbleA
+    and 15
+    add a, '0'
+    call Wifi.putChar64
+    pop af
+    and 15
+    add a, '0'
+    jp Wifi.putChar64
+
+; A = BCD byte $89 -> "8.9" (esxDOS 0.8.9 packing).
+putBcdDotted:
+    push af
+    highNibbleA
+    and 15
+    add a, '0'
+    call Wifi.putChar64
+    ld a, '.'
+    call Wifi.putChar64
+    pop af
+    and 15
+    add a, '0'
+    jp Wifi.putChar64
+
+; HL = esxDOS BCD nibbles ($0890 -> " 0.8.9"); ignore revision nibble.
+maybePutEsxVersion:
+    ld a, h
+    or l
+    ret z
+    push hl
+    ld a, ' '
+    call Wifi.putChar64
+    pop hl
+    ld a, h
+    push hl
+    call putBcdDotted
+    ld a, '.'
+    call Wifi.putChar64
+    pop hl
+    ld a, l
+    highNibbleA
+    and 15
+    add a, '0'
+    jp Wifi.putChar64
+
+; HL = 0..2048, no leading zeros.
+putU16:
+    xor a
+    ld (put_started), a
+    ld bc, 1000
+    call .place
+    ld bc, 100
+    call .place
+    ld bc, 10
+    call .place
+    ld a, l
+    add a, '0'
+    jp Wifi.putChar64
+.place:
+    call Wifi.Div16
+    ld a, l
+    push de
+    or a
+    jr nz, .emit
+    ld a, (put_started)
+    or a
+    jr z, .skip
+    xor a
+.emit:
+    push af
+    ld a, 1
+    ld (put_started), a
+    pop af
+    add a, '0'
+    call Wifi.putChar64
+.skip:
+    pop hl
+    ret
+
+put_started: db 0
+disk_bar_quarters: db #FF
+disk_bar_max_quarters: db 0
+    IFDEF NEXT_UART
+msg_platform_next: db "for Spectrum Next (NEXTOS", 0
+    ELSE
+msg_platform_classic: db "for divMMC (esxDOS", 0
+    ENDIF
+msg_credit: db "M.I. MONGE GARCIA (2026)", 0
+msg_disk_prefix: db "SD:", 0
+msg_disk_virtual: db "SD:virtual", 0
+msg_unit_gb: db "GB", 0
+msg_unit_tb: db "TB", 0
 
 ; Show init message in the fixed top status band.
 ; String follows the CALL inline (null-terminated)

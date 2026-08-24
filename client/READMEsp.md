@@ -1,4 +1,4 @@
-# Cliente BridgeZX 1.1.1
+# Cliente BridgeZX 1.1.2
 
 [English](README.md) · [Guía principal de BridgeZX](../READMEsp.md) · [Descargas](https://github.com/IgnacioMonge/BridgeZX/releases/latest)
 
@@ -61,23 +61,40 @@ dirección IP en el cliente, añade ficheros o carpetas —también puedes
 soltarlos sobre la cola—, espera a que el estado indique que el Spectrum
 está listo y pulsa **Send queue**.
 
+Después de una detección correcta, el banner muestra una imagen de estudio
+recortada del Classic o Next detectado. Cambiar la IP, desconectar o una
+detección fallida restaura el mosaico de colores. El fundido breve no
+interrumpe la cola.
+
+![Cliente Windows con una cola Classic preparada](../assets/screenshots/release-1.1.2/desktop/windows-classic-queue-ready.png)
+
+*Una cola Classic preparada antes del envío.*
+
 La columna **On Spectrum** muestra la ruta exacta que se escribirá en la
 tarjeta SD. Classic usa alias 8.3 deterministas. Next conserva el nombre
 ASCII largo adaptado y solo añade un sufijo cuando dos nombres chocarían.
 
-Un envío puede contener hasta 999 ficheros. El Spectrum lo trata como
-una sola operación, con numeración continua, totales combinados y un
-único resumen final.
+Un envío puede contener hasta 999 ficheros. El Spectrum lo trata como una sola
+operación, con numeración continua, totales combinados y un único resumen
+final.
 
-<img src="../assets/screenshots/release-1.1/desktop/macos-queue-of-999-files-ready.png" alt="macOS: cola de 999 ficheros lista para enviar" width="760">
+| Windows a ZX Classic | Windows a Spectrum Next |
+|---|---|
+| ![Cliente Windows descargando a un ZX Classic](../assets/screenshots/release-1.1.2/desktop/windows-classic-transfer-in-progress.png) | ![Cliente Windows descargando a un Spectrum Next](../assets/screenshots/release-1.1.2/desktop/windows-next-transfer-in-progress.png) |
 
-*macOS. Una cola de 999 ficheros, el límite, lista para enviarse a un
-Spectrum Next.*
+*La máquina detectada aparece en el banner mientras la cola muestra cada
+fichero, su ruta Spectrum adaptada y el resultado.*
 
-<img src="../assets/screenshots/release-1.1/desktop/windows-transfer-in-progress.png" alt="Windows: transferencia en curso" width="760">
+| Transferencia en Linux | Linux después de cancelar |
+|---|---|
+| ![Cliente Linux durante una transferencia](../assets/screenshots/release-1.1.2/desktop/linux-transfer-in-progress.png) | ![Cliente Linux después de cancelar una transferencia](../assets/screenshots/release-1.1.2/desktop/linux-transfer-cancelled.png) |
 
-*Windows. Una transferencia con el estado de cada fichero, la velocidad,
-el tiempo restante y el control de cancelación.*
+*La cancelación deja el servidor preparado y mantiene la cola disponible para
+otro envío.*
+
+Cerrar la aplicación durante una transferencia activa pide confirmación.
+Elegir **No** mantiene la ventana y el envío en marcha; elegir **Yes** cancela
+de forma segura y sale.
 
 Cuando añades una carpeta, BridgeZX informa de lo que ha encolado y de
 lo que ha dejado fuera: ficheros vacíos, ficheros que superan el límite,
@@ -85,9 +102,12 @@ elementos ocultos y directorios de control de versiones, entre otros.
 Puedes añadir varias carpetas en un solo diálogo. Un problema con un
 fichero no cancela el resto de la cola.
 
-<img src="../assets/screenshots/release-1.1/desktop/linux-folder-scan-summary.jpg" alt="Linux: resumen del análisis de una carpeta" width="760">
+| Análisis de carpeta en macOS | Transferencia en macOS | About durante el envío |
+|---|---|---|
+| ![Resumen del análisis de carpeta en macOS](../assets/screenshots/release-1.1.2/desktop/macos-folder-scan-summary.png) | ![Cliente macOS durante una transferencia](../assets/screenshots/release-1.1.2/desktop/macos-transfer-in-progress.png) | ![Diálogo About de BridgeZX durante una transferencia en macOS](../assets/screenshots/release-1.1.2/desktop/macos-about-during-transfer.png) |
 
-*Linux. El resumen después de analizar una carpeta.*
+*El análisis de carpetas informa de cada omisión antes de enviar. About puede
+abrirse sin detener la transferencia activa.*
 
 <a id="3-actualizaciones"></a>
 ## 3. Actualizaciones
@@ -98,10 +118,6 @@ el servidor Spectrum conectado o ambos. Solo ofrece componentes más
 nuevos; cuando el protocolo cambia en los dos lados, propone una
 actualización conjunta.
 
-<img src="../assets/screenshots/release-1.1/desktop/windows-about-and-version.png" alt="About BridgeZX, con la versión y Check Updates" width="760">
-
-<img src="../assets/screenshots/release-1.1/desktop/windows-update-check-up-to-date.png" alt="Comprobación de actualizaciones: cliente y servidor Next al día" width="760">
-
 Las descargas se verifican con SHA-256. Los clientes empaquetados
 preparan el reemplazo completo, conservan la versión anterior hasta que
 arranca la nueva y restauran la anterior si el arranque falla. En POSIX,
@@ -109,6 +125,12 @@ los paquetes se intercambian de forma atómica; en Windows se registra
 una transacción de recuperación RunOnce antes de renombrarlos. Una copia
 ejecutada desde el código fuente nunca se sobrescribe; el diálogo remite
 a la descarga empaquetada.
+
+Los envíos BRXQ v3 comprueban el destino y la integridad del contenido,
+pero no autentican al remitente. Mantén el servidor del Spectrum en una LAN
+de confianza. Una autenticación adecuada exige una futura revisión del
+protocolo y un aprovisionamiento seguro de claves, no un token estático
+compartido.
 
 Una actualización del servidor Spectrum solo sustituye `BRZX.BIN` o
 `BRZXN.BIN`. El servidor prepara el binario nuevo como `.NEW`, lo inicia
@@ -228,7 +250,7 @@ python3 -m unittest discover -s tests -v
 <a id="8-notas-tecnicas"></a>
 ## 8. Notas técnicas
 
-- La versión actual del cliente es la 1.1.1 y la capacidad del protocolo
+- La versión actual del cliente es la 1.1.2 y la capacidad del protocolo
   es `q3`.
 - El formato de trama LAIN v2 transporta manifiestos de cola BRXQ v3
   correlacionados y resultados CRC-16/CCITT.

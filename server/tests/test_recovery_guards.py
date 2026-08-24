@@ -83,12 +83,27 @@ class TestRecoveryGuards(unittest.TestCase):
             "call sendAck", 1
         )[1]
         self.assertNotIn("Wifi_ProtoAbort", committed)
-        self.assertGreaterEqual(committed.count("jr c, .update_success"), 2)
+        self.assertGreaterEqual(
+            committed.count("jr c, .update_success")
+            + committed.count("jp c, .update_success"),
+            2,
+        )
 
         probe = section("modules/net.asm", ".p3_done:", ".p3_normal:")
         self.assertIn("call sendProbeAck", probe)
         self.assertNotIn("installUpdate", probe)
         self.assertNotIn("update_pending", source("boot.asm") + source("modules/net.asm"))
+
+    def test_update_reload_failure_uses_the_status_band(self) -> None:
+        net = source("modules/net.asm")
+        restart = net.split("restart_blob_src:", 1)[1].split("restart_blob_end:", 1)[0]
+        fatal = restart.split(".fatal:", 1)[1].split(".signature:", 1)[0]
+        self.assertIn("rst #8 : db #9B", fatal)
+        self.assertIn("ret", fatal)
+        self.assertNotIn("rst #10", fatal)
+        stop = net.split("UpdateRollbackStop:", 1)[1].split("sendAck:", 1)[0]
+        self.assertIn("ld c, ATTR_STATUS_FAIL", stop)
+        self.assertIn("call Display.showStatus", stop)
 
     def test_update_install_has_recoverable_rename_order(self) -> None:
         install = section("modules/esxdos.asm", "installUpdate:", "; HL = path (ASCIIZ).")
@@ -159,6 +174,66 @@ class TestRecoveryGuards(unittest.TestCase):
             abort.index("call Wifi_RearmServer"),
             abort.index("call Wifi_RestoreListen"),
         )
+
+    def test_next_cold_start_resets_inherited_esp_session(self) -> None:
+        init = section("modules/net.asm", "init:", ".err:")
+        self.assertIn("call Wifi_ResetInheritedEsp", init)
+        self.assertIn("call Wifi_RestoreListen", init)
+        self.assertLess(
+            init.index("IFDEF NEXT_UART"),
+            init.index("call Wifi_ResetInheritedEsp"),
+        )
+        self.assertLess(
+            init.index("call Wifi_ResetInheritedEsp"),
+            init.index("ELSE"),
+        )
+        self.assertGreater(
+            init.index("call Wifi_RestoreListen"),
+            init.index("ELSE"),
+        )
+
+        inherited = section(
+            "modules/net.asm", "Wifi_ResetInheritedEsp:", "Wifi_RestoreListen:"
+        )
+        self.assertIn("call @Uart.espHardReset", inherited)
+        self.assertIn("call @Uart.init", inherited)
+        self.assertIn("ld (baud_230400_active), a", inherited)
+        self.assertIn("call Wifi_AfterEspReset", inherited)
+        self.assertIn("jp getMyIp", inherited)
+        self.assertLess(
+            inherited.index("call @Uart.espHardReset"),
+            inherited.index("call Wifi_AfterEspReset"),
+        )
+
+        after_reset = section(
+            "modules/net.asm", "Wifi_AfterEspReset:", "Wifi_ConfigureListen:"
+        )
+        self.assertIn("call getMyIp", after_reset)
+        self.assertIn("jr nc, Wifi_ConfigureListen", after_reset)
+        reset = section(
+            "modules/net.asm", "Wifi_ResetESP:", "Wifi_AfterEspReset:"
+        )
+        self.assertIn("jr Wifi_AfterEspReset", reset)
+        self.assertIn("jr z, Wifi_ConfigureListen", reset)
+
+    def test_rearm_exits_transparent_mode_before_mux(self) -> None:
+        net = source("modules/net.asm")
+        rearm = section(
+            "modules/net.asm", "Wifi_RearmServer:", "Wifi_ResetESP:"
+        )
+        self.assertIn('msg_cipmode0: db "+CIPMODE=0", 0', net)
+        self.assertIn("ld hl, msg_cipmode0", rearm)
+        self.assertLess(
+            rearm.index("ld hl, msg_cipmode0"),
+            rearm.index("ld hl, msg_at_server_off"),
+        )
+        self.assertLess(
+            rearm.index("ld hl, msg_at_server_off"),
+            rearm.index("ld hl, cmd_list_basic"),
+        )
+        self.assertNotIn("msg_cipmode0", section(
+            "modules/net.asm", "cmd_list_basic:", "SendCmdListCheck:"
+        ))
 
     def test_closed_event_must_match_active_socket(self) -> None:
         prefix = section("modules/net.asm", ".maybeClosedPrefix:", ".maybeClosed:")
@@ -242,6 +317,109 @@ class TestRecoveryGuards(unittest.TestCase):
             status.index(guard),
             status.index("ld (operation_state_expected_close), a"),
         )
+
+    def test_inter_manifest_foreign_header_timeout_is_local_only(self) -> None:
+        net = source("modules/net.asm")
+        parser = section("modules/net.asm", ".waitIPD_gotPlus:", ".chunkLoop:")
+        self.assertIn("jp .inter_manifest_local_drop", parser)
+        drop = section(
+            "modules/net.asm", ".inter_manifest_local_drop:",
+            "; =============================================================================\n; RUTINAS DE ABORTO",
+        )
+        self.assertIn("ld a, (operation_state_active)", drop)
+        self.assertIn("ld a, (queue_manifest_loaded)", drop)
+        self.assertIn("jp nz, Wifi_ProtoAbort", drop)
+        self.assertIn("call QueueResetLocalManifest", drop)
+        self.assertIn("call ResetActiveSocket", drop)
+        self.assertIn("jp recv_keep_ui_preserve_lease", drop)
+        closed = section("modules/net.asm", ".closed_continue:", ".closed_continue_local:")
+        self.assertIn("ld a, (operation_state_active)", closed)
+        self.assertIn("ld a, (queue_manifest_loaded)", closed)
+        self.assertIn("ld a, (manifest_mode)", closed)
+        self.assertIn("jp nz, Wifi_ClosedAbort", closed)
+        self.assertIn("jr .inter_manifest_local_drop", closed)
+
+        drop = section(
+            "modules/net.asm", ".inter_manifest_local_drop:",
+            "; =============================================================================\n; RUTINAS DE ABORTO",
+        )
+        self.assertIn("ld a, (manifest_mode)", drop)
+        self.assertIn("ld a, (update_mode)", drop)
+
+    def test_active_manifest_index_mismatch_drains_without_lease_reset(self) -> None:
+        gate = section("modules/net.asm", ".p3_not_cancel:", ".p3_file:")
+        self.assertIn("ld a, (batch_curr)", gate)
+        self.assertIn("ld a, (operation_state_active)", gate)
+        self.assertIn("jp .p3_reject_unrelated", gate)
+        reject = section("modules/net.asm", ".p3_reject_unrelated:", ".p3_update_idle:")
+        self.assertIn("ld (discard_mode), a", reject)
+        self.assertIn("ld (hdr_phase), a", reject)
+        self.assertNotIn("Wifi_ProtoAbort", reject)
+
+    def test_cancel_envelope_requires_fixed_index_and_total(self) -> None:
+        phase2 = section("modules/net.asm", ".phase2:", ".phase3:")
+        self.assertIn("cp 9", phase2)
+        self.assertIn("jr nz, .meta_cancel_candidate", phase2)
+        candidate = section(
+            "modules/net.asm", ".meta_cancel_candidate:", ".phase3:"
+        )
+        self.assertIn("ld (name_pos), a", candidate)
+        self.assertIn("ld a, 3", candidate)
+        self.assertNotIn("ld a, 4", candidate)
+        cancel = section("modules/net.asm", "StartCancelFrame:", "ValidateManifestBudget:")
+        self.assertIn("ld a, (batch_curr)", cancel)
+        self.assertIn("ld a, (batch_total)", cancel)
+        self.assertIn("cp 1", cancel)
+        self.assertIn("ld de, 12", cancel)
+        self.assertIn("ld (discard_mode), a", cancel)
+        payload = section("modules/net.asm", "ValidateCancelPayload:", "ManifestMatchesActiveOperation:")
+        self.assertIn("msg_cancel_magic", payload)
+        self.assertIn("operation_state_op_id", payload)
+
+    def test_crc_failed_update_reports_rejection_not_wait_next(self) -> None:
+        status = section("modules/net.asm", ".crc_fail_last_status:", ".crc_fail_show_status:")
+        update = status.split(".crc_fail_operation_status:", 1)[0]
+        self.assertIn("ld a, (update_mode)", update)
+        self.assertIn("ld hl, msg_err_update", update)
+        self.assertIn("ld (update_mode), a", update)
+        self.assertNotIn("msg_status_wait_next", update)
+
+    def test_internal_esxdos_classifications_are_named_and_out_of_band(self) -> None:
+        esxdos = source("modules/esxdos.asm")
+        net = source("modules/net.asm")
+        for name, value in (
+            ("ESXDOS_INTERNAL_PROTECTED", "#E0"),
+            ("ESXDOS_INTERNAL_BAD_PATH", "#E1"),
+            ("ESXDOS_INTERNAL_LEAF_MISMATCH", "#E2"),
+            ("ESXDOS_INTERNAL_DISK_QUERY", "#E3"),
+            ("ESXDOS_INTERNAL_CWD_FAILURE", "#E4"),
+        ):
+            self.assertRegex(esxdos, rf"{name}\s+=\s+{value}")
+        self.assertIn("cp @EsxDOS.ESXDOS_INTERNAL_PROTECTED", net)
+        self.assertIn("cp @EsxDOS.ESXDOS_INTERNAL_BAD_PATH", net)
+        self.assertIn("cp @EsxDOS.ESXDOS_INTERNAL_LEAF_MISMATCH", net)
+        self.assertNotIn("ld a, 2\n    scf", esxdos)
+        protected = section(
+            "modules/esxdos.asm", "prepareFileProtectedResult:", ".dir_ok:"
+        )
+        self.assertIn("cp ESXDOS_INTERNAL_PROTECTED", protected)
+        self.assertIn("ret nz", protected)
+        self.assertIn("ESXDOS_INTERNAL_CWD_FAILURE", esxdos)
+
+    def test_autoupdate_name_is_exact_and_manifest_brzx_stays_data(self) -> None:
+        net = source("modules/net.asm")
+        update = section("modules/net.asm", "IsAutoUpdateAtHL:", "IsQueueManifest:")
+        self.assertIn("ld de, msg_autoupdate_name", update)
+        self.assertIn("jr CompareAsciiz", update)
+        self.assertIn('msg_autoupdate_name: db "BRZX", 0', net)
+        compare = section("modules/net.asm", "CompareAsciiz:", "ValidateCancelPayload:")
+        self.assertIn("ld a, (de)", compare)
+        self.assertIn("cp (hl)", compare)
+        self.assertIn("ld a, (hl)", compare)
+        self.assertNotIn("and #DF", update)
+        normal = section("modules/net.asm", ".p3_normal:", ".p3_classify:")
+        self.assertIn("queue_manifest_loaded", normal)
+        self.assertIn("jr .p3_file", normal)
 
     def test_crc_reply_link_failure_performs_a_full_listener_restore(self) -> None:
         dead_link = section("modules/net.asm", ".crc_fail_link_dead:", ".haveData:")

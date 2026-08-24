@@ -39,6 +39,8 @@ INSTALL_TIMEOUT_S = 30.0
 STARTUP_ACK_TIMEOUT_S = 20.0
 INSTALLER_READY_TIMEOUT_S = 5.0
 INSTALLER_READY_POLL_S = 0.05
+_DITTO_POLL_S = 0.05
+_DITTO_STOP_TIMEOUT_S = 1.0
 WINDOWS_REPLACE_ATTEMPTS = 5
 WINDOWS_REPLACE_DELAY_S = 0.5
 ORPHAN_GRACE_S = 24 * 60 * 60
@@ -144,7 +146,69 @@ def _safe_link_target(member: PurePosixPath, target: str) -> None:
             stack.append(part)
 
 
-def _validate_zip(archive: Path) -> None:
+def _check_cancel(cancel: Callable[[], bool] | None) -> None:
+    if cancel and cancel():
+        raise InterruptedError("Update cancelled")
+
+
+def _reap_process(
+    process: subprocess.Popen, *, terminate: bool = False
+) -> tuple[bytes, bytes]:
+    """Stop/reap a child, using kill only if bounded termination stalls."""
+    if terminate and process.poll() is None:
+        process.terminate()
+    try:
+        return process.communicate(timeout=_DITTO_STOP_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        return process.communicate()
+
+
+def _extract_macos_ditto(
+    archive: Path,
+    destination: Path,
+    *,
+    cancel: Callable[[], bool] | None = None,
+) -> None:
+    """Run ditto with cancellation polling and guaranteed child reaping."""
+    process: subprocess.Popen | None = None
+    try:
+        process = subprocess.Popen(
+            ["/usr/bin/ditto", "-x", "-k", str(archive), str(destination)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        while True:
+            _check_cancel(cancel)
+            try:
+                stdout, stderr = process.communicate(timeout=_DITTO_POLL_S)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        del stdout
+        if process.returncode:
+            detail = stderr.decode("utf-8", errors="replace").strip()
+            suffix = f": {detail}" if detail else ""
+            raise ClientUpdateError(
+                f"Could not extract macOS client (ditto exit {process.returncode}){suffix}"
+            )
+    except InterruptedError:
+        if process is not None:
+            _reap_process(process, terminate=True)
+        raise
+    except ClientUpdateError:
+        if process is not None and process.poll() is None:
+            _reap_process(process, terminate=True)
+        raise
+    except Exception as exc:
+        if process is not None and process.poll() is None:
+            _reap_process(process, terminate=True)
+        raise ClientUpdateError(f"Could not extract macOS client: {exc}") from exc
+
+
+def _validate_zip(
+    archive: Path, *, cancel: Callable[[], bool] | None = None
+) -> list[zipfile.ZipInfo]:
     total = 0
     try:
         with zipfile.ZipFile(archive) as zipped:
@@ -152,6 +216,7 @@ def _validate_zip(archive: Path) -> None:
             if len(infos) > MAX_ARCHIVE_ENTRIES:
                 raise ClientUpdateError("Client archive contains too many entries")
             for info in infos:
+                _check_cancel(cancel)
                 member = _safe_archive_path(info.filename.rstrip("/"))
                 total += info.file_size
                 if total > MAX_EXTRACTED_CLIENT_BYTES:
@@ -165,38 +230,66 @@ def _validate_zip(archive: Path) -> None:
                             f"Invalid archive link: {info.filename}"
                         ) from exc
                     _safe_link_target(member, target)
+            return infos
+    except InterruptedError:
+        raise
     except (OSError, zipfile.BadZipFile) as exc:
         raise ClientUpdateError(f"Invalid client ZIP archive: {exc}") from exc
 
 
-def _extract_zip(archive: Path, destination: Path, platform_key: str) -> None:
-    _validate_zip(archive)
+def _extract_zip(
+    archive: Path,
+    destination: Path,
+    platform_key: str,
+    *,
+    cancel: Callable[[], bool] | None = None,
+) -> None:
+    infos = _validate_zip(archive, cancel=cancel)
     if platform_key.startswith("macos-"):
         if sys.platform != "darwin":
             raise ClientUpdateError("macOS client archives must be staged on macOS")
-        try:
-            subprocess.run(
-                ["/usr/bin/ditto", "-x", "-k", str(archive), str(destination)],
-                check=True,
-                capture_output=True,
-            )
-        except (OSError, subprocess.CalledProcessError) as exc:
-            raise ClientUpdateError(f"Could not extract macOS client: {exc}") from exc
-        _validate_extracted_tree(destination)
+        _check_cancel(cancel)
+        _extract_macos_ditto(archive, destination, cancel=cancel)
+        if cancel is None:
+            _validate_extracted_tree(destination)
+        else:
+            _validate_extracted_tree(destination, cancel=cancel)
+        _check_cancel(cancel)
         return
     try:
         with zipfile.ZipFile(archive) as zipped:
-            for info in zipped.infolist():
+            for info in infos:
+                _check_cancel(cancel)
+                member = _safe_archive_path(info.filename.rstrip("/"))
                 mode = info.external_attr >> 16
                 if stat.S_ISLNK(mode):
                     raise ClientUpdateError("Windows client archive contains a link")
-            zipped.extractall(destination)
-        _validate_extracted_tree(destination)
+                target = destination.joinpath(*member.parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if info.is_dir() or info.filename.endswith(("/", "\\")):
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                with zipped.open(info, "r") as source, target.open("wb") as output:
+                    while True:
+                        _check_cancel(cancel)
+                        block = source.read(1024 * 1024)
+                        if not block:
+                            break
+                        output.write(block)
+        if cancel is None:
+            _validate_extracted_tree(destination)
+        else:
+            _validate_extracted_tree(destination, cancel=cancel)
+        _check_cancel(cancel)
+    except InterruptedError:
+        raise
     except (OSError, zipfile.BadZipFile) as exc:
         raise ClientUpdateError(f"Could not extract client ZIP: {exc}") from exc
 
 
-def _validate_extracted_tree(root: Path) -> None:
+def _validate_extracted_tree(
+    root: Path, *, cancel: Callable[[], bool] | None = None
+) -> None:
     """Bind post-extraction files to the validated staging root and size caps."""
     resolved_root = root.resolve()
     pending = [resolved_root]
@@ -204,10 +297,12 @@ def _validate_extracted_tree(root: Path) -> None:
     total = 0
     try:
         while pending:
+            _check_cancel(cancel)
             directory = pending.pop()
             with os.scandir(directory) as iterator:
                 children = list(iterator)
             for child in children:
+                _check_cancel(cancel)
                 entries += 1
                 if entries > MAX_ARCHIVE_ENTRIES:
                     raise ClientUpdateError("Extracted client contains too many entries")
@@ -239,11 +334,15 @@ def _validate_extracted_tree(root: Path) -> None:
                     )
     except ClientUpdateError:
         raise
+    except InterruptedError:
+        raise
     except (OSError, ValueError) as exc:
         raise ClientUpdateError(f"Could not validate extracted client: {exc}") from exc
 
 
-def _validate_tar(archive: Path) -> list[tarfile.TarInfo]:
+def _validate_tar(
+    archive: Path, *, cancel: Callable[[], bool] | None = None
+) -> list[tarfile.TarInfo]:
     total = 0
     kinds: dict[PurePosixPath, str] = {}
     try:
@@ -252,6 +351,7 @@ def _validate_tar(archive: Path) -> list[tarfile.TarInfo]:
             if len(members) > MAX_ARCHIVE_ENTRIES:
                 raise ClientUpdateError("Client archive contains too many entries")
             for member in members:
+                _check_cancel(cancel)
                 path = _safe_archive_path(member.name.rstrip("/"))
                 if member.isfile():
                     kinds[path] = "file"
@@ -275,21 +375,61 @@ def _validate_tar(archive: Path) -> list[tarfile.TarInfo]:
                 else:
                     kinds[path] = "directory"
             return members
+    except InterruptedError:
+        raise
     except (OSError, tarfile.TarError) as exc:
         raise ClientUpdateError(f"Invalid client tar archive: {exc}") from exc
 
 
-def _extract_tar(archive: Path, destination: Path) -> None:
-    members = _validate_tar(archive)
+def _extract_tar(
+    archive: Path,
+    destination: Path,
+    *,
+    cancel: Callable[[], bool] | None = None,
+) -> None:
+    members = _validate_tar(archive, cancel=cancel)
     try:
         with tarfile.open(archive, "r:gz") as tar:
-            try:
-                tar.extractall(destination, members=members, filter="tar")
-            except TypeError as exc:
-                raise ClientUpdateError(
-                    "This Python runtime does not support safe TAR extraction"
-                ) from exc
-        _validate_extracted_tree(destination)
+            for member in members:
+                _check_cancel(cancel)
+                relative = _safe_archive_path(member.name.rstrip("/"))
+                target = destination.joinpath(*relative.parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif member.issym():
+                    target.symlink_to(member.linkname)
+                elif member.islnk():
+                    link_target = destination.joinpath(
+                        *_safe_archive_path(member.linkname).parts
+                    )
+                    if not link_target.exists():
+                        raise ClientUpdateError(
+                            f"Unsafe archive hard-link target: {member.linkname!r}"
+                        )
+                    os.link(link_target, target)
+                elif member.isfile():
+                    source = tar.extractfile(member)
+                    if source is None:
+                        raise ClientUpdateError(
+                            f"Could not read archive member: {member.name}"
+                        )
+                    with source, target.open("wb") as output:
+                        while True:
+                            _check_cancel(cancel)
+                            block = source.read(1024 * 1024)
+                            if not block:
+                                break
+                            output.write(block)
+                    if os.name != "nt":
+                        target.chmod(member.mode & 0o7777)
+        if cancel is None:
+            _validate_extracted_tree(destination)
+        else:
+            _validate_extracted_tree(destination, cancel=cancel)
+        _check_cancel(cancel)
+    except InterruptedError:
+        raise
     except (OSError, tarfile.TarError) as exc:
         raise ClientUpdateError(f"Could not extract Linux client: {exc}") from exc
 
@@ -420,9 +560,9 @@ def stage_client_update(
             raise InterruptedError("Update cancelled")
         report("Client archive verified; preparing replacement…")
         if selected == "linux-x86_64":
-            _extract_tar(archive, extracted)
+            _extract_tar(archive, extracted, cancel=cancel)
         else:
-            _extract_zip(archive, extracted, selected)
+            _extract_zip(archive, extracted, selected, cancel=cancel)
         if cancel and cancel():
             raise InterruptedError("Update cancelled")
         bundle, launcher, marker = _bundle_layout(extracted, selected)

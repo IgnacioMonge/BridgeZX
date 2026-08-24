@@ -44,17 +44,22 @@ $(BUILD_DIR):
 $(BUILD_NEXT_DIR):
 	mkdir -p $(BUILD_NEXT_DIR)
 
-$(BUILD_DIR)/version.inc $(BUILD_NEXT_DIR)/version.inc: $(VERSION_SOURCE)
+$(BUILD_DIR)/version.inc $(BUILD_NEXT_DIR)/version.inc: $(VERSION_SOURCE) Makefile
 	@mkdir -p $(@D)
-	@sed -n 's/^SERVER_VERSION = "\([^"]*\)"/    db "\1", 0/p' $< > $@
+	@sed -n 's/^SERVER_VERSION = "\([0-9]\)\.\([0-9]\)\.[0-8]"/    db "\1.\2", 0/p' $< > $@
 	@test -s $@ || (echo "ERROR: version missing in '$(VERSION_SOURCE)'"; exit 1)
+
+$(BUILD_DIR)/banner_patch.inc $(BUILD_NEXT_DIR)/banner_patch.inc: $(VERSION_SOURCE) Makefile
+	@mkdir -p $(@D)
+	@sed -n 's/^SERVER_VERSION = "[0-9]\.[0-9]\.\([0-8]\)"/BANNER_PATCH_LEVEL = \1/p' $< > $@
+	@test -s $@ || (echo "ERROR: banner version must be N.N.0 through N.N.8"; exit 1)
 
 $(BUILD_DIR)/probe_version.inc $(BUILD_NEXT_DIR)/probe_version.inc: $(VERSION_SOURCE)
 	@mkdir -p $(@D)
 	@sed -n 's/^SERVER_VERSION = "\([^"]*\)"/    db "\1"/p' $< > $@
 	@test -s $@ || (echo "ERROR: version missing in '$(VERSION_SOURCE)'"; exit 1)
 
-$(BUILD_DIR)/brzx.bin: $(DEFAULT_DEPS) $(BUILD_DIR)/version.inc $(BUILD_DIR)/probe_version.inc | $(BUILD_DIR)
+$(BUILD_DIR)/brzx.bin: $(DEFAULT_DEPS) $(BUILD_DIR)/version.inc $(BUILD_DIR)/banner_patch.inc $(BUILD_DIR)/probe_version.inc | $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(SJASMPLUS) --nologo --inc=. --inc=.. --lst=brzx-audit.lst --sym=brzx-audit.sym ../$(SRC_MAIN)
 	@test -f $@ || (echo "ERROR: expected '$@' missing"; exit 1)
 
@@ -65,8 +70,8 @@ $(BUILD_DIR)/brzx: $(SRC_LOADER) payload_layout.inc | $(BUILD_DIR)
 brzx: $(BUILD_DIR)/brzx.bin $(BUILD_DIR)/brzx
 	@echo "brzx=$$(wc -c < $(BUILD_DIR)/brzx)  brzx.bin=$$(wc -c < $(BUILD_DIR)/brzx.bin)"
 
-$(BUILD_NEXT_DIR)/brzxn.bin: $(NEXT_DEPS) $(BUILD_NEXT_DIR)/version.inc $(BUILD_NEXT_DIR)/probe_version.inc | $(BUILD_NEXT_DIR)
-	cd $(BUILD_NEXT_DIR) && $(SJASMPLUS) --nologo --inc=. --inc=../.. --lst=brzxn-audit.lst --sym=brzxn-audit.sym ../../$(SRC_NEXT_MAIN)
+$(BUILD_NEXT_DIR)/brzxn.bin: $(NEXT_DEPS) $(BUILD_NEXT_DIR)/version.inc $(BUILD_NEXT_DIR)/banner_patch.inc $(BUILD_NEXT_DIR)/probe_version.inc | $(BUILD_NEXT_DIR)
+	cd $(BUILD_NEXT_DIR) && $(SJASMPLUS) --nologo --zxnext --inc=. --inc=../.. --lst=brzxn-audit.lst --sym=brzxn-audit.sym ../../$(SRC_NEXT_MAIN)
 	@test -f $@ || (echo "ERROR: expected '$@' missing"; exit 1)
 
 $(BUILD_NEXT_DIR)/brzxn: $(SRC_LOADER) $(SRC_NEXT_LOADER) payload_layout.inc | $(BUILD_NEXT_DIR)
