@@ -7,7 +7,8 @@
 ; Same wire result as the old bit-wise path / client crc16_ccitt_*.
 ; =============================================================================
 
-; RAM above the 8K receive buffer (#C000-#DFFF), below IM2 work (#FC00).
+; RX ends at #DFFF on both targets: Classic uses #C000/#2000 and Next
+; #D800/#0800. The CRC table follows it and remains below IM2 work (#FC00).
 crc16_table = #E000
 CRC16_TABLE_SIZE = 512
 

@@ -4,13 +4,14 @@
 ; ============================================
 
 ; The 6px title is exactly 72px. Its next cell holds the derived 3x5 patch
-; digit; the right nibble stays blank before the 4px banner metadata.
+; suffix (.digit) before the 4px banner metadata.
 BANNER_STRETCH_COLS = 9
 BANNER_PATCH_CELL = 9
 BANNER_PATCH_COL64 = BANNER_PATCH_CELL * 2
 BANNER_META_CELL = 10
 BANNER_META_CELLS = 17
 BANNER_META_COL64 = 21
+SAFE_MODE_COL64 = 64 - 9
 
 ; Right side of the top information band. An 8-character capacity field and
 ; 12 bar glyphs share all 20 font64 columns with a fixed boundary.
@@ -29,6 +30,10 @@ DISK_GLYPH_QUARTER = 131
 DISK_GLYPH_EMPTY = 132
 DISK_FIELD_ADDR = #4240 + DISK_FIELD_CELL
 
+BAUD_PREF_AUTO = 0
+BAUD_PREF_FAST = 1
+BAUD_PREF_SAFE = 2
+
     include "banner_patch.inc"
 
 msg_banner:
@@ -40,7 +45,10 @@ start:
     ld iy, #5C3A
     xor a
     ld (warm_restart_mode), a
-    call Wifi.OperationStateInit
+    IFDEF NEXT_UART
+    ld (baud_preference), a
+    ld (safe_mode_notice_pending), a
+    ENDIF
     call ConfigureServerPort
 
     call Display.clrscr
@@ -124,10 +132,33 @@ start:
 
 .ready:
     IFDEF NEXT_UART
-    call Wifi.Enable230400
-    jr nc, .recv
+    ld a, (baud_preference)
+    cp BAUD_PREF_SAFE
+    jr z, .selectSafeBaud
+    call Wifi.Enable2000000
+    jr nc, .fastBaudResult
     call Wifi.init
-    jr .ready
+    xor a
+.fastBaudResult:
+    or a
+    jr nz, .recv
+    ld a, (baud_preference)
+    cp BAUD_PREF_FAST
+    jr z, .fastBaudUnavailable
+.selectSafeBaud:
+    call Wifi.Enable230400
+    jr nc, .safeBaudReady
+    call Wifi.init
+.safeBaudReady:
+    ld a, 1
+    ld (safe_mode_notice_pending), a
+    jr .recv
+.fastBaudUnavailable:
+    ld hl, msg_fast_unavailable
+    ld c, Wifi.ATTR_STATUS_FAIL
+    call Display.showStatus
+    call Wifi.WaitKey
+    jp Wifi.ExitToNextZXOS
     ENDIF
 .recv:
     ei
@@ -160,6 +191,24 @@ ConfigureServerPort:
     ret z
     cp 13
     ret z
+    IFDEF NEXT_UART
+    cp '-'
+    jr nz, .notSpeedOption
+    push hl
+    inc hl
+    ld de, .optFast
+    call .matchOption
+    jr z, .fastOption
+    pop hl
+    push hl
+    inc hl
+    ld de, .optSafe
+    call .matchOption
+    jr z, .safeOption
+    pop hl
+.notSpeedOption:
+    ld a, (hl)
+    ENDIF
     cp '1'
     jr c, .path
     cp '9' + 1
@@ -234,11 +283,54 @@ ConfigureServerPort:
     inc hl
     jr .findPath
 
+    IFDEF NEXT_UART
+.fastOption:
+    ld a, BAUD_PREF_FAST
+    jr .storeSpeedOption
+.safeOption:
+    ld a, BAUD_PREF_SAFE
+.storeSpeedOption:
+    ld (baud_preference), a
+    pop de                       ; discard the saved option start
+    jp .skipSpaces
+
+; DE=uppercase option tail, HL=argument text after '-'. Z=1 only for a complete
+; case-insensitive token followed by space, CR or terminator.
+.matchOption:
+    ld a, (de)
+    or a
+    jr z, .matchDelimiter
+    ld b, a
+    ld a, (hl)
+    and #DF
+    cp b
+    ret nz
+    inc de
+    inc hl
+    jr .matchOption
+.matchDelimiter:
+    ld a, (hl)
+    or a
+    ret z
+    cp 13
+    ret z
+    cp ' '
+    ret
+
+.optFast: db "FAST", 0
+.optSafe: db "SAFE", 0
+    ENDIF
+
 port_arg_start:
     dw 0
 download_arg_ptr:
     dw 0
 warm_restart_mode: db 0
+    IFDEF NEXT_UART
+baud_preference: db BAUD_PREF_AUTO
+safe_mode_notice_pending: db 0
+msg_fast_unavailable: db "FAST unavailable", 0
+    ENDIF
 msg_dir_error:
     db "DIR ERR", 0
 
@@ -315,6 +407,30 @@ stretchBannerTitle:
     ld de, #4700
     jp Display.stretchFourCols
 
+    IFDEF NEXT_UART
+; One-shot SAFE MODE notice: the first transfer clears it with the lower panel.
+drawSafeModeIfPending:
+    ld a, (safe_mode_notice_pending)
+    or a
+    ret z
+    xor a
+    ld (safe_mode_notice_pending), a
+
+    ld a, 1
+    ld (Wifi.font64_reduced), a
+    ld a, 5                     ; row 20 scanlines 6..7 + row 21 scanlines 0..2
+    ld (Wifi.font64_y_offset), a
+    ld a, 20                    ; two pixels above the previous position
+    ld e, SAFE_MODE_COL64
+    ld hl, msg_safe_mode
+    call Wifi.drawStr64At
+    xor a
+    ld (Wifi.font64_reduced), a
+    ld (Wifi.font64_y_offset), a
+    ret
+msg_safe_mode: db "SAFE MODE", 0
+    ENDIF
+
 ; Platform and copyright occupy the title gap. Disk usage lives in the right
 ; side of the information band and is refreshed after every free-space check.
 drawBannerMeta:
@@ -329,14 +445,23 @@ drawBannerMeta:
     ld (Wifi.font64_y), a
     inc a
     ld (Wifi.font64_reduced), a
-    IF BANNER_PATCH_LEVEL > 0
     ld a, BANNER_PATCH_COL64
     ld (Wifi.font64_col), a
     ld a, '.'
     call Wifi.putChar64
     ld a, '0' + BANNER_PATCH_LEVEL
     call Wifi.drawChar64
-    ENDIF
+    ; Restore the one-pixel left margin used by the native superscript.
+    ld hl, #4100 + BANNER_PATCH_CELL
+    ld b, 5
+.shiftPatch:
+    srl (hl)                     ; font64 leaves bit 0 clear: no pixel is lost
+    inc h
+    djnz .shiftPatch
+    ; Move the patch one additional pixel right, preserving any edge pixel.
+    ld hl, #4100 + BANNER_PATCH_CELL
+    ld b, 5
+    call shiftBannerCellRight
     call EsxDOS.queryDiskUsage
     call drawBannerPlatform
     ld hl, msg_credit
@@ -345,6 +470,23 @@ drawBannerMeta:
     call Wifi.drawStr64At         ; ASCIIZ tail returns A=0
     ld (Wifi.font64_reduced), a
     jp drawDiskUsage
+
+; Shift one cell-width glyph right by one pixel without losing bit 0 or
+; disturbing the neighbouring cell used by banner metadata.
+shiftBannerCellRight:
+.row:
+    srl (hl)
+    inc l
+    jr nc, .clearEdge
+    set 7, (hl)
+    jr .nextRow
+.clearEdge:
+    res 7, (hl)
+.nextRow:
+    dec l
+    inc h
+    djnz .row
+    ret
 
 drawBannerPlatform:
     IFDEF NEXT_UART
@@ -461,6 +603,7 @@ refreshDiskUsageBar:
     rrca
     rrca
     ld b, a
+    ld a, (disk_bar_max_quarters)
     push bc
     call EsxDOS.usedDiskQuarters
     pop bc
@@ -698,7 +841,7 @@ put_started: db 0
 disk_bar_quarters: db #FF
 disk_bar_max_quarters: db 0
     IFDEF NEXT_UART
-msg_platform_next: db "for Spectrum Next (NEXTOS", 0
+msg_platform_next: db "for Spectrum Next (NextZXOS", 0
     ELSE
 msg_platform_classic: db "for divMMC (esxDOS", 0
     ENDIF

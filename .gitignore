@@ -25,6 +25,7 @@ Thumbs.db
 # Claude / MEX local state
 .claude/
 .mex/graph.db
+.mex/graph.db-*
 .aider*
 /.worktrees/
 

@@ -1315,8 +1315,6 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"BridgeZX {__version__}")
         self.resize(920, 680)
         self.setMinimumSize(800, 560)
-        self.setAcceptDrops(True)
-
         if sys.platform == "darwin":
             help_menu = self.menuBar().addMenu("&Help")
             self.action_about = QAction("About BridgeZX", self)
@@ -1354,6 +1352,7 @@ class MainWindow(QMainWindow):
         self._close_after_update = False
         self._completed_update_cleanups: list[CompletedUpdateCleanup] = []
         self._server_target_value: str | None = None
+        self._legacy_flow = False
         self._send_locked = False
         self._busy = False
         self._send_mode = True
@@ -1432,7 +1431,6 @@ class MainWindow(QMainWindow):
                 background: transparent; color: {TEXT}; border: none;
                 padding: 8px 2px; font-family: "{MONO_FONT}";
             }}
-            QComboBox::drop-down {{ border: none; width: 20px; }}
             QComboBox QAbstractItemView {{
                 background: {SURFACE2}; color: {TEXT};
                 selection-background-color: {ACCENT}; border: 1px solid {BORDER};
@@ -1660,35 +1658,10 @@ class MainWindow(QMainWindow):
     @_server_target.setter
     def _server_target(self, value: str | None) -> None:
         self._server_target_value = value
+        self._legacy_flow = False
         banner = getattr(self, "banner", None)
         if banner is not None:
             banner.set_target(value)
-
-    # ------------------------------------------------------------------ drag on window
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
-        if event.mimeData().hasUrls():
-            event.setDropAction(Qt.DropAction.CopyAction)
-            event.accept()
-        else:
-            event.ignore()
-
-    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # type: ignore[override]
-        # Required on some Windows shells so the cursor stays a drop target.
-        if event.mimeData().hasUrls():
-            event.setDropAction(Qt.DropAction.CopyAction)
-            event.accept()
-        else:
-            event.ignore()
-
-    def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
-        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
-        paths = [p for p in paths if p]
-        if paths:
-            self._add_paths(paths)
-            event.setDropAction(Qt.DropAction.CopyAction)
-            event.accept()
-        else:
-            event.ignore()
 
     # ------------------------------------------------------------------ data
     def _load_history(self) -> None:
@@ -1768,6 +1741,8 @@ class MainWindow(QMainWindow):
             tip = {"classic": f"ZX {suffix}", "next": f"NEXT {suffix}"}.get(
                 self._server_target, tip
             )
+            if self._legacy_flow:
+                tip += " · LEGACY"
         self.dot.setStyleSheet(
             f"color: {colors.get(level, TEXT_DIM)}; font-size: 14px; background: transparent;"
         )
@@ -2416,7 +2391,6 @@ class MainWindow(QMainWindow):
         self.btn_up.setEnabled(editable and can_up)
         self.btn_down.setEnabled(editable and can_down)
         self.table.setAcceptDrops(editable)
-        self.setAcceptDrops(editable)
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -2500,10 +2474,18 @@ class MainWindow(QMainWindow):
         assert isinstance(result, ProbeResult)
         if result.status is ProbeStatus.READY and result.target in {"classic", "next"}:
             self._server_target = result.target
+            self._legacy_flow = bool(
+                result.capabilities & C.FLOW_CONTROL_CAPABILITIES
+            )
             self._send_locked = False
             self._set_conn("ready", "Ready")
+            mode = (
+                " — legacy ESP firmware compatibility mode"
+                if self._legacy_flow
+                else ""
+            )
             self.status.setText(
-                f"Ready at {result.ip}:{result.port} ({result.target})"
+                f"Ready at {result.ip}:{result.port} ({result.target}){mode}"
             )
             remember_ip(result.ip)
             self._load_history()
@@ -2817,21 +2799,19 @@ class MainWindow(QMainWindow):
             self._cleanup_thread()
             return
         self._cleanup_thread()
-        self.progress.hide()
-        self.progress.setFixedHeight(PROGRESS_HEIGHT)
+        QMessageBox.information(self, "BridgeZX", "Transfer cancelled")
+        self._send_locked = False
+        self._set_busy(False)
+        self._set_conn("ready", "Ready")
+        self.progress.show()
+        self._clear_progress_ui()
         self.lbl_file.setStyleSheet(
-            f"color: {RED}; font-weight: 600; background: transparent;"
+            f"color: {TEXT}; font-weight: 600; background: transparent;"
         )
-        self.lbl_file.setText("Transfer cancelled")
-        self.lbl_speed.clear()
-        self.lbl_eta.clear()
-        self.lbl_bytes.clear()
-        self.status.setText("Transfer cancelled — checking server…")
-        for path, st in list(self._file_status.items()):
-            if st in {"sending", "unknown"}:
-                self._file_status[path] = "cancelled"
+        self.lbl_file.clear()
+        self.status.clear()
+        self._file_status = {path: "" for path, _remote in self._queue}
         self._refresh_status_rows()
-        self._begin_server_check("Transfer cancelled")
 
     def _on_recovered(self, result: object) -> None:
         if self._closing:
@@ -2846,6 +2826,9 @@ class MainWindow(QMainWindow):
         outcome = self._recovery_outcome
         if result.status is ProbeStatus.READY and result.target in {"classic", "next"}:
             self._server_target = result.target
+            self._legacy_flow = bool(
+                result.capabilities & C.FLOW_CONTROL_CAPABILITIES
+            )
             self._send_locked = False
             self._set_conn("ready", "Ready")
             self.status.setText(

@@ -25,7 +25,63 @@ BIN_PATH_DRIVE = '*'
 text:
     jp start
 
+    IFDEF NEXT_UART
+; Payloads replace their stack and interrupt mode. Keep this return path in
+; the resident loader so warm payload updates can still leave the dot command.
+nextzxos_return:
+    di
+    ld iy, #5C3A
+    ld sp, (nextzxos_sp)
+    im 1
+    ld bc, #243B
+    ld a, #07
+    out (c), a
+    ld bc, #253B
+    ld a, (nextzxos_cpu_speed)
+    out (c), a
+    ; NextZXOS themes need not mirror the visible screen attribute in ATTR_P.
+    ; Use the caller's actual ULA attribute for CLS, then restore its print state.
+    ld a, (nextzxos_screen_attr)
+    ld (23693), a
+    ld (23695), a
+    ld a, (nextzxos_bordcr)
+    ld (23624), a
+    ld a, 2
+    ld (23659), a                 ; ROM CLS requires the standard lower screen
+    rst #18
+    dw #0D6B                   ; NextZXOS-supported ROM CLS: reset console state
+    ld a, (nextzxos_attr_p)
+    ld (23693), a
+    ld a, (nextzxos_attr_t)
+    ld (23695), a
+    ld ix, (nextzxos_ix)
+    ld iy, (nextzxos_iy)
+    xor a
+    ei
+    ret
+    ASSERT nextzxos_return = NEXTZXOS_RETURN_ADDR
+    ENDIF
+
 start:
+    IFDEF NEXT_UART
+    ld (nextzxos_sp), sp
+    ld (nextzxos_ix), ix
+    ld (nextzxos_iy), iy
+    ld bc, #243B
+    ld a, #07
+    out (c), a
+    ld bc, #253B
+    in a, (c)
+    ld (nextzxos_cpu_speed), a
+    ld a, (23693)
+    ld (nextzxos_attr_p), a
+    ld a, (23695)
+    ld (nextzxos_attr_t), a
+    ld a, (23624)
+    ld (nextzxos_bordcr), a
+    ld a, (#5800)
+    ld (nextzxos_screen_attr), a
+    ENDIF
     ; Copy dot-command arguments before any esxDOS call can reuse their buffer.
     ld de, command_line_buffer
     ld a, h
@@ -280,20 +336,26 @@ print_msg:
     ld a, (hl)
     inc hl
     or a
-    ret z
+    jr z, .done
     rst #10
     jr .loop
+.done:
+    IFDEF NEXT_UART
+    ld ix, (nextzxos_ix)
+    ld iy, (nextzxos_iy)
+    ENDIF
+    ret
 
 payload_path_abs:
     IFDEF NEXT_UART
-    db "/BIN/BRZXN.BIN", 0
+    db "/DOT/BRZXN.BIN", 0
     ELSE
     db "/BIN/BRZX.BIN", 0
     ENDIF
 payload_path_rel = payload_path_abs + 5
 payload_backup_abs:
     IFDEF NEXT_UART
-    db "/BIN/BRZXN.BAK", 0
+    db "/DOT/BRZXN.BAK", 0
     ELSE
     db "/BIN/BRZX.BAK", 0
     ENDIF
@@ -334,6 +396,24 @@ read_ptr:
     dw 0
 backup_mode:
     db 0
+    IFDEF NEXT_UART
+nextzxos_sp:
+    dw 0
+nextzxos_ix:
+    dw 0
+nextzxos_iy:
+    dw 0
+nextzxos_cpu_speed:
+    db 0
+nextzxos_attr_p:
+    db 0
+nextzxos_attr_t:
+    db 0
+nextzxos_bordcr:
+    db 0
+nextzxos_screen_attr:
+    db 0
+    ENDIF
 command_line_buffer:
     ds COMMAND_LINE_MAX + 1
 

@@ -5,7 +5,20 @@
 
 ## 1. Compatibility
 
-Normal transfers require `BRIDGEZX/2`, capability `q3`, and a matching target.
+Normal transfers require `BRIDGEZX/2`, capability `q3`, `q3f`, or `q3f1k`, and
+a matching target. `q3` streams each payload continuously. `q3f` and `q3f1k`
+preserve the same BRXQ v3 framing but send manifest bodies and file payloads in
+256-byte and 1024-byte blocks respectively:
+after every non-final block, the client waits for `OK`; the final block receives
+only the existing truthful manifest or file `OK`/`ER`. A server advertises the
+transport it implements, and clients must not infer a flow mode from a version
+string.
+The Next server advertises `q3` after passive-mode configuration succeeds or
+`q3f1k` after the firmware explicitly rejects that command. For `q3f1k`, the
+server grants one `OK\r\n` credit after each manifest/file header; the client
+then sends at most 1024 bytes and waits for the next credit before continuing.
+The final `OK\r\n` remains the manifest/file result. Clients retain `q3f`
+support for the earlier 256-byte experimental server.
 Desktop and Spectrum component versions are independently releasable; the wire
 capability, not version-string equality, is the compatibility boundary. BRXQ v2,
 `BRXQUEUEdd`, `dir1`, `BRIDGEZX/1`, bare `OK`, and manifestless normal files are
@@ -156,7 +169,16 @@ Payload:
 A matching cancel with the exact envelope above receives ACK and terminates the
 operation. Invalid-envelope or foreign cancel receives ER and cannot mutate or
 renew the active operation. During an open file/manifest session, cancellation
-remains an abortive socket close.
+from BREAK sends `CA\r\n` and waits for the client to consume it and close, so
+the client reports cancellation even while it is still sending. Older servers
+may still produce an abortive socket close, which remains UNKNOWN after a
+complete payload.
+
+After acknowledging the cancellation, the desktop client preserves the queue,
+clears its per-file and summary status, and permits a fresh send without probing.
+The server keeps `Cancelled` visible until a key press or that next queue wakes it.
+An orderly close of the active transfer socket is classified as desktop
+cancellation; timeout, Wi-Fi, storage, and protocol failures remain `Aborted`.
 
 ## 8. Server state and UI
 
@@ -183,6 +205,7 @@ and shows one terminal screen.
 | Foreign/invalid cancel | reply ER, preserve operation |
 | Link/timeout/storage fatal | abort; no later manifest |
 | Lost reply after payload | client reports UNKNOWN; never retry |
+| BREAK during an active transfer | server sends `CA`; client reports Cancelled |
 | Lease expiry/BREAK/matching cancel | partial Cancelled/Aborted result |
 
 Confirmed files remain installed after an abort. Re-sending starts a new `op_id`
@@ -203,5 +226,7 @@ and may overwrite them; skip-existing and resume are explicitly unsupported.
 
 | Date | Change |
 |---|---|
+| 2026-08-30 | Add the explicit `q3f` 256-byte software-flow variant for stock Next ESP-AT firmware without passive receive. |
+| 2026-09-03 | Add the versioned `q3f1k` 1024-byte paced variant; retain `q3f` client compatibility. |
 | 2026-08-17 | Make capability compatibility and trusted-LAN autoupdate explicit; isolate pre-attribution partial continuations and require the exact cancel envelope. |
 | 2026-08-11 | Replace independent BRXQ v2 sessions with correlated BRXQ v3 global operations and `BRXCANCEL`. |

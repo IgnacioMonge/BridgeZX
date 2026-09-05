@@ -140,27 +140,6 @@ def leaf_of(remote_path: str) -> str:
     return remote_path.rstrip("/").rsplit("/", 1)[-1]
 
 
-def resolve_filename_collisions(paths: Iterable[str | Path]) -> dict[str, str]:
-    """Map local paths to exact leaf names, suffixing only exact collisions."""
-    result: dict[str, str] = {}
-    used: set[str] = set()
-
-    for path in paths:
-        key = str(path)
-        leaf = Path(key).name
-        validate_remote_path(leaf)
-        suffix = 0
-        name = leaf
-        while name in used:
-            suffix += 1
-            name = suffix_remote_component(leaf, suffix)
-            validate_remote_path(name)
-        used.add(name)
-        result[key] = name
-
-    return result
-
-
 def _local_dir_at(key: str, parts: Sequence[str], depth: int) -> str:
     """Local directory that produced component ``depth`` of ``parts``.
 

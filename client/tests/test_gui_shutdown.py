@@ -525,6 +525,29 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertIn("Ready at 192.0.2.45", window.status.text())
         window.close()
 
+    def test_legacy_probe_keeps_compatibility_mode_visible(self) -> None:
+        app, window = self.make_window()
+        result = ProbeResult(
+            ProbeStatus.READY,
+            "Ready",
+            ip="192.0.2.45",
+            target="next",
+            capabilities=frozenset({"q3f1k"}),
+        )
+
+        with (
+            patch.object(window, "_cleanup_thread", return_value=True),
+            patch.object(gui, "remember_ip"),
+            patch.object(gui, "load_config", return_value={}),
+        ):
+            window._on_probe(result)
+
+        self.assertEqual(window.conn_tip.text(), "NEXT READY · LEGACY")
+        self.assertIn("legacy ESP firmware", window.status.text())
+        window._set_transfer_connection("file")
+        self.assertEqual(window.conn_tip.text(), "NEXT CONNECTED · LEGACY")
+        window.close()
+
     def test_successful_probe_keeps_target_during_history_refresh(self) -> None:
         app, window = self.make_window()
         window.ip.setEditText("192.168.0.200")
@@ -1009,7 +1032,7 @@ class TestGuiShutdown(unittest.TestCase):
         self.assertIn("Queue not sent", window.status.text())
         self.assertIn("No new probe is required", warning.call_args.args[2])
 
-    def test_cancel_hides_progress_and_next_send_restores_it(self) -> None:
+    def test_remote_cancel_dialog_restores_clean_retry_state(self) -> None:
         app, window = self.make_window()
         local = "C:/games/test.tap"
         window.ip.setCurrentText("192.0.2.1")
@@ -1026,41 +1049,24 @@ class TestGuiShutdown(unittest.TestCase):
 
         with (
             patch.object(window, "_cleanup_thread"),
-            patch.object(window, "_start_worker") as start_worker,
+            patch.object(gui.QMessageBox, "information") as information,
+            patch.object(window, "_begin_server_check") as server_check,
         ):
             window._on_cancelled("Outcome unknown; payload may have been installed")
 
-        self.assertTrue(window.progress.isHidden())
-        self.assertEqual(window.lbl_file.text(), "Transfer cancelled")
-        self.assertIn(gui.RED, window.lbl_file.styleSheet())
-        self.assertEqual(window.lbl_speed.text(), "")
-        self.assertEqual(window.lbl_eta.text(), "")
-        self.assertEqual(window.lbl_bytes.text(), "")
-        self.assertEqual(window.status.text(), "Transfer cancelled — checking server…")
-        self.assertEqual(window.conn_tip.text(), "Checking server…")
-        self.assertEqual(window._file_status[local], "cancelled")
-        self.assertTrue(window._recovering)
-        self.assertTrue(window._send_locked)
-        self.assertTrue(window.btn_send.isEnabled())
-        self.assertEqual(window.btn_send.text(), "Cancel")
-        recovery_worker = start_worker.call_args.args[0]
-        self.assertIsInstance(recovery_worker, gui.ProbeWorker)
-        self.assertTrue(recovery_worker.wait_ready)
-
-        with patch.object(window, "_cleanup_thread"):
-            window._on_recovered(
-                ProbeResult(
-                    ProbeStatus.READY,
-                    "Ready",
-                    ip="192.0.2.1",
-                    target="next",
-                )
-            )
-
-        self.assertFalse(window._recovering)
+        information.assert_called_once_with(window, "BridgeZX", "Transfer cancelled")
+        server_check.assert_not_called()
+        self.assertFalse(window.progress.isHidden())
+        self.assertEqual(window.progress.value(), 0)
+        self.assertEqual(window.lbl_file.text(), "")
+        self.assertIn(gui.TEXT, window.lbl_file.styleSheet())
+        self.assertEqual(window.lbl_speed.text(), "0.0 KB/s")
+        self.assertEqual(window.lbl_eta.text(), "ETA --:--")
+        self.assertEqual(window.lbl_bytes.text(), "0 / 0 B")
+        self.assertEqual(window.status.text(), "")
         self.assertFalse(window._send_locked)
         self.assertEqual(window.conn_tip.text(), "NEXT READY")
-        self.assertEqual(window.status.text(), "Transfer cancelled — server ready")
+        self.assertEqual(window._file_status[local], "")
         self.assertTrue(window._send_mode)
         self.assertEqual(window.btn_send.text(), "Send queue")
         self.assertTrue(window.btn_send.isEnabled())
@@ -1858,13 +1864,13 @@ class TestGuiShutdown(unittest.TestCase):
     def test_client_only_update_does_not_require_a_server_probe(self) -> None:
         app, window = self.make_window()
         window._set_updating(True)
-        name = "BridgeZX-1.2-Windows-x64.zip"
+        name = "BridgeZX-1.3-Windows-x64.zip"
         item = ReleaseAsset(name, f"https://example/{name}", 1, "0" * 64)
         window._update_release = gui.Release(
-            "1.2",
+            "1.3",
             {name: item},
             client=ClientRelease(
-                "1.2",
+                "1.3",
                 {
                     "windows-x64": name,
                     "linux-x86_64": name,
@@ -1890,13 +1896,13 @@ class TestGuiShutdown(unittest.TestCase):
     def test_source_client_reports_manual_update_without_overwriting_itself(self) -> None:
         app, window = self.make_window()
         window._set_updating(True)
-        name = "BridgeZX-1.2-Windows-x64.zip"
+        name = "BridgeZX-1.3-Windows-x64.zip"
         item = ReleaseAsset(name, f"https://example/{name}", 1, "0" * 64)
         window._update_release = gui.Release(
-            "1.2",
+            "1.3",
             {name: item},
             client=ClientRelease(
-                "1.2",
+                "1.3",
                 {
                     "windows-x64": name,
                     "linux-x86_64": name,
@@ -1921,8 +1927,8 @@ class TestGuiShutdown(unittest.TestCase):
     def test_source_client_cannot_partially_apply_a_paired_protocol_update(self) -> None:
         app, window = self.make_window()
         window._set_updating(True)
-        client_name = "BridgeZX-1.2-Windows-x64.zip"
-        server_name = "brzx-1.2.bin"
+        client_name = "BridgeZX-1.3-Windows-x64.zip"
+        server_name = "brzx-1.3.bin"
         client_assets = {
             platform_key: client_name
             for platform_key in (
@@ -1933,7 +1939,7 @@ class TestGuiShutdown(unittest.TestCase):
             )
         }
         window._update_release = gui.Release(
-            "1.2",
+            "1.3",
             {
                 client_name: ReleaseAsset(
                     client_name, f"https://example/{client_name}", 1, "0" * 64
@@ -1942,8 +1948,8 @@ class TestGuiShutdown(unittest.TestCase):
                     server_name, f"https://example/{server_name}", 1, "0" * 64
                 ),
             },
-            client=ClientRelease("1.2", client_assets),
-            servers={"classic": ServerRelease("1.2", server_name)},
+            client=ClientRelease("1.3", client_assets),
+            servers={"classic": ServerRelease("1.3", server_name)},
             protocol="q4",
         )
         probe_result = ProbeResult(
@@ -1971,10 +1977,10 @@ class TestGuiShutdown(unittest.TestCase):
         app, window = self.make_window()
         window.ip.setCurrentText("192.0.2.1")
         window._set_updating(True)
-        client_name = "BridgeZX-1.2-Windows-x64.zip"
-        server_name = "brzx-1.2.bin"
+        client_name = "BridgeZX-1.3-Windows-x64.zip"
+        server_name = "brzx-1.3.bin"
         window._update_release = gui.Release(
-            "1.2",
+            "1.3",
             {
                 client_name: ReleaseAsset(
                     client_name, f"https://example/{client_name}", 1, "0" * 64
@@ -1984,7 +1990,7 @@ class TestGuiShutdown(unittest.TestCase):
                 ),
             },
             client=ClientRelease(
-                "1.2",
+                "1.3",
                 {
                     "windows-x64": client_name,
                     "linux-x86_64": client_name,
@@ -1992,7 +1998,7 @@ class TestGuiShutdown(unittest.TestCase):
                     "macos-x86_64": client_name,
                 },
             ),
-            servers={"classic": ServerRelease("1.2", server_name)},
+            servers={"classic": ServerRelease("1.3", server_name)},
             protocol="q3",
         )
         probe_result = ProbeResult(
@@ -2017,7 +2023,7 @@ class TestGuiShutdown(unittest.TestCase):
             Path("stage/BridgeZX"),
             Path("stage/BridgeZX/BridgeZX.exe"),
             Path("installed/BridgeZX"),
-            "1.2",
+            "1.3",
             "q3",
             "windows-x64",
         )

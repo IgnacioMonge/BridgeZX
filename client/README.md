@@ -1,4 +1,4 @@
-# BridgeZX 1.1.2 client
+# BridgeZX 1.2.0 client — Blazing Star
 
 [Español](READMEsp.md) · [Main BridgeZX guide](../README.md) · [Downloads](https://github.com/IgnacioMonge/BridgeZX/releases/latest)
 
@@ -57,6 +57,9 @@ Start the matching BridgeZX server on the Spectrum. Type its IP address
 in the client, add files or folders (or drop them on the queue), wait
 until the status says the Spectrum is ready, then press **Send queue**.
 
+If a Next uses legacy ESP firmware, the client reports **legacy ESP firmware
+compatibility mode** and automatically uses its matching paced transfer path.
+
 After a successful probe, the banner shows a cropped studio image of the
 detected Classic or Next. Changing the IP, disconnecting or a failed probe
 restores the colour mosaic. The short fade does not interrupt the queue.
@@ -86,6 +89,10 @@ its adapted Spectrum path and result.*
 
 *Cancellation leaves the server ready and the queue available for another
 send.*
+
+On Next, BREAK cancels an active transfer and the client reports that the
+Spectrum initiated the cancellation. BREAK while the server is idle returns
+to NextZXOS instead.
 
 Closing the application during an active transfer asks for confirmation.
 Choosing **No** leaves the window and transfer running; choosing **Yes**
@@ -123,11 +130,11 @@ authenticate the sender. Keep the Spectrum server on a trusted LAN. Proper
 authentication requires a future protocol revision and secure key
 provisioning, not a shared static token.
 
-A Spectrum server update replaces only `BRZX.BIN` or `BRZXN.BIN`. The
-server stages the new payload as `.NEW`, starts it and keeps a `.BAK`
-copy for recovery. Install both the loader and the payload manually on
-the first installation, when moving from 1.0 to 1.1, or whenever the
-release notes say that the loader or memory layout changed.
+A Spectrum server update replaces only `BRZX.BIN` or `BRZXN.BIN`. The server
+stages the new payload as `.NEW`, starts it and keeps a `.BAK` copy for
+recovery. Install both the loader and the payload manually on the first
+installation, when moving from 1.0 to 1.1, when moving Next to 1.2.0, or
+whenever the release notes say that the loader or memory layout changed.
 
 To send a local server build from the command line:
 
@@ -229,7 +236,8 @@ python3 -m unittest discover -s tests -v
 
 ## 8. Technical notes
 
-- The current client version is 1.1.2 and the wire capability is `q3`.
+- The current client version is 1.2.0. It supports both modern and older Next
+  ESP firmware automatically.
 - LAIN v2 framing carries correlated BRXQ v3 queue manifests and
   CRC-16/CCITT results.
 - The GUI and CLI share `bridgezx/transfer.py`; there is no separate

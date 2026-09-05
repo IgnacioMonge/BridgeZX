@@ -32,7 +32,7 @@ COMMON_DEPS := \
   modules/esxdos.asm
 
 DEFAULT_DEPS := $(SRC_MAIN) $(COMMON_DEPS) drivers/divmmc.asm
-NEXT_DEPS := $(SRC_NEXT_MAIN) $(COMMON_DEPS) drivers/next.asm
+NEXT_DEPS := $(SRC_NEXT_MAIN) $(SRC_MAIN) $(COMMON_DEPS) drivers/next.asm
 
 .PHONY: all clean brzx next-poc
 

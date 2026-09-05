@@ -1,4 +1,4 @@
-# Cliente BridgeZX 1.1.2
+# Cliente BridgeZX 1.2.0 — Blazing Star
 
 [English](README.md) · [Guía principal de BridgeZX](../READMEsp.md) · [Descargas](https://github.com/IgnacioMonge/BridgeZX/releases/latest)
 
@@ -61,6 +61,10 @@ dirección IP en el cliente, añade ficheros o carpetas —también puedes
 soltarlos sobre la cola—, espera a que el estado indique que el Spectrum
 está listo y pulsa **Send queue**.
 
+Si un Next usa firmware ESP legacy, el cliente muestra **legacy ESP firmware
+compatibility mode** y activa automáticamente su ruta de transferencia
+regulada correspondiente.
+
 Después de una detección correcta, el banner muestra una imagen de estudio
 recortada del Classic o Next detectado. Cambiar la IP, desconectar o una
 detección fallida restaura el mosaico de colores. El fundido breve no
@@ -91,6 +95,10 @@ fichero, su ruta Spectrum adaptada y el resultado.*
 
 *La cancelación deja el servidor preparado y mantiene la cola disponible para
 otro envío.*
+
+En Next, BREAK cancela una transferencia activa y el cliente indica que la
+cancelación se inició en el Spectrum. Si el servidor está esperando, BREAK
+vuelve a NextZXOS.
 
 Cerrar la aplicación durante una transferencia activa pide confirmación.
 Elegir **No** mantiene la ventana y el envío en marcha; elegir **Yes** cancela
@@ -133,11 +141,11 @@ protocolo y un aprovisionamiento seguro de claves, no un token estático
 compartido.
 
 Una actualización del servidor Spectrum solo sustituye `BRZX.BIN` o
-`BRZXN.BIN`. El servidor prepara el binario nuevo como `.NEW`, lo inicia
-y conserva una copia `.BAK` para recuperarse. Instala a mano el cargador
-y el binario durante la primera instalación, al pasar de la 1.0 a la
-1.1 o cuando las notas de la versión indiquen que ha cambiado el
-cargador o la distribución de memoria.
+`BRZXN.BIN`. El servidor prepara el binario nuevo como `.NEW`, lo inicia y
+conserva una copia `.BAK` para recuperarse. Instala a mano el cargador y el
+binario durante la primera instalación, al pasar de la 1.0 a la 1.1, al
+trasladar Next a la 1.2.0 o cuando las notas de la versión indiquen que ha
+cambiado el cargador o la distribución de memoria.
 
 Para enviar una compilación local del servidor desde la línea de
 comandos:
@@ -250,8 +258,8 @@ python3 -m unittest discover -s tests -v
 <a id="8-notas-tecnicas"></a>
 ## 8. Notas técnicas
 
-- La versión actual del cliente es la 1.1.2 y la capacidad del protocolo
-  es `q3`.
+- La versión actual del cliente es la 1.2.0. Admite automáticamente firmware ESP
+  moderno y antiguo en Next.
 - El formato de trama LAIN v2 transporta manifiestos de cola BRXQ v3
   correlacionados y resultados CRC-16/CCITT.
 - La GUI y la CLI comparten `bridgezx/transfer.py`; no existe una

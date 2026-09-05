@@ -111,7 +111,7 @@ class TestBannerMeta(unittest.TestCase):
         self.assertEqual((meta_cell + meta_cells) * 8, 216)
         lines = (
             "for divMMC (esxDOS 0.8.9)",
-            "for Spectrum Next (NEXTOS 2.08)",
+            "for Spectrum Next (NextZXOS 2.08)",
             "M.I. MONGE GARCIA (2026)",
         )
         for line in lines:
@@ -120,11 +120,24 @@ class TestBannerMeta(unittest.TestCase):
 
         patch_draw = boot.split("drawBannerMeta:", 1)[1].split("drawBannerPlatform:", 1)[0]
         self.assertIn("BANNER_PATCH_COL64 = BANNER_PATCH_CELL * 2", boot)
-        self.assertIn("IF BANNER_PATCH_LEVEL > 0", patch_draw)
+        self.assertNotIn("IF BANNER_PATCH_LEVEL", patch_draw)
         self.assertIn("ld a, BANNER_PATCH_COL64", patch_draw)
         self.assertIn("ld a, '.'\n    call Wifi.putChar64", patch_draw)
         self.assertIn("ld a, '0' + BANNER_PATCH_LEVEL", patch_draw)
         self.assertIn("call Wifi.drawChar64", patch_draw)
+        self.assertIn("ld hl, #4100 + BANNER_PATCH_CELL", patch_draw)
+        self.assertIn("srl (hl)", patch_draw)
+        self.assertIn("call shiftBannerCellRight", patch_draw)
+        shift = boot.split("shiftBannerCellRight:", 1)[1].split(
+            "drawBannerPlatform:", 1
+        )[0]
+        self.assertIn("srl (hl)", shift)
+        self.assertIn("set 7, (hl)", shift)
+        self.assertIn("res 7, (hl)", shift)
+        self.assertLess(
+            patch_draw.index("ld a, '.'"),
+            patch_draw.index("ld a, '0' + BANNER_PATCH_LEVEL"),
+        )
         self.assertNotIn("bannerPatchDigits", boot)
         self.assertNotIn("drawBannerPatchMarks", boot)
 
@@ -219,6 +232,15 @@ class TestBannerMeta(unittest.TestCase):
         self.assertIn("add a, DISK_GLYPH_FULL", bar)
         self.assertIn("cp c\n    ret z", boot)
         self.assertIn("call drawDiskUsageBarSegments", boot)
+        self.assertIn(
+            "rrca\n"
+            "    rrca\n"
+            "    ld b, a\n"
+            "    ld a, (disk_bar_max_quarters)\n"
+            "    push bc\n"
+            "    call EsxDOS.usedDiskQuarters",
+            boot,
+        )
         self.assertNotIn("drawDiskUsageCaps", boot)
         self.assertIn("ld a, DISK_BAR_COL64\n    ld (Wifi.font64_col), a", boot)
         self.assertIn("ld b, DISK_BAR_SEGMENTS", boot)

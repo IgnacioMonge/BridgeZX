@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hardware checks for hierarchical queues, CRC recovery, and rearming."""
+"""Official BridgeZX hardware transfer regression."""
 
 from __future__ import annotations
 
@@ -17,9 +17,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from bridgezx import constants as C
-from bridgezx.names import materialize_remote_paths
+from bridgezx.names import (
+    adapt_remote_path,
+    materialize_remote_paths,
+    validate_remote_path,
+)
 from bridgezx.protocol import (
-    build_manifest_frame,
+    build_queue_manifest_header,
+    build_queue_manifest_payload,
     count_remote_directories,
 )
 from bridgezx.transfer import (
@@ -29,6 +34,7 @@ from bridgezx.transfer import (
     _connect,
     _handshake,
     _ms_to_s,
+    _partition_queue,
     _recv_reply,
     _send_all,
     _transfer_faults,
@@ -40,8 +46,18 @@ from bridgezx.transfer import (
 )
 
 DEFAULT_IP = "192.168.0.198"
+DEFAULT_DESTINATION = "brzxtest"
 DEFAULT_LEASE_WAIT_S = 24.0  # Server lease is at most ~20.5s at 50Hz.
 WORKDIR = Path(tempfile.gettempdir()) / "bridgezx-multitest"
+OFFICIAL_SCENARIOS = (
+    "batch",
+    "multibatch",
+    "large",
+    "limit",
+    "cancel",
+    "terminal",
+    "lease",
+)
 
 # Twelve files across parent depths 1..5. Printable ASCII punctuation stresses
 # adaptation, preview, manifest, aliasing and server rendering. Intermediate
@@ -110,6 +126,32 @@ LARGE_SPECS = [
 LIMIT_SPECS = [("LIMIT2M.BIN", C.MAX_SINGLE_FILE_BYTES, False)]
 CANCEL_SPECS = [("CANCEL.BIN", 1_100_001, False)]
 CANCEL_AFTER_BYTES = 128 * 1024
+MULTIBATCH_SIZES = (
+    1,
+    2,
+    31,
+    255,
+    256,
+    257,
+    511,
+    512,
+    513,
+    1023,
+    1024,
+    2048,
+    4097,
+    14336,
+)
+MULTIBATCH_SPECS = [
+    (
+        f"Multi batch q3f/Group {(index - 1) // 10:02d}/"
+        f"File {index:03d} - {size} bytes.bin",
+        size,
+        index in {2, 73, 120},
+    )
+    for index in range(1, 121)
+    for size in (MULTIBATCH_SIZES[(index - 1) % len(MULTIBATCH_SIZES)],)
+]
 
 
 def _port(value: str) -> int:
@@ -136,8 +178,8 @@ def _nonnegative_float(value: str) -> float:
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Exercise recoverable CRC errors, terminal CRC network wakeup, and "
-            "the abandoned-manifest lease against a running Spectrum server."
+            "Run BridgeZX hardware transfer checks for names, sizes, CRC errors, "
+            "multibatch queues, limits, cancellation, and recovery."
         )
     )
     parser.add_argument("ip", nargs="?", default=DEFAULT_IP, help="Spectrum server IP")
@@ -164,19 +206,17 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--scenario",
-        choices=(
-            "batch",
-            "large",
-            "limit",
-            "cancel",
-            "terminal",
-            "lease",
-            "all",
-        ),
+        choices=(*OFFICIAL_SCENARIOS, "all"),
         default="batch",
-        help="check to run (default: batch)",
+        help="check to run; all is the official full regression (default: batch)",
     )
     parser.add_argument("--port", type=_port, default=C.LAIN_PORT)
+    parser.add_argument(
+        "--destination",
+        default=DEFAULT_DESTINATION,
+        help=f"remote directory prefix (default: {DEFAULT_DESTINATION})",
+    )
+    parser.add_argument("--quiet", action="store_true", help="hide live progress")
     parser.add_argument(
         "--lease-wait",
         type=_nonnegative_float,
@@ -188,6 +228,17 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     return parser.parse_args(argv)
+
+
+def _with_destination(names: Sequence[str], destination: str | None) -> list[str]:
+    if destination is None:
+        return list(names)
+    prefix = adapt_remote_path(destination)
+    validate_remote_path(prefix)
+    paths = [f"{prefix}/{name}" for name in names]
+    for path in paths:
+        validate_remote_path(adapt_remote_path(path))
+    return paths
 
 
 def _prepare_files(specs: Sequence[tuple[str, int, bool]]) -> list[Path]:
@@ -206,7 +257,8 @@ def _ready(ip: str, port: int) -> ProbeResult | None:
     caps = ",".join(sorted(result.capabilities)) or "legacy"
     print(
         f"probe: {result.status.value}: {result.message} "
-        f"target={result.target or '?'} capabilities={caps}"
+        f"target={result.target or '?'} version={result.version or '?'} "
+        f"capabilities={caps}"
     )
     return result if result.status.value == "ready" else None
 
@@ -226,9 +278,13 @@ def _run_batch(
         return 1
 
     requested_names = [row[0] for row in specs]
-    stored_names = materialize_remote_paths(requested_names, identity.target)
+    stored_names = materialize_remote_paths(
+        _with_destination(requested_names, args.destination), identity.target
+    )
+    manifest_count = len(_partition_queue(stored_names))
     directory_count = count_remote_directories(stored_names)
     total_payload = sum(path.stat().st_size for path in files)
+    bad_crc_paths = {path for path, row in zip(files, specs, strict=True) if row[2]}
     old_chunk_size = C.CHUNK_SIZE
     C.CHUNK_SIZE = args.payload_block
     terminal_probe_ok = not terminal_reprobe
@@ -238,8 +294,8 @@ def _run_batch(
         if snapshot.file_index and snapshot.file_status in {"ok", "error", "unknown"}:
             outcomes[snapshot.file_index] = snapshot.file_status
 
-    def crc_override(_path: Path, index: int, _total: int, real_crc: int) -> int:
-        return (real_crc ^ 0xFFFF) & 0xFFFF if specs[index - 1][2] else real_crc
+    def crc_override(path: Path, _index: int, _total: int, real_crc: int) -> int:
+        return (real_crc ^ 0xFFFF) & 0xFFFF if path in bad_crc_paths else real_crc
 
     def pace(stage: str, _count: int) -> None:
         if stage == "header":
@@ -258,12 +314,14 @@ def _run_batch(
                 remote_names=requested_names,
                 port=args.port,
                 target=identity.target,
-                progress=default_progress_printer,
+                destination=args.destination,
+                progress=None if args.quiet else default_progress_printer,
                 progress_info=on_info,
             )
     finally:
         C.CHUNK_SIZE = old_chunk_size
-        finish_progress_line()
+        if not args.quiet:
+            finish_progress_line()
 
     print("\n=== RESULT SUMMARY ===")
     for index, (requested, stored, _size, bad) in enumerate(
@@ -287,8 +345,10 @@ def _run_batch(
     expected_failed = sum(row[2] for row in specs)
     print(
         f"engine: ok={result.files_sent} failed={result.files_failed} "
-        f"total={len(files)} dirs={directory_count} bytes={total_payload}"
+        f"total={len(files)} manifests={manifest_count} "
+        f"dirs={directory_count} bytes={total_payload}"
     )
+    print(f"engine message: {result.message}")
     print(
         f"EXPECTED SPECTRUM SUMMARY: FILES {len(files):02d} "
         f"DIR {directory_count:02d} ERR {expected_failed:02d}"
@@ -306,17 +366,17 @@ def _run_batch(
 
     if terminal_reprobe:
         ping_started = time.monotonic()
-        ping = probe(args.ip, port=args.port, timeout_ms=C.SEND_HANDSHAKE_TIMEOUT_MS)
+        ping = wait_until_ready(args.ip, port=args.port)
         ping_elapsed = time.monotonic() - ping_started
         terminal_probe_ok = ping.status.value == "ready"
         print(
-            "  -> immediate fresh PING after terminal ER: "
+            "  -> fresh PING recovery after terminal ER: "
             f"{ping.status.value} ({ping_elapsed:.2f}s)"
         )
     if not terminal_probe_ok:
         return 4
     if terminal_reprobe:
-        print("PASS: terminal CRC reject accepts an immediate fresh PING")
+        print("PASS: terminal CRC reject returns to READY")
     elif expected_failed:
         print("PASS: multi-file batch continues after an intentional CRC reject")
     else:
@@ -331,7 +391,9 @@ def _run_manifest_lease(args: argparse.Namespace) -> int:
         return 1
 
     requested_names = [row[0] for row in LEASE_SPECS]
-    stored_names = materialize_remote_paths(requested_names, identity.target)
+    stored_names = materialize_remote_paths(
+        _with_destination(requested_names, args.destination), identity.target
+    )
     sizes = [path.stat().st_size for path in files]
     total_payload = sum(path.stat().st_size for path in files)
     op_id = 0
@@ -340,12 +402,13 @@ def _run_manifest_lease(args: argparse.Namespace) -> int:
     _handshake(args.ip, args.port, C.SEND_HANDSHAKE_TIMEOUT_MS)
     sock = _connect(args.ip, args.port, _ms_to_s(C.CONNECT_TIMEOUT_MS))
     try:
-        header, body = build_manifest_frame(
+        body = build_queue_manifest_payload(
             stored_names,
             total_payload,
             sizes=sizes,
             op_id=op_id,
         )
+        header = build_queue_manifest_header(body, len(stored_names))
         _send_all(
             sock,
             header + body,
@@ -416,10 +479,11 @@ def _run_cancel(args: argparse.Namespace) -> int:
             args.ip,
             files,
             port=args.port,
-            progress=default_progress_printer,
+            progress=None if args.quiet else default_progress_printer,
             progress_info=on_progress,
             cancel=cancel,
             active_sock=active_sock,
+            destination=args.destination,
         )
     except InterruptedError:
         pass
@@ -427,7 +491,8 @@ def _run_cancel(args: argparse.Namespace) -> int:
         print("Transfer did not report cancellation", file=sys.stderr)
         return 7
     finally:
-        finish_progress_line()
+        if not args.quiet:
+            finish_progress_line()
 
     ready_started = time.monotonic()
     ready = wait_until_ready(args.ip, port=args.port)
@@ -456,11 +521,7 @@ def _run_limit(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    scenarios = (
-        ("batch", "terminal", "lease")
-        if args.scenario == "all"
-        else (args.scenario,)
-    )
+    scenarios = OFFICIAL_SCENARIOS if args.scenario == "all" else (args.scenario,)
     for scenario in scenarios:
         print(f"\n=== SCENARIO: {scenario.upper()} ===", flush=True)
         if scenario == "batch":
@@ -469,6 +530,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = _run_batch(args, LARGE_SPECS)
         elif scenario == "limit":
             result = _run_limit(args)
+        elif scenario == "multibatch":
+            result = _run_batch(args, MULTIBATCH_SPECS, terminal_reprobe=True)
         elif scenario == "cancel":
             result = _run_cancel(args)
         elif scenario == "terminal":
@@ -477,6 +540,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = _run_manifest_lease(args)
         if result:
             return result
+    if args.scenario == "all":
+        print("\n=== FINAL SERVER PROBE ===", flush=True)
+        if _ready(args.ip, args.port) is None:
+            return 10
+        print("PASS: official hardware transfer regression completed")
     return 0
 
 

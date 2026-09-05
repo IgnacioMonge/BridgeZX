@@ -11,7 +11,8 @@ IM2_TICKS  = #FC00            ; 24-bit tick counter; deadlines use low word
 
     IFDEF NEXT_UART
 stats_tick_hz: db 50
-baud_230400_active: db 0
+fast_baud_active: db 0
+baud_request: db 0
 
 ; Cache the nominal frame IRQ rate.  This runs on cold and warm payload entry,
 ; unlike Uart.init which a warm autoupdate may skip.
@@ -133,6 +134,8 @@ WAIT_STABILIZE   = 15        ; ~0.3s post-ready settle
 AT_TIMEOUT_TICKS   = 4       ; >=50ms at 60Hz, >=60ms at 50Hz
 XFER_TIMEOUT_TICKS = 181     ; >=3s at 60Hz, >=3.6s at 50Hz
 RESET_READY_TICKS   = 251     ; >=4.16s at 60Hz, >=5s at 50Hz
+GPIO_READY_TICKS    = 251     ; >=4.16s at 60Hz, >=5s at 50Hz
+GPIO_RESET_TRIES    = 2       ; one automatic retry replaces a second key press
 MANIFEST_IDLE_TICK_HI = 4    ; 1024 ticks: >=17s at 60Hz, >=20s at 50Hz
 AT_OK_TRIES      = 80        ; checkOkErr outer loops (was 200)
 AT_SHORT_POLLS   = 50        ; readByteShortTimeout (was 100)
@@ -140,13 +143,12 @@ DRAIN_OK_TRIES   = 80        ; drainOK max polls (was 200)
 PASSIVE_RETRIES  = 3         ; recover a lost/interleaved passive +IPD notification
 
 ; =============================================================================
-; STARTUP — Classic reuses the dirty-state restore path. Next cannot: a machine
-; soft reset leaves the ESP in the previous TAP's AT session, and CIPSERVER=1,p
-; returns OK without moving an inherited listen port.
+; STARTUP — both targets use the dirty-state restore path. Next falls back to a
+; physical reset when a machine soft reset left the ESP in another TAP's session.
 ; =============================================================================
 init:
     IFDEF NEXT_UART
-    call Wifi_ResetInheritedEsp
+    call Wifi_StartupListen
     ELSE
     call Wifi_RestoreListen
     ENDIF
@@ -158,7 +160,13 @@ init:
     call Display.showStatus
     call WaitKey
     call showStatusConnecting
+    IFDEF NEXT_UART
+    call Wifi_ResetInheritedEsp
+    jr c, .err
+    jp showListeningInfo
+    ELSE
     jr Wifi.init
+    ENDIF
 
 .err_msg: db "ESP error - press key", 0
 
@@ -243,6 +251,7 @@ timeout_limit:
 readByteTimeout:
     call StartXferTimeout
 .loop:
+    call CheckDiscardLease
     call @Uart.uartRead
     ret c
     call CheckUserCancel
@@ -258,6 +267,7 @@ readByteAtTimeout:
 ; intact because both UART drivers use it for their hardware ports.
 readByteDeadline:
 .loop:
+    call CheckDiscardLease
     push bc
     call @Uart.uartRead
     pop bc
@@ -334,6 +344,7 @@ recv_no_ui:
 ; -----------------------------------------------------------------------------
 .waitIPD:
 .waitIPD_loop:
+    call CheckDiscardLease
     call CheckUserCancel   ; BREAK aborts active transfer/queue (no-op if idle)
     ; Elegir timeout según estado: rápido en espera, largo en transferencia
     ld a, (file_opened)
@@ -378,7 +389,12 @@ recv_no_ui:
     call Wifi.readByteTimeout
     jr c, .waitIPD_gotByte
 
-    IFDEF NEXT_UART
+    IFDEF NEXT_PASSIVE_RECV
+        IFDEF NEXT_DUAL_RECV
+        ld a, (legacy_flow_mode)
+        or a
+        jr nz, .slow_timeout_abort
+        ENDIF
     ; One bounded passive pull can recover a lost one-shot +IPD hint.  Keep the
     ; guard set until real data arrives; a second idle timeout aborts.
     ld a, (active_socket_id)
@@ -451,7 +467,7 @@ recv_no_ui:
     ; ESP association chatter must abort only local socket/manifest ownership;
     ; the absolute operation lease owns an otherwise-idle continuation wait.
     call TransferSocketStateActive
-    jp nz, Wifi_ClosedAbort
+    jp nz, Wifi_ProtoAbort
     ld a, d
     or a
     jp z, .waitIPD
@@ -497,10 +513,23 @@ recv_no_ui:
     push hl
     call readByteDeadline : jr nc, .lenParseTimeout
     pop hl
-    IFDEF NEXT_UART
-    cp 13
-    ELSE
+    IFDEF NEXT_DUAL_RECV
+    ld b, a
+    ld a, (legacy_flow_mode)
+    or a
+    ld a, b
+    jr z, .cilPassiveDelimiter
     cp ':'
+    jr .cilDelimiter
+.cilPassiveDelimiter:
+    cp 13
+.cilDelimiter:
+    ELSE
+        IFDEF NEXT_PASSIVE_RECV
+        cp 13
+        ELSE
+        cp ':'
+        ENDIF
     ENDIF
     jr nz, .cilDigit
     ld a, d
@@ -528,7 +557,7 @@ recv_no_ui:
     jp Wifi_ProtoAbort
 .storeAvail:
     ld (data_avail), hl
-    IFDEF NEXT_UART
+    IFDEF NEXT_PASSIVE_RECV
     ld a, PASSIVE_RETRIES
     ld (passive_retry_count), a
     ENDIF
@@ -815,8 +844,24 @@ recv_no_ui:
     jp Wifi_ProtoAbort
 
 .haveData:
-    IFDEF NEXT_UART
+    IFDEF NEXT_PASSIVE_RECV
+        IFDEF NEXT_DUAL_RECV
+        ld a, (legacy_flow_mode)
+        or a
+        jr z, .passiveRequest
+        ld de, MAX_CHUNK
+        or a : sbc hl, de : jr c, .useRemaining
+        ld (data_avail), hl
+        ld hl, MAX_CHUNK
+        jp .readChunk
+.useRemaining:
+        ld hl, (data_avail)
+        ld de, 0
+        ld (data_avail), de
+        jp .readChunk
+        ELSE
     jr .passiveRequest
+        ENDIF
     ELSE
     ld de, MAX_CHUNK
     or a : sbc hl, de : jr c, .useRemaining
@@ -829,7 +874,7 @@ recv_no_ui:
     ld (data_avail), de
     ENDIF
 
-    IFDEF NEXT_UART
+    IFDEF NEXT_PASSIVE_RECV
 .passiveRequest:
     ld a, (incoming_socket_id)
     ld (passive_recv_id), a
@@ -1039,6 +1084,7 @@ recv_no_ui:
 ;   BC = ZXUNO ports in FAST_UART path
 ; =====================================================================
 .readChunk:
+    call CheckDiscardLease
     push hl                     ; Save chunk size for consumeChunk later
     ld de, buffer
     ; Compute a provisional CRC while UART pacing leaves the Z80 idle.  It is
@@ -1082,6 +1128,7 @@ recv_no_ui:
     pop de
     pop bc
     jr z, .fast_recv_user_cancel
+    call CheckDiscardLease
     call XferTimeoutPending
     jr c, .fast_recv_poll
     pop bc
@@ -1154,6 +1201,7 @@ recv_no_ui:
     pop hl
     pop de
     jr z, .gen_recv_user_cancel
+    call CheckDiscardLease
     call XferTimeoutPending
     jr c, .gen_recv_poll
     pop bc
@@ -1244,7 +1292,12 @@ recv_no_ui:
 .recv_crc_ready:
     call consumeChunk
     call CheckUserCancel
-    IFDEF NEXT_UART
+    IFDEF NEXT_PASSIVE_RECV
+        IFDEF NEXT_DUAL_RECV
+        ld a, (legacy_flow_mode)
+        or a
+        jp nz, .chunkLoop
+        ENDIF
     ld a, (xfer_done)
     or a
     jp z, .passiveRequest       ; drain buffered TCP data without losing +IPD hints
@@ -1374,6 +1427,18 @@ recv_no_ui:
 ;        rearmar/restaurar listener y esperar tecla o red.
 ; HL/C may be preloaded for status (Wifi_UserCancel); else FAIL defaults.
 Wifi_UserCancel:
+    ld a, (active_socket_id)
+    cp #FF
+    jr z, .notify_done
+    call flushUartQuick         ; discard stale +CIPRECVDATA/CLOSED chatter
+    call sendCancel
+    jr c, .notify_done
+    call checkOkErr
+    jr c, .notify_done
+    ; CA must reach the client while it is still sending.  The client closes
+    ; after consuming it; that CLOSED is the end-to-end delivery barrier.
+    call WaitUpdateClientClose
+.notify_done:
     ld hl, msg_status_cancel     ; "Cancelled" — user BREAK only
     ld c, ATTR_STATUS_FAIL
     or a
@@ -1426,7 +1491,11 @@ generic_abort_status:
     ; 3) Restore listen while keeping the final reason visible.
     pop af
     jr nc, Wifi_FullRestoreWait
+    IFDEF NEXT_UART
+    call Wifi_RearmServerVerified
+    ELSE
     call Wifi_RearmServer
+    ENDIF
     call nc, getMyIp
     jr nc, Wifi_RestoredWait
 Wifi_FullRestoreWait:
@@ -1443,17 +1512,135 @@ Wifi_RestoredWait:
 ; --- Entry points for abort ---
 
 Wifi_ClosedAbort:
+    ; An orderly peer close while a transfer is active is the desktop client's
+    ; cancellation signal. Timeouts, Wi-Fi loss and protocol faults stay Aborted.
+    ld hl, msg_status_cancel
+    ld c, ATTR_STATUS_FAIL
+    or a
+    jr generic_abort_status
+
 Wifi_ProtoAbort:
-Wifi_PayloadTimeoutAbort:
     jr generic_abort
 
-; BREAK cancel if transfer/queue/header active; ignore while pure Listening.
+Wifi_PayloadTimeoutAbort:
+    ld a, (discard_mode)
+    cp 4
+    jp z, DropUnrelatedSocket
+    jr generic_abort
+
+; Foreign payloads never gain a fresh lease by keeping the UART busy.
+; Preserve the live receive loop's BC/DE/HL; only AF is scratch.
+CheckDiscardLease:
+    ld a, (discard_mode)
+    cp 4
+    ret nz
+    ld a, (operation_state_active)
+    or a
+    ret z
+    push hl
+    push de
+    call ReadIm2Ticks
+    ld de, (xfer_start_frames)
+    or a
+    sbc hl, de
+    ld a, h
+    cp MANIFEST_IDLE_TICK_HI
+    pop de
+    pop hl
+    jp nc, Wifi_ManifestIdleAbort
+    ret
+
+; All uncorrelated discard entries share the ordinary per-file size ceiling.
+StartDiscardUnrelated:
+    ld hl, (xfer_rem_lo)
+    ld de, (xfer_rem_hi)
+    call EsxDOS.checkFileSizeLimit
+    jp c, DropUnrelatedSocket
+    ld a, 4
+    ld (discard_mode), a
+    ld (hdr_phase), a
+    ret
+
+; Oversized/stalled foreign frames cannot require draining their declaration.
+; CIPCLOSE and the UART flush are bounded; no operation state/lease is renewed.
+DropUnrelatedSocket:
+    ld a, (active_socket_id)
+    cp #FF
+    jr z, .reset
+    ld (msg_at_close_id + 12), a
+    ld hl, msg_at_close_id
+    call espSendCmdZ
+    call Wifi_FlushSilence
+.reset:
+    call QueueResetLocalManifest
+    call ResetActiveSocket
+    jp recv_keep_ui_preserve_lease
+
+; BREAK cancels active work; on Next, idle BREAK returns to NextZXOS.
 CheckUserCancel:
     call CheckBreak
     ret nz
     call TransferStateActive
+    IFDEF NEXT_UART
+    jp z, ExitToNextZXOS
+    ELSE
     ret z
-    jr Wifi_UserCancel
+    ENDIF
+    jp Wifi_UserCancel
+
+    IFDEF NEXT_UART
+ExitToNextZXOS:
+    ld sp, stack_top
+    ei
+    ld hl, msg_status_exit
+    ld c, ATTR_STATUS_NEUTRAL
+    call Display.showStatus
+
+    ; Leave the shared ESP ready for the next dot command. Explicit ERROR is
+    ; harmless for an already-selected setting; silence falls back to reset.
+    call Normalize115200
+    jr c, .reset_esp
+    call Wifi_EnsureCommandMode
+    jr c, .reset_esp
+    call closeAllConnections
+    ld hl, msg_cipmode0
+    call .set_exit_mode
+    jr c, .reset_esp
+    ld hl, msg_at_server_off
+    call .set_exit_mode
+    jr c, .reset_esp
+    ld hl, msg_at_ciprecvmode0
+    call .set_exit_mode
+    jr c, .reset_esp
+    ld hl, msg_cipmux0
+    call .set_exit_mode
+    jr nc, .release_break
+.reset_esp:
+    call Wifi_HardReset115200
+
+.release_break:
+    call @Uart.setBaud115200
+    ld b, 100
+.release_wait:
+    call CheckBreak
+    jr nz, .return
+    halt
+    djnz .release_wait
+.return:
+    jp NEXTZXOS_RETURN_ADDR
+
+.set_exit_mode:
+    call espSendAtCmdZ
+    ret c
+    call checkOkErr
+    ret nc
+    or a                         ; explicit ERROR is an idempotent result
+    ret nz
+    scf                          ; no response: use the reset fallback
+    ret
+
+msg_status_exit: db "Returning to NextZXOS...", 0
+    ENDIF
 
 ; Z=0 when local socket/header/manifest state is active; destroys A/B.
 TransferSocketStateActive:
@@ -1758,9 +1945,7 @@ consumeChunk:
     or a
     jr z, .p3_update_idle
 .p3_reject_unrelated:
-    ld a, 4
-    ld (discard_mode), a
-    ld (hdr_phase), a
+    call StartDiscardUnrelated
     jp .loop
 .p3_update_idle:
     ld a, (batch_total)
@@ -1795,6 +1980,10 @@ consumeChunk:
     jp .p3_reject_unrelated
 .queue_manifest_index_ok:
     call StartQueueManifest
+    IFDEF NEXT_DUAL_RECV
+    call SendLegacyFlowCredit
+    jp c, Wifi_ProtoAbort
+    ENDIF
     jp .loop
 
 .p3_file:
@@ -1972,6 +2161,10 @@ consumeChunk:
 
     ; Fase 4: Payload
     ld a, 4 : ld (hdr_phase), a
+    IFDEF NEXT_DUAL_RECV
+    call SendLegacyFlowCredit
+    jp c, Wifi_ProtoAbort
+    ENDIF
     jp .loop
 
 .payload:
@@ -2032,6 +2225,10 @@ consumeChunk:
     call MaybeUpdateTransferInfo  ; Vel/ETA ~1Hz; no VRAM if digits same
 
 .skip_progress:
+    IFDEF NEXT_DUAL_RECV
+    call MaybeLegacyFlowAck
+    jp c, Wifi_ProtoAbort
+    ENDIF
     ld hl, (xfer_rem_lo) : ld a, h : or l : ret nz
     ld hl, (xfer_rem_hi) : ld a, h : or l : ret nz
 
@@ -2121,6 +2318,10 @@ consumeChunk:
     ld (manifest_ptr), de
     pop bc
     call UpdateCountersBC
+    IFDEF NEXT_DUAL_RECV
+    call MaybeLegacyFlowAck
+    jp c, Wifi_ProtoAbort
+    ENDIF
     ld hl, (xfer_rem_lo) : ld a, h : or l : ret nz
     ld hl, (xfer_rem_hi) : ld a, h : or l : ret nz
     jp .mark_done
@@ -2517,10 +2718,8 @@ StartQueueManifest:
     ; unrelated control (mode 4) rather than letting another client abort.
     ld a, (operation_state_active)
     or a
+    jp nz, StartDiscardUnrelated
     ld a, 2
-    jr z, .invalid_mode_ready
-    ld a, 4
-.invalid_mode_ready:
     ld (discard_mode), a
     ld a, 4
     ld (hdr_phase), a
@@ -2556,10 +2755,7 @@ StartCancelFrame:
     ld (hdr_phase), a
     ret
 .invalid:
-    ld a, 4
-    ld (discard_mode), a
-    ld (hdr_phase), a
-    ret
+    jp StartDiscardUnrelated
 
 ; Bind each queued file to the manifest's exact aggregate payload budget.
 ; session_bytes contains completed files; total_size is the current declaration.
@@ -2719,6 +2915,38 @@ validateHeader:
 .badHdr:
     ld hl, msg_badhdr : call printMsgCR : scf : ret
 
+    IFDEF NEXT_DUAL_RECV
+; q3f1k acknowledges each complete non-final 1024-byte block after its consumer
+; has finished, so the sender cannot outrun SD/UI or manifest processing.
+MaybeLegacyFlowAck:
+    ld a, (legacy_flow_mode)
+    or a
+    ret z
+    ld hl, (xfer_rem_lo)
+    ld a, h : or l
+    ld hl, (xfer_rem_hi)
+    or h : or l
+    ret z
+    ld hl, (done_lo)
+    ld a, l
+    or a
+    ret nz
+    ld a, h
+    and ((LEGACY_FLOW_1K_BLOCK_BYTES >> 8) - 1)
+    ret nz
+    ; q3f1k is receiver-driven: the client cannot send the next block until
+    ; this credit arrives, so draining residual ESP chatter is safe here.
+    jp SendLegacyFlowCredit
+
+; q3f1k initial/continuation credit. Modern q3 remains passive and sends none.
+SendLegacyFlowCredit:
+    ld a, (legacy_flow_mode)
+    or a
+    ret z
+    call flushUartQuick
+    jp sendAck
+    ENDIF
+
 UpdateCountersBC:
     ld hl, (done_lo) : add hl, bc : ld (done_lo), hl
     ld hl, (done_hi) : ld de, 0 : adc hl, de : ld (done_hi), hl
@@ -2741,9 +2969,16 @@ sendAck:
     ld hl, ack_payload
     jr sendReply4
 
-; Autoupdate-only end-to-end ACK barrier.  Wait for "<active-id>,CLOSED" using
-; one absolute transfer deadline; other ESP chatter or socket ids are ignored.
-; CF=0 only when the client that received OK has closed its TCP connection.
+; Explicit peer cancellation.  Distinct from ER: the client must stop the
+; whole queue instead of treating BREAK as a recoverable per-file failure.
+sendCancel:
+    ld hl, cancel_payload
+    jr sendReply4
+
+; End-to-end reply barrier for autoupdate and user cancellation.  Wait for
+; "<active-id>,CLOSED" using one absolute transfer deadline; other ESP chatter
+; or socket ids are ignored.
+; CF=0 only when the client that received the reply has closed its TCP connection.
 ; Expiry is reported, never fatal: the caller boots the installed FINAL either
 ; way. In the normal path the matching close is consumed here.
 WaitUpdateClientClose:
@@ -2785,7 +3020,7 @@ sendReply4:
     ld hl, ack_cipsend
     jr sendReplyCommand
 
-; Probe identity is strict generation 2 with the q3 capability.
+; Probe identity is strict generation 2 with one explicit queue capability.
 sendProbeAck:
     ld hl, probe_payload
     push hl
@@ -2821,6 +3056,7 @@ ack_cipsend_id: db '0', ",4", 13, 10, 0
     ENDIF
 ack_payload: db "OK", 13, 10, 0
 nak_payload: db "ER", 13, 10, 0
+cancel_payload: db "CA", 13, 10, 0
 
 probe_cipsend: db "AT+CIPSEND="
 probe_cipsend_id:
@@ -2833,7 +3069,12 @@ probe_payload:
         db "classic "
     ENDIF
     include "probe_version.inc"
-    db " q3"
+    IFDEF NEXT_DUAL_RECV
+        db " q3"
+probe_flow_suffix: db ',', ',', ','
+    ELSE
+        db " q3"
+    ENDIF
     db 13, 10
 probe_payload_end:
 PROBE_REPLY_LEN = probe_payload_end - probe_payload
@@ -2845,21 +3086,26 @@ PROBE_REPLY_LEN = probe_payload_end - probe_payload
 ; =============================================================================
 msg_at_cifsr: db "+CIFSR", 0
 getMyIp:
+    xor a
+    ld (ipAddr), a             ; invalidate stale address before every query
     ld hl, msg_at_cifsr : call espSendAtCmdZ
-    ld b, 50
-.loop:
+    jr c, .err
+    ld b, 255                   ; scan the complete bounded CIFSR response
+.scan:
     push bc
     call Wifi.readByteAtTimeout
     pop bc
     jr nc, .timeout_err
-    cp 'P' : jr z, .infoStart
-    djnz .loop
-    jr .timeout_err             ; Si agota reintentos sin 'P'
+    cp '+' : jr nz, .next
+    ld hl, .seq_staip          ; '+' already consumed; match the exact tail
+    push bc                    ; matchSeq/readByteShortTimeout uses B for polling
+    call matchSeq
+    pop bc
+    jr z, .infoStart
+.next:
+    djnz .scan
+    jr .timeout_err             ; no exact STAIP line within the bound
 .infoStart:
-    push bc : call Wifi.readByteAtTimeout : pop bc
-    jr nc, .timeout_err : cp ',' : jr nz, .loop
-    push bc : call Wifi.readByteAtTimeout : pop bc
-    jr nc, .timeout_err : cp '"' : jr nz, .loop
     ld hl, ipAddr
     ld b, 16                    ; 15 chars plus the closing quote
 .copyIpLoop:
@@ -2887,8 +3133,11 @@ getMyIp:
     ret
 .timeout_err:
 .err:
+    xor a
+    ld (ipAddr), a
     scf
     ret
+.seq_staip: db "CIFSR:STAIP,\"", 0
 
 ; =============================================================================
 ; HELPERS AT/UART
@@ -2960,6 +3209,9 @@ checkOkErr:
     jr .loop
 
 .timeout_err:
+    IFDEF NEXT_DUAL_RECV
+    xor a                           ; timeout: do not misclassify a dead ESP
+    ENDIF
     scf
     ret
 
@@ -2981,7 +3233,12 @@ checkOkErr:
     jr .flushErr
 
 .flushErr:
-    call .flushToLF : scf : ret
+    call .flushToLF
+    IFDEF NEXT_DUAL_RECV
+    ld a, 1                        ; explicit ERROR: passive mode unsupported
+    ENDIF
+    scf
+    ret
 
 .flushToLF:
     call .readByte
@@ -3068,13 +3325,47 @@ Wifi_EnsureCommandMode:
 ; Next cold start. A machine soft reset does not reset the ESP, so another
 ; TAP can leave CIPMODE/CIPMUX/CIPSERVER answering AT while :6144 is closed.
 Wifi_ResetInheritedEsp:
-    call @Uart.espHardReset
-    call @Uart.init
-    xor a
-    ld (baud_230400_active), a
-    call Wifi_AfterEspReset
+    call Wifi_HardReset115200
     ret c
-    jp getMyIp
+    call Wifi_WaitForIp
+    ret c
+    jp Wifi_RearmServer
+
+; After a reset, wait only for the state BridgeZX actually needs: a valid IP.
+Wifi_WaitForIp:
+    ld e, 12
+.retry:
+    push de
+    call getMyIp
+    pop de
+    ret nc
+    dec e
+    jr z, .timeout
+    ld b, 25
+.pause:
+    halt
+    djnz .pause
+    jr .retry
+.timeout:
+    scf
+    ret
+
+; =============================================================================
+; Next startup entry. BridgeZX only works from a known 115200 state, so a single
+; short AT probe decides the boot: an answer continues into the normal rearm,
+; silence resets the ESP at once. No escape sequence, no guard times and no
+; other baud is tried -- an inherited session BridgeZX cannot use is worthless,
+; and discovering it only delays the reset that has to happen anyway.
+; =============================================================================
+Wifi_StartupListen:
+    ei
+    call VerifyAt115200
+    jr c, Wifi_ResetInheritedEsp
+    call Wifi_RearmServerVerified
+    jr c, Wifi_ResetInheritedEsp
+    call getMyIp
+    ret nc
+    jr Wifi_ResetInheritedEsp
     ENDIF
 
 ; =============================================================================
@@ -3089,19 +3380,30 @@ Wifi_RestoreListen:
     call Wifi_EnsureCommandMode
     jr nc, .soft_path
     IFDEF NEXT_UART
-    ; A Next reset leaves the ESP running. Reset it independently when the
-    ; software escape/probe sequence cannot recover its inherited state.
-    call Uart.espHardReset
-    call Uart.init
-    xor a
-    ld (baud_230400_active), a
+    ; A live accelerated session has already been probed at its native baud. Avoid
+    ; repeating the escape/probe before GPIO; only local 115200 gets a second
+    ; inherited-session probe.
+    ld a, (fast_baud_active)
+    or a
+    jr nz, .gpio_reset
+    call @Uart.setBaud2000000
+    ld a, 2
+    ld (fast_baud_active), a
     call Wifi_EnsureCommandMode
     jr nc, .soft_path
+.gpio_reset:
+    ; A Next reset leaves the ESP running. Reset it independently when the
+    ; software escape/probe sequence cannot recover its inherited state.
+    jp Wifi_ResetInheritedEsp
     ENDIF
     jr .reset_path
 
 .soft_path:
+    IFDEF NEXT_UART
+    call Wifi_RearmServerVerified
+    ELSE
     call Wifi_RearmServer
+    ENDIF
     jr nc, .refresh_ip
 .reset_path:
     call Wifi_ResetESP
@@ -3125,6 +3427,30 @@ Wifi_RearmServer:
     ld hl, cmd_list_basic
     call SendCmdListCheck
     ret c
+    IFDEF NEXT_DUAL_RECV
+    ld a, (legacy_flow_mode)
+    or a
+    jr nz, .receive_mode_ready
+    IFDEF NEXT_FORCE_LEGACY_FLOW
+    ld a, 1
+    jr .legacy_receive_mode
+    ENDIF
+    ld hl, msg_at_ciprecvmode1
+    call espSendAtCmdZ
+    ret c
+    call checkOkErr
+    jr nc, .receive_mode_ready
+    or a
+    scf
+    ret z                           ; timeout/dead ESP remains a hard failure
+.legacy_receive_mode:
+    ld (legacy_flow_mode), a
+    ld hl, 'f' | ('1' << 8)
+    ld (probe_flow_suffix), hl
+    ld a, 'k'
+    ld (probe_flow_suffix + 2), a
+.receive_mode_ready:
+    ENDIF
     ld hl, msg_at_server_on
     call espSendAtCmdZ
     call checkOkErr
@@ -3133,23 +3459,89 @@ Wifi_RearmServer:
     or a
     ret
 
+    IFDEF NEXT_UART
+; Untrusted soft recovery must prove that CIPSERVER bound the requested port.
+Wifi_RearmServerVerified:
+    call Wifi_RearmServer
+    ret c
+    jp Wifi_VerifyServer
+
+; Query the listener after a soft rearm.  The raw rearm remains the trusted
+; post-reset path because ESP-AT can report OK without changing an inherited
+; listener port.
+Wifi_VerifyServer:
+    ld hl, msg_at_cipserver_query
+    call espSendAtCmdZ
+    ret c
+    ; Listener binding can outlive the short per-byte AT parser budget.
+    call StartXferTimeout
+    ld b, 255
+.scan:
+    call readByteDeadline
+    jr nc, .fail
+    cp '+'
+    jr z, .status
+    cp 'E'
+    jr z, .maybe_error
+    cp 'F'
+    jr z, .maybe_fail
+    jr .next
+.status:
+    ld hl, msg_cipserver_status
+    inc hl                    ; '+' was consumed by the bounded scan
+    call matchSeqDeadline
+    jr z, .prefix_found
+.next:
+    djnz .scan
+    jr .fail
+
+.maybe_error:
+    ld hl, .error_tail
+    call matchSeqDeadline
+    jr z, .unsupported_query
+    jr .next
+.maybe_fail:
+    ld hl, .fail_tail
+    call matchSeqDeadline
+    jr nz, .next
+.unsupported_query:
+    ; Older ESP-AT implements CIPSERVER=<...> but not CIPSERVER?.  The server
+    ; was already stopped and recreated successfully, so keep the soft path.
+    call Wifi_FlushSilence
+    or a
+    ret
+
+.prefix_found:
+    ld hl, server_port_text
+    call matchSeqDeadline       ; configured port is bounded to 1..5 digits
+    jr nz, .fail
+.delimiter:
+    call readByteDeadline
+    jr nc, .fail
+    cp 13
+    jr z, .check_tail
+    cp 10
+    jr z, .check_tail
+    cp ','
+    jr nz, .fail
+.check_tail:
+    call checkOkErr
+    ret nc
+.fail:
+    scf
+    ret
+.error_tail: db "RROR", 0
+.fail_tail: db "AIL", 0
+    ENDIF
+
 ; =============================================================================
-; Full ESP reset — NetManZX Wifi.reset + BridgeZX TCP server reconfig.
-; Retries AT+RST until full "ready" (r-e-a-d-y) or attempts exhausted.
+; Full ESP reset. Next always uses its GPIO reset; Classic keeps the legacy
+; NetManZX AT+RST retry path.
 ; =============================================================================
 Wifi_ResetESP:
     IFDEF NEXT_UART
-    ; A lost software reset must not leave the two UARTs at different bauds.
-    ; Normalize deterministically before entering the existing retry loop.
-    ld a, (baud_230400_active)
-    or a
-    jr z, .retry_setup
-    call @Uart.espHardReset
-    call @Uart.init
-    xor a
-    ld (baud_230400_active), a
-.retry_setup:
-    ENDIF
+    jp Wifi_ResetInheritedEsp
+    ELSE
     ld a, 3                ; MAX_RETRIES (NetManZX)
 .retry_reset:
     push af
@@ -3162,14 +3554,6 @@ Wifi_ResetESP:
 
     ld hl, msg_at_rst
     call espSendAtCmdZ
-    IFDEF NEXT_UART
-    ; AT+UART_CUR is volatile. After RST the ESP returns to UART_DEF=115200,
-    ; so follow it immediately and keep recovery on the accepted baud.
-    call @Uart.setBaud115200
-    xor a
-    ld (baud_230400_active), a
-    ENDIF
-
     ; Wait full "ready" under one real wall-clock deadline. Empty UART polls
     ; and normal gaps between letters must not be mistaken for reset failure.
     ld bc, 4096            ; byte budget
@@ -3260,6 +3644,38 @@ Wifi_ConfigureListen:
     call Wifi_FlushSilence
     scf
     ret
+    ENDIF
+
+    IFDEF NEXT_UART
+; Match the complete ESP reset banner under one wall-clock deadline.
+; Input A=deadline ticks; BC is an internal 4096-byte budget.
+; CF=0 only after the exact "ready" sequence; CF=1 on timeout.
+Wifi_WaitReady:
+    ld bc, 4096
+    call StartTimeout
+.wait:
+    call Wifi_ReadBcUntilDeadline
+    jr nc, .timeout
+    cp 'r'
+    jr nz, .wait
+    ld hl, recv_no_ui.seq_ready
+.match_tail:
+    ld a, (hl)
+    or a
+    jr z, .ready
+    call Wifi_ReadBcUntilDeadline
+    jr nc, .timeout
+    cp (hl)
+    jr nz, .wait
+    inc hl
+    jr .match_tail
+.ready:
+    or a
+    ret
+.timeout:
+    scf
+    ret
+    ENDIF
 
 ; One UART byte under BC byte budget and the deadline started by the caller.
 ; CF=1 got (BC--); CF=0 only when the byte budget or real deadline expires.
@@ -3281,65 +3697,101 @@ Wifi_ReadBcUntilDeadline:
     ret
 
     IFDEF NEXT_UART
-; Switch both UART endpoints only after the 115200 listener is ready.
-; The command response baud is undocumented, so discard it and verify with a
-; fresh AT command after both frames have settled at 230400.
-Enable230400:
+; Physical reset followed by a fresh 115200 UART startup and bounded ready wait.
+; Retry one failed pulse: real hardware has recovered on the following pulse.
+; CF=0 only after the exact "ready" sequence; CF=1 after both attempts time out.
+Wifi_HardReset115200:
+    ld b, GPIO_RESET_TRIES
+.reset:
+    push bc
+    call @Uart.init
+    call @Uart.espResetPulse
     xor a
-    ld (baud_230400_active), a
+    ld (fast_baud_active), a
+    ld a, GPIO_READY_TICKS
+    call Wifi_WaitReady
+    pop bc
+    ret nc
+    djnz .reset
+    ret
+
+; Verify command mode at local 115200. Both transmit and full AT/OK parsing must
+; pass before accepting the baud and clearing the fast-baud marker.
+VerifyAt115200:
+    call @Uart.setBaud115200
     call Wifi_FlushSilence
-    ld hl, msg_at_uart_230400
+    ld hl, msg_at_cmd
     call espSendAtCmdZ
-    jr c, .recover115200
+    ret c
+    call checkOkErr
+    ret c
+    xor a
+    ld (fast_baud_active), a
+    or a
+    ret
+
+; Switch both UART endpoints only after the 115200 listener is ready. Returns
+; A=1/2 for active SAFE/FAST, or A=0 after recovering an unsupported link.
+Enable230400:
+    ld a, 1
+    jr EnableBaud
+
+Enable2000000:
+    ld a, 2
+
+EnableBaud:
+    ld (baud_request), a
+    call Wifi_FlushSilence
+    ld a, (baud_request)
+    dec a
+    ld hl, msg_at_uart_230400
+    jr z, .sendCommand
+    ld hl, msg_at_uart_2000000
+.sendCommand:
+    call espSendAtCmdZ
     call WaitTwoFrames
+    ld a, (baud_request)
+    dec a
+    jr z, .set230400
+    call @Uart.setBaud2000000
+    jr .verify
+.set230400:
     call @Uart.setBaud230400
+.verify:
     call Wifi_FlushSilence
     ld hl, msg_at_cmd
     call espSendAtCmdZ
     jr c, .recover115200
     call checkOkErr
     jr c, .recover115200
-    ld a, 1
-    ld (baud_230400_active), a
+    ld a, (baud_request)
+    ld (fast_baud_active), a
     or a
     ret
 
 .recover115200:
-    call @Uart.espHardReset
-    call @Uart.init
+    call Wifi_ResetInheritedEsp
+    ret c
     xor a
-    ld (baud_230400_active), a
-    jp Wifi_RestoreListen
+    ret
     ENDIF
 
     IFDEF NEXT_UART
 ; Every outgoing warm update must inherit the accepted 115200 baud.
 Normalize115200:
-    ld a, (baud_230400_active)
+    ld a, (fast_baud_active)
     or a
     ret z
     call Wifi_FlushSilence
     ld hl, msg_at_uart_115200
     call espSendAtCmdZ
-    jr c, .hardReset115200
     call WaitTwoFrames
-    call @Uart.setBaud115200
-    call Wifi_FlushSilence
-    ld hl, msg_at_cmd
-    call espSendAtCmdZ
-    jr c, .hardReset115200
-    call checkOkErr
-    jr c, .hardReset115200
-    xor a
-    ld (baud_230400_active), a
-    or a
-    ret
+    call VerifyAt115200
+    ret nc
 
 .hardReset115200:
-    call @Uart.espHardReset
-    call @Uart.init
-    xor a
-    ld (baud_230400_active), a
+    call Wifi_HardReset115200
+    ret c
     jp Wifi_EnsureCommandMode
 
 WaitTwoFrames:
@@ -3359,28 +3811,43 @@ msg_at_rst: db "+RST", 0
 msg_ate0: db "E0", 0
 msg_cipmode0: db "+CIPMODE=0", 0
 msg_cipmux: db "+CIPMUX=1", 0
-    IFDEF NEXT_UART
+    IFDEF NEXT_PASSIVE_RECV
 msg_at_ciprecvmode1: db "+CIPRECVMODE=1", 0
+    ENDIF
+    IFDEF NEXT_UART
+msg_cipmux0: db "+CIPMUX=0", 0
+msg_at_ciprecvmode0: db "+CIPRECVMODE=0", 0
 msg_at_uart_230400: db "+UART_CUR=230400,8,1,0,0", 0
+msg_at_uart_2000000: db "+UART_CUR=2000000,8,1,0,0", 0
 msg_at_uart_115200: db "+UART_CUR=115200,8,1,0,0", 0
+msg_at_cipserver_query: db "+CIPSERVER?", 0
+msg_cipserver_status: db "+CIPSERVER:1,", 0
     ENDIF
 msg_at_server_on: db "+CIPSERVER=1,"
 server_port_text: db "6144", 0, 0   ; fifth digit + terminator capacity
+server_port_text_end:
+SERVER_PORT_DIGITS = server_port_text_end - server_port_text - 2
+    ASSERT SERVER_PORT_DIGITS >= 1, "server port must have a digit"
+    ASSERT SERVER_PORT_DIGITS <= 5, "server port must be at most 5 digits"
 msg_at_server_off: db "+CIPSERVER=0", 0
 msg_at_cipdinfo: db "+CIPDINFO=0", 0
 msg_at_cmd = at_prefix + 2
 msg_at_close_id: db "AT+CIPCLOSE=0", 0
-    IFDEF NEXT_UART
+    IFDEF NEXT_PASSIVE_RECV
 msg_at_ciprecvdata: db "AT+CIPRECVDATA="
 passive_recv_id: db '0', ",2048", 0
     ENDIF
 
 ; Command list tables
 cmd_list_basic:
-    IFDEF NEXT_UART
-    dw msg_ate0, msg_at_cipdinfo, msg_cipmux, msg_at_ciprecvmode1, 0
-    ELSE
+    IFDEF NEXT_DUAL_RECV
     dw msg_ate0, msg_at_cipdinfo, msg_cipmux, 0
+    ELSE
+        IFDEF NEXT_PASSIVE_RECV
+        dw msg_ate0, msg_at_cipdinfo, msg_cipmux, msg_at_ciprecvmode1, 0
+        ELSE
+        dw msg_ate0, msg_at_cipdinfo, msg_cipmux, 0
+        ENDIF
     ENDIF
 ; SendCmdListCheck - send AT commands from table, check OK/ERR after each
 ; Input: HL = pointer to word table (null-terminated)
@@ -3430,6 +3897,25 @@ RestartInstalledPayload:
     ld de, queue_buf
     ld bc, restart_blob_end - restart_blob_src
     ldir
+    ; Cache the existing message's glyphs beside the relocated code before
+    ; any payload byte (including the font/renderer) can be replaced.
+    ld hl, EsxDOS.msg_upd_ren
+    ld de, restart_blob_src.error_glyphs
+    ld b, EsxDOS.msg_upd_ren_length
+.cache_error:
+    ld a, (hl)
+    inc hl
+    push hl
+    push bc
+    push de
+    call Display.decompressChar
+    pop de
+    ld hl, Display.glyph_buf
+    ld bc, 8
+    ldir
+    pop bc
+    pop hl
+    djnz .cache_error
     jp queue_buf
 
 restart_blob_src:
@@ -3552,14 +4038,62 @@ restart_blob_src:
     scf
     ret
 
-; Return to UpdateRollbackStop so failure uses the normal red double-height
-; status band instead of printing ROM text over the banner.
+; Never return into the old payload: even its error renderer may be replaced.
+; Only this relocated code, cached glyphs, firmware close and VRAM remain safe.
 .fatal:
     ld a, (.handle)
     cp 255
-    ret z
+    jr z, .show_error
     ld iy, #5C3A
     rst #8 : db #9B
+.show_error:
+    di
+    ld hl, #50C0
+    ld c, 8
+.clear_scan:
+    ld b, 64
+    xor a
+.clear_byte:
+    ld (hl), a
+    inc l
+    djnz .clear_byte
+    inc h
+    ld l, #C0
+    dec c
+    jr nz, .clear_scan
+    ld hl, #5AC0
+    ld b, 64
+    ld a, ATTR_STATUS_FAIL
+.paint_attr:
+    ld (hl), a
+    inc hl
+    djnz .paint_attr
+    ld hl, .error_glyphs
+    ld e, #C0 + (32 - EsxDOS.msg_upd_ren_length) / 2
+    ld c, EsxDOS.msg_upd_ren_length
+.draw_char:
+    ld d, #50
+    call .draw_half
+    ld d, #50
+    set 5, e
+    call .draw_half
+    res 5, e
+    inc e
+    dec c
+    jr nz, .draw_char
+.stop:
+    halt
+    jr .stop
+.draw_half:
+    ld b, 4
+.draw_scan:
+    ld a, (hl)
+    inc hl
+    ld (de), a
+    inc d
+    ld (de), a
+    inc d
+    djnz .draw_scan
     ret
 
 .signature:
@@ -3570,9 +4104,12 @@ restart_blob_src:
     ENDIF
 .handle: db 255
 .read_ptr: dw 0
+.error_glyphs:
     ENT
 restart_blob_end:
     ASSERT restart_blob_end - restart_blob_src <= QUEUE_BUF_SIZE, "Reload blob exceeds queue buffer!"
+    ASSERT EsxDOS.msg_upd_ren_length > 0 && EsxDOS.msg_upd_ren_length <= 32
+    ASSERT restart_blob_src.error_glyphs + EsxDOS.msg_upd_ren_length * 8 <= queue_buf + QUEUE_BUF_SIZE, "Reload error glyphs exceed queue buffer!"
 
 ; =============================================================================
 ; MENSAJES DE ERROR DE PROTOCOLO / DISCO
@@ -3629,7 +4166,7 @@ buf_ptr         = done_hi + 2
 data_avail      = buf_ptr + 2
 chunk_work      = data_avail + 2
 manifest_ptr    = chunk_work + 2
-    IFDEF NEXT_UART
+    IFDEF NEXT_PASSIVE_RECV
 passive_retry_count = manifest_ptr + 2
 passive_recovery_used = passive_retry_count + 1
 recv_zero_end       = passive_recovery_used + 1
@@ -3643,6 +4180,9 @@ recv_zero_end       = manifest_ptr + 2
 last_bar_blocks: db 0
 batch_curr: db 0
 batch_total: db 0
+    IFDEF NEXT_DUAL_RECV
+legacy_flow_mode: db 0
+    ENDIF
 socket_id: db '0'
 incoming_socket_id: db #FF
 active_socket_id: db #FF

@@ -192,7 +192,7 @@ class TestClientUpdateStaging(unittest.TestCase):
             client_update._extract_zip(
                 Path(tmp) / "client.zip", destination, "macos-arm64"
             )
-        validate.assert_called_once_with(destination)
+        validate.assert_called_once_with(destination, cancel=None)
 
     def test_macos_ditto_checks_cancel_before_start(self) -> None:
         with (

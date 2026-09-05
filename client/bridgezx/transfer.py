@@ -345,7 +345,7 @@ def _recv_reply(
     """Wait for Spectrum reply and retain the failure boundary."""
     raw = bytearray()
     contaminated = False
-    text_units = (b"OK\r\n", b"ACK\r\n", b"ER\r\n")
+    text_units = (b"OK\r\n", b"ACK\r\n", b"ER\r\n", b"CA\r\n")
     deadline = time.monotonic() + timeout_s
     while True:
         if cancel and cancel():
@@ -383,7 +383,11 @@ def _recv_reply(
         # Textual replies may arrive fragmented, but must start at byte zero,
         # complete their CRLF terminator, and contain no foreign suffix.
         if raw in text_units:
-            return "er" if raw == b"ER\r\n" else "ok"
+            if raw == b"ER\r\n":
+                return "er"
+            if raw == b"CA\r\n":
+                return "cancelled"
+            return "ok"
         if any(unit.startswith(raw) for unit in text_units):
             continue
         # A non-prefix raw reply is contaminated.  Keep reading until EOF or
@@ -416,20 +420,6 @@ def _parse_probe_identity(
     if generation != 2:
         return False, generation, target, version, capabilities | {"manual-install"}
     return True, generation, target, version, capabilities
-
-
-def _parse_probe_reply(
-    data: bytes,
-) -> tuple[bool, str | None, str | None, frozenset[str]]:
-    """Accept only BridgeZX generation 2 identity metadata.
-
-    Bare ``OK`` and generation 1 are deliberately reported as a manual-install
-    mismatch; they identify an older loader that cannot consume BRXQ v3.
-    """
-    ok, _generation, target, version, capabilities = _parse_probe_identity(data)
-    if not ok:
-        return False, None, None, capabilities
-    return True, target, version, capabilities
 
 
 def _same_server_version(actual: str | None, expected: str) -> bool:
@@ -485,6 +475,19 @@ def _recv_probe_reply(
     return ok, target, version, capabilities
 
 
+def _check_peer_cancelled(sock: socket.socket) -> None:
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+    except (OSError, TypeError, ValueError):
+        return
+    if not readable:
+        return
+    reply = _recv_reply(sock, 1.0)
+    if reply == "cancelled":
+        raise InterruptedError("Transfer cancelled on Spectrum")
+    raise ConnectionError(f"Unexpected peer reply during send ({reply})")
+
+
 def _send_all(
     sock: socket.socket,
     data: bytes,
@@ -501,6 +504,7 @@ def _send_all(
     while offset < len(data):
         if cancel and cancel():
             raise InterruptedError("Transfer cancelled")
+        _check_peer_cancelled(sock)
         try:
             n = sock.send(view[offset : offset + C.CHUNK_SIZE])
         except socket.timeout:
@@ -540,6 +544,7 @@ def _send_file_payload(
         while offset < len(view):
             if cancel and cancel():
                 raise InterruptedError("Transfer cancelled")
+            _check_peer_cancelled(sock)
             try:
                 n = sock.send(view[offset : offset + C.CHUNK_SIZE])
             except socket.timeout:
@@ -575,6 +580,7 @@ def _send_file_payload(
             while offset < len(block):
                 if cancel and cancel():
                     raise InterruptedError("Transfer cancelled")
+                _check_peer_cancelled(sock)
                 try:
                     n = sock.send(view[offset:])
                 except socket.timeout:
@@ -591,6 +597,50 @@ def _send_file_payload(
                     on_chunk(n)
             remaining -= len(block)
             _fault_pace("payload", len(block))
+
+
+def _send_flow_controlled_payload(
+    sock: socket.socket,
+    payload: bytes,
+    *,
+    expected_size: int,
+    stall_timeout_s: float,
+    ack_timeout_s: float,
+    block_bytes: int = C.LEGACY_FLOW_BLOCK_BYTES,
+    wait_for_credit: bool = False,
+    on_chunk: Optional[Callable[[int], None]] = None,
+    cancel: Optional[Callable[[], bool]] = None,
+) -> None:
+    """Send q3f blocks; every non-final block must be durably acknowledged."""
+    if len(payload) != expected_size:
+        raise _LocalFileChanged(
+            f"payload changed during transfer (expected {expected_size} bytes)"
+        )
+    view = memoryview(payload)
+    if wait_for_credit:
+        reply = _recv_reply(sock, ack_timeout_s, cancel=cancel)
+        if reply == "cancelled":
+            raise InterruptedError("Transfer cancelled on Spectrum")
+        if reply != "ok":
+            raise ConnectionError(f"Flow-control credit unavailable ({reply})")
+    for offset in range(0, len(view), block_bytes):
+        end = min(offset + block_bytes, len(view))
+        _send_all(
+            sock,
+            view[offset:end],
+            stall_timeout_s=stall_timeout_s,
+            on_chunk=on_chunk,
+            cancel=cancel,
+        )
+        _fault_pace("payload", end - offset)
+        if end < len(view):
+            reply = _recv_reply(sock, ack_timeout_s, cancel=cancel)
+            if reply == "cancelled":
+                raise InterruptedError("Transfer cancelled on Spectrum")
+            if reply != "ok":
+                raise ConnectionError(
+                    f"Flow-control acknowledgement unavailable ({reply})"
+                )
 
 
 def probe(
@@ -618,14 +668,17 @@ def probe(
         return _connect_failure(exc, ip, port)
 
     try:
-        pkt = lain_handshake_packet("PING")
+        pkt = lain_handshake_packet()
         sock.settimeout(timeout_s)
         sock.sendall(pkt)
         ok, generation, target, version, capabilities = _recv_probe_reply(
             sock, timeout_s, cancel=cancel, include_generation=True
         )
         if ok:
-            missing = frozenset(required_capabilities) - capabilities
+            compatible = capabilities | (
+                {"q3"} if capabilities & C.FLOW_CONTROL_CAPABILITIES else set()
+            )
+            missing = frozenset(required_capabilities) - compatible
             if missing:
                 required = ", ".join(sorted(missing))
                 return ProbeResult(
@@ -742,7 +795,7 @@ def _handshake(
     )
     aborted = False
     try:
-        sock.sendall(lain_handshake_packet("PING"))
+        sock.sendall(lain_handshake_packet())
         ok, generation, target, version, capabilities = _recv_probe_reply(
             sock, timeout_s, cancel=cancel, include_generation=True
         )
@@ -766,7 +819,7 @@ def _handshake(
             raise _HandshakeMismatch(
                 f"Server version mismatch: expected {expected_version}, got {version}"
             )
-        if require_queue_v3 and "q3" not in capabilities:
+        if require_queue_v3 and not C.QUEUE_CAPABILITIES.intersection(capabilities):
             raise _HandshakeMismatch(
                 "Server does not advertise BRXQ v3; install the matching server payload"
             )
@@ -1079,9 +1132,14 @@ def validate_server_payload(path: str | Path) -> None:
         header = stream.read(C.BRZX_PAYLOAD_HEADER_BYTES)
     if len(header) != C.BRZX_PAYLOAD_HEADER_BYTES:
         raise ValueError(f"{payload.name} has a truncated BridgeZX header")
-    if header[3:7] not in (b"BRX1", b"BRN1"):
+    signature = header[3:7]
+    if signature not in (b"BRX1", b"BRN1"):
         raise ValueError(f"{payload.name} is not a BridgeZX/BridgeNext server payload")
-    max_size = C.SERVER_PAYLOAD_MAX_BYTES
+    max_size = (
+        C.BRZXN_PAYLOAD_MAX_BYTES
+        if signature == b"BRN1"
+        else C.BRZX_PAYLOAD_MAX_BYTES
+    )
     if size > max_size:
         raise ValueError(
             f"{payload.name} exceeds the {max_size}-byte BridgeZX server limit"
@@ -1314,10 +1372,15 @@ def _run_prepared_batch(
 
         stall_s = _ms_to_s(stall_timeout_ms)
         ack_s = _ms_to_s(wait_ack_timeout_ms)
+        flow_block_bytes = (
+            C.LEGACY_FLOW_1K_BLOCK_BYTES
+            if "q3f1k" in (capabilities or ())
+            else C.LEGACY_FLOW_BLOCK_BYTES
+        )
         if _cancelled():
             raise InterruptedError("Transfer cancelled")
 
-        if not is_update and "q3" not in (capabilities or ()):
+        if not is_update and not C.QUEUE_CAPABILITIES.intersection(capabilities or ()):
             raise _HandshakeMismatch(
                 "Server does not advertise BRXQ v3; install the matching server payload"
             )
@@ -1336,12 +1399,30 @@ def _run_prepared_batch(
                 if total_payload
                 else 0,
             )
-            _send_all(
-                sock,
-                manifest_header + batch.manifest_body,
-                stall_timeout_s=stall_s,
-                cancel=cancel,
-            )
+            if C.FLOW_CONTROL_CAPABILITIES.intersection(capabilities or ()):
+                _send_all(
+                    sock,
+                    manifest_header,
+                    stall_timeout_s=stall_s,
+                    cancel=cancel,
+                )
+                _send_flow_controlled_payload(
+                    sock,
+                    batch.manifest_body,
+                    expected_size=len(batch.manifest_body),
+                    stall_timeout_s=stall_s,
+                    ack_timeout_s=ack_s,
+                    block_bytes=flow_block_bytes,
+                    wait_for_credit="q3f1k" in (capabilities or ()),
+                    cancel=cancel,
+                )
+            else:
+                _send_all(
+                    sock,
+                    manifest_header + batch.manifest_body,
+                    stall_timeout_s=stall_s,
+                    cancel=cancel,
+                )
             setup_reply = _recv_reply(sock, ack_s, cancel=cancel)
         if setup_reply == "er":
             return _BatchOutcome(
@@ -1487,15 +1568,28 @@ def _run_prepared_batch(
                 )
 
             try:
-                _send_file_payload(
-                    sock,
-                    path,
-                    expected_size=plen,
-                    stall_timeout_s=stall_s,
-                    on_chunk=on_payload,
-                    cancel=cancel,
-                    payload=payload_snapshot[0] if payload_snapshot else None,
-                )
+                if C.FLOW_CONTROL_CAPABILITIES.intersection(capabilities or ()):
+                    _send_flow_controlled_payload(
+                        sock,
+                        payload_snapshot[0],
+                        expected_size=plen,
+                        stall_timeout_s=stall_s,
+                        ack_timeout_s=ack_s,
+                        block_bytes=flow_block_bytes,
+                        wait_for_credit="q3f1k" in (capabilities or ()),
+                        on_chunk=on_payload,
+                        cancel=cancel,
+                    )
+                else:
+                    _send_file_payload(
+                        sock,
+                        path,
+                        expected_size=plen,
+                        stall_timeout_s=stall_s,
+                        on_chunk=on_payload,
+                        cancel=cancel,
+                        payload=payload_snapshot[0] if payload_snapshot else None,
+                    )
                 awaiting_reply = True
                 reply = _recv_reply(sock, ack_s, cancel=cancel)
             except KeyboardInterrupt:
@@ -1606,6 +1700,9 @@ def _run_prepared_batch(
                     else 0,
                 )
                 continue
+
+            if reply == "cancelled":
+                raise InterruptedError("Transfer cancelled on Spectrum")
 
             report_outcome(
                 f"Confirmation lost for {spectrum_name}",

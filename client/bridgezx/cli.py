@@ -170,6 +170,11 @@ def cmd_send(
             target=target,
             expected_target=expected_target,
         )
+    except InterruptedError as exc:
+        if not quiet:
+            finish_progress_line()
+        print(str(exc) or "Transfer cancelled", file=sys.stderr)
+        return 130
     except KeyboardInterrupt as exc:
         if not quiet:
             finish_progress_line()

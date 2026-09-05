@@ -816,6 +816,10 @@ WaitKeyStart:
     ret c
     call AnyKeyDown
     jr nc, .wk_wait_press
+    IFDEF NEXT_UART
+    call CheckBreak
+    jp z, ExitToNextZXOS
+    ENDIF
 
     ; Debounce
     ld b, 8
@@ -893,6 +897,9 @@ Wifi_UiResetToWaiting:
     ; Waiting is the idle view: remove every file row before exposing it.
     ; Keep completion/error screens intact until this transition is requested.
     call QueueClearRows
+    IFDEF NEXT_UART
+    call @drawSafeModeIfPending
+    ENDIF
     ld hl, msg_status_waiting : ld c, ATTR_STATUS_NEUTRAL : jp Display.showStatus
 
 msg_status_receiving_file: db "Receiving "

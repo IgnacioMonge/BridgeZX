@@ -1,7 +1,14 @@
 PAYLOAD_ADDR = #8000
-; Autoupdate never replaces the loaders, so raising this shared limit means
-; both .brzx and .brzxn dot commands must be reinstalled manually once.
-PAYLOAD_MAX = #3FC0
+NEXTZXOS_RETURN_ADDR = #2003
+; Autoupdate never replaces the loaders, so raising either limit means the
+; matching dot command must be reinstalled manually once.
+PAYLOAD_MAX_CLASSIC = #3FC0
+PAYLOAD_MAX_NEXT    = #57C0
+    IFDEF NEXT_UART
+PAYLOAD_MAX = PAYLOAD_MAX_NEXT
+    ELSE
+PAYLOAD_MAX = PAYLOAD_MAX_CLASSIC
+    ENDIF
 PAYLOAD_JP_OPCODE = #C3
 PAYLOAD_ENTRY_OFF = 1
 PAYLOAD_SIG_OFF    = 3

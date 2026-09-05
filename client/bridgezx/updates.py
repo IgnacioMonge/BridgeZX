@@ -34,8 +34,8 @@ _DIGEST_RE = re.compile(r"sha256:([0-9a-fA-F]{64})\Z")
 _PROTOCOL_RE = re.compile(r"q([1-9]\d*)\Z")
 _SERVER_ASSET_RE = re.compile(r"(brzx|brzxn)-(\d+(?:\.\d+)+)\.bin\Z")
 _TARGETS = {
-    "classic": ("brzx.bin", b"BRX1", C.SERVER_PAYLOAD_MAX_BYTES),
-    "next": ("brzxn.bin", b"BRN1", C.SERVER_PAYLOAD_MAX_BYTES),
+    "classic": ("brzx.bin", b"BRX1", C.BRZX_PAYLOAD_MAX_BYTES),
+    "next": ("brzxn.bin", b"BRN1", C.BRZXN_PAYLOAD_MAX_BYTES),
 }
 _CLIENT_ASSET_SUFFIXES = {
     "windows-x64": "Windows-x64.zip",

@@ -1,2 +1,4 @@
     DEFINE NEXT_UART
+    DEFINE NEXT_PASSIVE_RECV
+    DEFINE NEXT_DUAL_RECV
     include "dot.asm"

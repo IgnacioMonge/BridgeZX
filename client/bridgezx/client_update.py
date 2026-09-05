@@ -250,10 +250,7 @@ def _extract_zip(
             raise ClientUpdateError("macOS client archives must be staged on macOS")
         _check_cancel(cancel)
         _extract_macos_ditto(archive, destination, cancel=cancel)
-        if cancel is None:
-            _validate_extracted_tree(destination)
-        else:
-            _validate_extracted_tree(destination, cancel=cancel)
+        _validate_extracted_tree(destination, cancel=cancel)
         _check_cancel(cancel)
         return
     try:
@@ -276,10 +273,7 @@ def _extract_zip(
                         if not block:
                             break
                         output.write(block)
-        if cancel is None:
-            _validate_extracted_tree(destination)
-        else:
-            _validate_extracted_tree(destination, cancel=cancel)
+        _validate_extracted_tree(destination, cancel=cancel)
         _check_cancel(cancel)
     except InterruptedError:
         raise
@@ -423,10 +417,7 @@ def _extract_tar(
                             output.write(block)
                     if os.name != "nt":
                         target.chmod(member.mode & 0o7777)
-        if cancel is None:
-            _validate_extracted_tree(destination)
-        else:
-            _validate_extracted_tree(destination, cancel=cancel)
+        _validate_extracted_tree(destination, cancel=cancel)
         _check_cancel(cancel)
     except InterruptedError:
         raise

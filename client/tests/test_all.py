@@ -31,7 +31,6 @@ from bridgezx.names import (
     leaf_of,
     materialize_remote_paths,
     normalize_filename,
-    resolve_filename_collisions,
     resolve_remote_path_collisions,
     validate_remote_path,
 )
@@ -42,11 +41,8 @@ from bridgezx.protocol import (
     build_file_frame,
     build_queue_manifest_header,
     build_queue_manifest_payload,
-    build_manifest_frame,
     count_remote_directories,
     encode_brxq_name,
-    is_lain_ack,
-    is_lain_file_error,
     lain_data_header,
     lain_handshake_packet,
     queue_manifest_payload_size,
@@ -61,10 +57,11 @@ from bridgezx.transfer import (
     _abort_socket,
     _connect,
     _notify_operation_cancel,
-    _parse_probe_reply,
+    _parse_probe_identity,
     _recv_probe_reply,
     _recv_reply,
     _send_file_payload,
+    _send_flow_controlled_payload,
     _validated_queue_sizes,
     build_remote_path_map,
     group_by_remote_dir,
@@ -176,22 +173,6 @@ class TestNames(unittest.TestCase):
             planned = build_remote_path_map([root], skipped=skipped)
             self.assertEqual(planned, [])
             self.assertTrue(any("symbolic link directory" in item for item in skipped))
-
-    def test_collisions(self):
-        paths = ["/a/GAME.TAP", "/b/GAME.TAP"]
-        names = resolve_filename_collisions(paths)
-        self.assertNotEqual(names[paths[0]], names[paths[1]])
-
-    def test_99_collisions_are_unique(self):
-        paths = [f"/{index:02d}/GAME.TAP" for index in range(99)]
-        names = resolve_filename_collisions(paths)
-        self.assertEqual(len(names), 99)
-        self.assertEqual(len(set(names.values())), 99)
-
-    def test_accents(self):
-        paths = ["/tmp/FOO.É", "/tmp/FOO.È"]
-        with self.assertRaisesRegex(ValueError, "ASCII"):
-            resolve_filename_collisions(paths)
 
     def test_extension_and_base_edges(self):
         self.assertEqual(normalize_filename("/tmp/   "), "FILE")
@@ -1449,7 +1430,7 @@ class TestProtocol(unittest.TestCase):
         self.addCleanup(self._handshake_patcher.stop)
 
     def test_handshake(self):
-        pkt = lain_handshake_packet("PING")
+        pkt = lain_handshake_packet()
         self.assertEqual(pkt[:4], b"LAIN")
         self.assertEqual(pkt[4:10], b"\x00" * 6)
         self.assertEqual(pkt[10:12], b"FN")
@@ -1460,21 +1441,6 @@ class TestProtocol(unittest.TestCase):
         hdr = lain_data_header(1000, 0xABCD, 2, 5, "TEST.TAP")
         self.assertEqual(struct.unpack_from("<I", hdr, 4)[0], 1000)
         self.assertEqual(struct.unpack_from("<H", hdr, 8)[0], 0xABCD)
-
-    def test_ack(self):
-        self.assertTrue(is_lain_ack(text="OK\r\n"))
-        self.assertTrue(is_lain_ack(data=bytes([6])))
-        self.assertFalse(is_lain_ack(text="BOOK"))
-        self.assertFalse(is_lain_ack(text="OKAY"))
-        self.assertFalse(is_lain_ack(text="noise\r\nOK\r\n"))
-
-    def test_file_error(self):
-        self.assertTrue(is_lain_file_error(text="ER\r\n"))
-        self.assertTrue(is_lain_file_error(text="ER"))
-        self.assertTrue(is_lain_file_error(text="ER", data=b"ER"))
-        self.assertFalse(is_lain_file_error(text="OK\r\n"))
-        self.assertFalse(is_lain_file_error(text="ERROR"))
-        self.assertFalse(is_lain_file_error(text="noise\r\nER\r\n"))
 
     def test_reply_parser_prioritizes_er_and_rejects_embedded_binary_ack(self):
         class ReplySocket:
@@ -1496,6 +1462,9 @@ class TestProtocol(unittest.TestCase):
         self.assertEqual(_recv_reply(ReplySocket([b"ER\r\nnoise"]), 1.0), "eof")
         self.assertEqual(_recv_reply(ReplySocket([b"O", b"K\r\n"]), 1.0), "ok")
         self.assertEqual(_recv_reply(ReplySocket([b"A", b"CK\r", b"\n"]), 1.0), "ok")
+        self.assertEqual(
+            _recv_reply(ReplySocket([b"C", b"A\r\n"]), 1.0), "cancelled"
+        )
         self.assertEqual(_recv_reply(ReplySocket([b"O", b"K"]), 1.0), "eof")
 
     def test_manifest(self):
@@ -1505,7 +1474,8 @@ class TestProtocol(unittest.TestCase):
             p1.write_bytes(b"AAAA")
             p2.write_bytes(b"BBBBBB")
             total = 10
-            hdr, body = build_manifest_frame([p1, p2], total)
+            body = build_queue_manifest_payload([p1, p2], total)
+            hdr = build_queue_manifest_header(body, 2)
             self.assertEqual(body[:4], b"BRXQ")
             self.assertEqual(body[4], QUEUE_MANIFEST_VERSION)
             self.assertEqual(body[5], 2)
@@ -1634,26 +1604,30 @@ class TestProtocol(unittest.TestCase):
             expected,
         )
         self.assertEqual(
-            _parse_probe_reply(b"OK\r\n"),
-            (False, None, None, frozenset({"manual-install"})),
+            _parse_probe_identity(b"OK\r\n"),
+            (False, None, None, None, frozenset({"manual-install"})),
         )
         self.assertEqual(
-            _parse_probe_reply(b"OK\r\nBRIDGEZX/2 next 2.0.0\r\n"),
-            (True, "next", "2.0.0", frozenset()),
+            _parse_probe_identity(b"OK\r\nBRIDGEZX/2 next 2.0.0\r\n"),
+            (True, 2, "next", "2.0.0", frozenset()),
         )
         self.assertEqual(
-            _parse_probe_reply(
+            _parse_probe_identity(
                 b"OK\r\nBRIDGEZX/2 classic 1.2.3 q3,queue2\r\n"
             ),
-            (True, "classic", "1.2.3", frozenset({"q3", "queue2"})),
+            (True, 2, "classic", "1.2.3", frozenset({"q3", "queue2"})),
         )
         self.assertEqual(
-            _parse_probe_reply(b"OK\r\nBRIDGEZX/1 classic 1.2.3\r\n"),
-            (False, None, None, frozenset({"manual-install"})),
+            _parse_probe_identity(b"OK\r\nBRIDGEZX/2 next 1.1.3 q3f\r\n"),
+            (True, 2, "next", "1.1.3", frozenset({"q3f"})),
         )
         self.assertEqual(
-            _parse_probe_reply(b"OK\r\nBRIDGEZX/2 classic bad\r\n"),
-            (False, None, None, frozenset()),
+            _parse_probe_identity(b"OK\r\nBRIDGEZX/1 classic 1.2.3\r\n"),
+            (False, 1, "classic", "1.2.3", frozenset({"manual-install"})),
+        )
+        self.assertEqual(
+            _parse_probe_identity(b"OK\r\nBRIDGEZX/2 classic bad\r\n"),
+            (False, None, None, None, frozenset()),
         )
 
     def test_q3_peer_receives_exact_manifest_name(self):
@@ -1684,6 +1658,40 @@ class TestProtocol(unittest.TestCase):
             self.assertEqual(manifest_frame[14], 8)
             self.assertEqual(manifest_frame[15:23], b"BRXQUEUE")
             self.assertEqual(handshake.call_args.kwargs["expected_version"], "1.2.3")
+
+    def test_flow_controlled_peers_select_their_block_size(self):
+        for capability, block_bytes in (("q3f", 256), ("q3f1k", 1024)):
+            with self.subTest(capability=capability), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "A.TAP"
+                path.write_bytes(b"A")
+                with (
+                    patch(
+                        "bridgezx.transfer._handshake",
+                        return_value=frozenset({capability}),
+                    ),
+                    patch("bridgezx.transfer._connect", return_value=Mock()),
+                    patch("bridgezx.transfer._send_all"),
+                    patch("bridgezx.transfer._send_file_payload") as regular,
+                    patch("bridgezx.transfer._send_flow_controlled_payload") as paced,
+                    patch("bridgezx.transfer._recv_reply", side_effect=("ok", "ok")),
+                ):
+                    result = send_queue(
+                        "192.0.2.1",
+                        [path],
+                        remote_names=["A.TAP"],
+                        target="next",
+                    )
+            self.assertTrue(result.ok)
+            self.assertEqual(paced.call_count, 2)
+            self.assertEqual(
+                [call.kwargs["block_bytes"] for call in paced.call_args_list],
+                [block_bytes, block_bytes],
+            )
+            self.assertEqual(
+                [call.kwargs["wait_for_credit"] for call in paced.call_args_list],
+                [capability == "q3f1k", capability == "q3f1k"],
+            )
+            regular.assert_not_called()
 
     def test_manifest_er_is_not_reported_as_timeout(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1949,6 +1957,47 @@ class TestProtocol(unittest.TestCase):
                     result = send_queue("192.0.2.1", [path], target="classic")
                 self.assertFalse(result.ok)
                 self.assertTrue(result.outcome_unknown)
+
+    def test_remote_break_reply_cancels_instead_of_becoming_unknown(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "A.TAP"
+            path.write_bytes(b"A")
+            with (
+                patch("bridgezx.transfer._connect", return_value=Mock()),
+                patch("bridgezx.transfer._send_all"),
+                patch(
+                    "bridgezx.transfer._send_file_payload",
+                    side_effect=self._complete_payload,
+                ),
+                patch(
+                    "bridgezx.transfer._recv_reply",
+                    side_effect=("ok", "cancelled"),
+                ),
+                self.assertRaisesRegex(InterruptedError, "cancelled on Spectrum"),
+            ):
+                send_queue("192.0.2.1", [path], target="classic")
+
+    def test_remote_break_is_detected_while_payload_is_still_sending(self):
+        sock = Mock()
+        sock.send.side_effect = lambda data: 1
+        with (
+            patch("bridgezx.transfer.C.CHUNK_SIZE", 1),
+            patch(
+                "bridgezx.transfer.select.select",
+                side_effect=(([], [], []), ([sock], [], [])),
+            ),
+            patch("bridgezx.transfer._recv_reply", return_value="cancelled"),
+            self.assertRaisesRegex(InterruptedError, "cancelled on Spectrum"),
+        ):
+            _send_file_payload(
+                sock,
+                Path("A.TAP"),
+                expected_size=2,
+                stall_timeout_s=1.0,
+                payload=b"AB",
+            )
+
+        self.assertEqual(sock.send.call_count, 1)
 
     def test_keyboard_interrupt_before_payload_propagates_without_install_claim(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2595,27 +2644,27 @@ class TestServerPayloadValidation(unittest.TestCase):
     def test_rejects_oversize_payload(self):
         with tempfile.TemporaryDirectory() as td:
             path = self._write_payload(
-                Path(td) / "BRZX", size=C.SERVER_PAYLOAD_MAX_BYTES + 1
+                Path(td) / "BRZX", size=C.BRZX_PAYLOAD_MAX_BYTES + 1
             )
-            with self.assertRaisesRegex(ValueError, str(C.SERVER_PAYLOAD_MAX_BYTES)):
+            with self.assertRaisesRegex(ValueError, str(C.BRZX_PAYLOAD_MAX_BYTES)):
                 validate_server_payload(path)
 
-    def test_next_payload_uses_shared_target_limit(self):
+    def test_next_payload_uses_next_target_limit(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             validate_server_payload(
                 self._write_payload(
                     root / "BRZXN",
-                    size=C.SERVER_PAYLOAD_MAX_BYTES,
+                    size=C.BRZXN_PAYLOAD_MAX_BYTES,
                     signature=b"BRN1",
                 )
             )
             path = self._write_payload(
                 root / "BRZXN",
-                size=C.SERVER_PAYLOAD_MAX_BYTES + 1,
+                size=C.BRZXN_PAYLOAD_MAX_BYTES + 1,
                 signature=b"BRN1",
             )
-            with self.assertRaisesRegex(ValueError, str(C.SERVER_PAYLOAD_MAX_BYTES)):
+            with self.assertRaisesRegex(ValueError, str(C.BRZXN_PAYLOAD_MAX_BYTES)):
                 validate_server_payload(path)
 
     def test_rejects_truncated_header(self):
@@ -2651,6 +2700,27 @@ class TestServerPayloadValidation(unittest.TestCase):
 
 
 class TestProbeStatus(unittest.TestCase):
+    def test_flow_modes_satisfy_default_q3_probe_requirement(self):
+        for capability in ("q3f", "q3f1k"):
+            with self.subTest(capability=capability):
+                sock = Mock()
+                with (
+                    patch("bridgezx.transfer._connect", return_value=sock),
+                    patch(
+                        "bridgezx.transfer._recv_probe_reply",
+                        return_value=(
+                            True,
+                            2,
+                            "next",
+                            "1.1.3",
+                            frozenset({capability}),
+                        ),
+                    ),
+                ):
+                    result = probe("192.0.2.1")
+                self.assertEqual(result.status, ProbeStatus.READY)
+                self.assertEqual(result.capabilities, frozenset({capability}))
+
     def test_connection_refused_means_port_unavailable(self):
         result = _connect_failure(
             OSError(errno.ECONNREFUSED, "Connection refused"), "192.168.0.2", 6144
@@ -2809,13 +2879,96 @@ class TestPayloadSend(unittest.TestCase):
     class Socket:
         def __init__(self):
             self.data = bytearray()
+            self.chunks = []
 
         def settimeout(self, _timeout):
             pass
 
         def send(self, data):
+            self.chunks.append(len(data))
             self.data.extend(data)
             return len(data)
+
+    def test_q3f_waits_after_each_nonfinal_256_byte_block(self):
+        payload = bytes(range(256)) * 2 + b"x"
+        sock = self.Socket()
+        with patch("bridgezx.transfer._recv_reply", return_value="ok") as recv:
+            _send_flow_controlled_payload(
+                sock,
+                payload,
+                expected_size=len(payload),
+                stall_timeout_s=1.0,
+                ack_timeout_s=1.0,
+            )
+        self.assertEqual(bytes(sock.data), payload)
+        self.assertEqual(sock.chunks, [256, 256, 1])
+        self.assertEqual(recv.call_count, 2)
+
+    def test_q3f1k_waits_after_each_nonfinal_1024_byte_block(self):
+        payload = bytes(range(256)) * 8 + b"x"
+        sock = self.Socket()
+        with patch("bridgezx.transfer._recv_reply", return_value="ok") as recv:
+            _send_flow_controlled_payload(
+                sock,
+                payload,
+                expected_size=len(payload),
+                stall_timeout_s=1.0,
+                ack_timeout_s=1.0,
+                block_bytes=C.LEGACY_FLOW_1K_BLOCK_BYTES,
+            )
+        self.assertEqual(bytes(sock.data), payload)
+        self.assertEqual(sock.chunks, [1024, 1024, 1])
+        self.assertEqual(recv.call_count, 2)
+
+    def test_q3f1k_waits_for_receiver_credit_before_sending(self):
+        payload = bytes(range(256)) * 4
+        sock = self.Socket()
+        with patch("bridgezx.transfer._recv_reply", return_value="ok") as recv:
+            _send_flow_controlled_payload(
+                sock,
+                payload,
+                expected_size=len(payload),
+                stall_timeout_s=1.0,
+                ack_timeout_s=1.0,
+                block_bytes=C.LEGACY_FLOW_1K_BLOCK_BYTES,
+                wait_for_credit=True,
+            )
+        self.assertEqual(bytes(sock.data), payload)
+        self.assertEqual(sock.chunks, [1024])
+        recv.assert_called_once()
+
+    def test_q3f1k_missing_receiver_credit_sends_no_payload(self):
+        sock = self.Socket()
+        with (
+            patch("bridgezx.transfer._recv_reply", return_value="eof"),
+            self.assertRaisesRegex(ConnectionError, r"credit unavailable \(eof\)"),
+        ):
+            _send_flow_controlled_payload(
+                sock,
+                b"payload",
+                expected_size=7,
+                stall_timeout_s=1.0,
+                ack_timeout_s=1.0,
+                block_bytes=C.LEGACY_FLOW_1K_BLOCK_BYTES,
+                wait_for_credit=True,
+            )
+        self.assertEqual(sock.chunks, [])
+
+    def test_q3f1k_remote_break_is_not_a_flow_control_error(self):
+        sock = self.Socket()
+        with (
+            patch("bridgezx.transfer._recv_reply", return_value="cancelled"),
+            self.assertRaisesRegex(InterruptedError, "cancelled on Spectrum"),
+        ):
+            _send_flow_controlled_payload(
+                sock,
+                b"payload",
+                expected_size=7,
+                stall_timeout_s=1.0,
+                ack_timeout_s=1.0,
+                block_bytes=C.LEGACY_FLOW_1K_BLOCK_BYTES,
+                wait_for_credit=True,
+            )
 
     def test_sends_only_declared_size_if_file_grows(self):
         with tempfile.TemporaryDirectory() as tmp:

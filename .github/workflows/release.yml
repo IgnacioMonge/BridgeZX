@@ -72,11 +72,11 @@ jobs:
         run: |
           release_version="${{ steps.version.outputs.release }}"
           server_version="${{ steps.version.outputs.server }}"
-          mkdir -p artifacts/zx artifacts/next
+          mkdir -p artifacts/zx artifacts/next/DOT
           cp server/build/brzx artifacts/zx/BRZX
           cp server/build/brzx.bin artifacts/zx/BRZX.BIN
-          cp server/build/next/brzxn artifacts/next/BRZXN
-          cp server/build/next/brzxn.bin artifacts/next/BRZXN.BIN
+          cp server/build/next/brzxn artifacts/next/DOT/BRZXN
+          cp server/build/next/brzxn.bin artifacts/next/DOT/BRZXN.BIN
           cp server/build/brzx.bin "artifacts/brzx-${server_version}.bin"
           cp server/build/next/brzxn.bin "artifacts/brzxn-${server_version}.bin"
           if [[ "${release_version}" == "${server_version}" ]]; then
@@ -87,7 +87,7 @@ jobs:
           7z a -tzip "../BridgeZX-${server_version}-ZX.zip" BRZX BRZX.BIN
           popd
           pushd artifacts/next
-          7z a -tzip "../BridgeZX-${server_version}-Next.zip" BRZXN BRZXN.BIN
+          7z a -tzip "../BridgeZX-${server_version}-Next.zip" DOT
           popd
 
       - uses: actions/upload-artifact@v7

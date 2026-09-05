@@ -140,10 +140,11 @@ uartReady:
     ret
 
 ; =============================================================================
-; ESPHARDRESET - Last-resort reset independent of ESP firmware/session state.
-; Requires working frame interrupts; returns with interrupts enabled.
+; ESPRESETPULSE - Reset the ESP independent of firmware/session state.
+; Requires working frame interrupts; returns with interrupts enabled after
+; releasing reset. The caller owns any post-reset startup wait.
 ; =============================================================================
-espHardReset:
+espResetPulse:
     di
     ld bc, NEXTREG_SELECT
     ld a, NEXTREG_RESET
@@ -165,10 +166,6 @@ espHardReset:
     xor a                        ; release ESP reset
     out (c), a
     ei
-    ld b, 180                    ; at least 3 s at 60 Hz
-.boot:
-    halt
-    djnz .boot
     ret
 
 ; Read NextReg #11 and select the matching 115200 divisor.
@@ -179,6 +176,10 @@ setBaud115200:
 
 setBaud230400:
     ld hl, baud_table_230400
+    jr setBaudFromTable
+
+setBaud2000000:
+    ld hl, baud_table_2000000
 
 setBaudFromTable:
     push hl
@@ -221,5 +222,8 @@ baud_table_115200:
 
 baud_table_230400:
     dw 122, 124, 128, 130, 135, 139, 143, 117
+
+baud_table_2000000:
+    dw 14, 14, 15, 15, 16, 16, 17, 14
 
     endmodule

@@ -1,85 +1,58 @@
-# BridgeZX 1.1.2 — Transfer Reliability and Recovery
+# BridgeZX 1.2.0 — Blazing Star
 
-BridgeZX 1.1.2 concentrates on correctness when transfers, cancellation,
-updates and competing network traffic meet awkward timing. It also recovers a
-Spectrum Next from stale ESP state, reduces server overhead and payload size,
-and adds accurate SD status. BRXQ v3 `q3` and the 1.1 loaders remain compatible.
+Blazing Star makes Spectrum Next transfers much faster, adds compatibility
+with the stock KS2 Wi-Fi firmware and provides a clean return to NextZXOS. The
+Classic installation and transfer path remain unchanged.
 
-## What matters in 1.1.2
+## What matters in 1.2.0
 
-- File results can no longer shift because of an embedded ACK byte or stale
-  ESP chatter: complete errors take priority and binary ACK must be the exact
-  one-byte response.
-- A long operation remains intact when another connection sends a partial or
-  foreign header, an invalid cancellation envelope, or closes an unrelated
-  socket.
-- GUI cancellation no longer closes worker-owned sockets from the wrong thread.
-  Desktop update extraction is bounded, validated and cancellable, and server
-  images for the wrong target are rejected before transfer.
-- Closing the desktop during an active transfer now asks before cancelling;
-  declining leaves the transfer running.
-- Spectrum Next resets stale ESP state left by another TAP instead of showing a
-  false ready screen on a listener that the desktop cannot reach.
-- Redundant manifest work and initialized scratch storage were removed, leaving
-  more timing and payload headroom inside the fixed loader layout.
+- **Much faster Next transfers.** BridgeZX automatically selects the high-speed
+  link when it passes verification and falls back safely when necessary. The
+  compatibility path for older ESP firmware is also considerably faster. Use
+  `.brzxn -fast` or `.brzxn -safe` only when you want to force one mode.
+- **Stock KS2 support without reflashing.** The Next server detects older ESP
+  Wi-Fi firmware automatically. The desktop client shows **LEGACY** when this
+  compatibility mode is active.
+- **Return to NextZXOS with BREAK.** Press BREAK while the server is idle to
+  return without rebooting. BridgeZX restores the prompt appearance and
+  command state, and leaves the ESP at 115200 baud so other Wi-Fi dot commands,
+  including NextSync, can run immediately. During a transfer, BREAK cancels it
+  and the desktop client reports that cancellation.
+- **Faster, safer startup.** Next recovers more reliably after a soft reset,
+  another Wi-Fi program or an earlier BridgeZX session.
+- **Standard NextZXOS installation.** `BRZXN` and `BRZXN.BIN` now live in
+  `/DOT`. Existing 1.1 installations need one manual paired update; later
+  server updates are automatic again.
+- **Stable SD-space display.** The indicator keeps the same scale when it is
+  refreshed during a transfer.
 
-## Desktop transfer and update safety
+## Updating an existing installation
 
-- Cancellation and Qt worker cleanup are ownership-safe, including bounded
-  recovery when a worker thread does not stop normally.
-- Command-line updates validate the selected target. Extraction cancellation,
-  directory-symlink reporting, interruption and missing GUI dependencies now
-  have explicit outcomes.
-- As a secondary interface refresh, the banner uses the BridgeZX wordmark and
-  shows the detected Classic or Next. Windows and Linux request native dark
-  title bars where supported; macOS follows the application colour scheme.
+- **Spectrum Next 1.1.x:** copy both `BRZXN` and `BRZXN.BIN` from the Next
+  package to `/DOT`, then remove old `BRZXN`, `BRZXN.BIN`, `BRZXN.BAK` and
+  `BRZXN.NEW` files from `/BIN`. This one update must be manual because the
+  loader and its directory both changed.
+- **Classic 1.1.x:** update the desktop client and the server. The existing
+  `/BIN/BRZX` loader does not need replacing; update `BRZX.BIN` from the
+  desktop application or copy it manually.
+- **From 1.0:** replace both matching Spectrum files manually, as for a first
+  installation.
 
-## Classic and Next servers
-
-- Next cold start GPIO-resets a stale ESP session, and soft recovery restores
-  `CIPMODE=0` before rebuilding the server.
-- Safe structural reductions leave the Classic payload at 15,501 bytes and the
-  Next payload at 16,187 bytes. Their loaders remain 684 and 690 bytes.
-- The SD display has a fixed 12-character structure. Empty, quarter, half,
-  three-quarter and full glyphs provide 48 usage steps without changing its
-  width. Usage is refreshed after a completed transfer and between manifests
-  of a long operation, never while receiving a payload.
-- The visual refresh gives Classic and Next the same BridgeZX product name,
-  while a separate line identifies the machine and its esxDOS or NEXTOS
-  version. The compact `.2` suffix and uppercase copyright are also shown.
-  Existing commands and binaries remain `BRZX`/`BRZX.BIN` for Classic and
-  `BRZXN`/`BRZXN.BIN` for Next.
-
-## Reliability
-
-- A file error reply now outranks ACK, and a binary ACK is accepted only as the
-  exact one-byte response.
-- Active global operations remain isolated from foreign connection manifests,
-  partial headers, malformed cancel envelopes and unrelated socket closures.
-- Independently versioned components negotiate by wire capability. BRXQ v3
-  checks target and payload integrity but does not authenticate the sender;
-  keep the Spectrum server on a trusted LAN.
-
-## Updating from 1.1 or 1.1.1
-
-The wire capability, memory contract and loaders are compatible. A packaged
-desktop client can update itself and the connected server. A normal server
-update sends only `BRZX.BIN` or `BRZXN.BIN`; installing the supplied loaders is
-optional for existing 1.1 users. Users coming from 1.0 must replace loader and
-payload together once.
+Do not mix Classic and Next files. Install the 1.2.0 desktop client together
+with the 1.2.0 Spectrum server.
 
 ## Downloads
 
 | Target | File |
 |---|---|
-| Classic ZX server | `BridgeZX-1.1.2-ZX.zip` |
-| Spectrum Next server | `BridgeZX-1.1.2-Next.zip` |
-| Windows x64 | `BridgeZX-1.1.2-Windows-x64.zip` |
-| Linux x86_64 | `BridgeZX-1.1.2-Linux-x86_64.tar.gz` |
-| macOS Apple Silicon | `BridgeZX-1.1.2-macOS-arm64.zip` |
-| macOS Intel | `BridgeZX-1.1.2-macOS-x86_64.zip` |
-| Classic update payload | `brzx-1.1.2.bin` |
-| Next update payload | `brzxn-1.1.2.bin` |
+| Classic ZX server | `BridgeZX-1.2.0-ZX.zip` |
+| Spectrum Next server | `BridgeZX-1.2.0-Next.zip` |
+| Windows x64 | `BridgeZX-1.2.0-Windows-x64.zip` |
+| Linux x86_64 | `BridgeZX-1.2.0-Linux-x86_64.tar.gz` |
+| macOS Apple Silicon | `BridgeZX-1.2.0-macOS-arm64.zip` |
+| macOS Intel | `BridgeZX-1.2.0-macOS-x86_64.zip` |
+| Classic update payload | `brzx-1.2.0.bin` |
+| Next update payload | `brzxn-1.2.0.bin` |
 | Update manifest | `bridgezx-update.json` |
 
 Stable aliases `brzx.bin` and `brzxn.bin` point to the current server
@@ -90,97 +63,63 @@ Full history: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
-# BridgeZX 1.1.2 — Fiabilidad y recuperación de transferencias
+# BridgeZX 1.2.0 — Blazing Star
 
-BridgeZX 1.1.2 se centra en la corrección cuando transferencias, cancelaciones,
-actualizaciones y tráfico de red simultáneo coinciden en momentos difíciles.
-También recupera un Spectrum Next de estados obsoletos del ESP, reduce el
-trabajo y tamaño de los servidores y añade información precisa de la SD. BRXQ
-v3 `q3` y los cargadores 1.1 siguen siendo compatibles.
+Blazing Star acelera considerablemente las transferencias en Spectrum Next,
+añade compatibilidad con el firmware Wi-Fi original del KS2 y permite volver
+limpiamente a NextZXOS. La instalación y la ruta de transferencia de Classic
+se mantienen sin cambios.
 
-## Lo importante de la versión 1.1.2
+## Lo importante de la versión 1.2.0
 
-- Los resultados ya no pueden desplazarse por un byte ACK incrustado o ruido
-  obsoleto del ESP: los errores completos tienen prioridad y el ACK binario
-  debe ser la respuesta exacta de un byte.
-- Una operación larga permanece intacta si otra conexión envía una cabecera
-  parcial o ajena, una cancelación incorrecta o cierra un socket no relacionado.
-- La cancelación de la GUI ya no cierra desde el hilo incorrecto sockets que
-  pertenecen al worker. La extracción de actualizaciones está acotada, validada
-  y se puede cancelar; los servidores para otro destino se rechazan antes del
-  envío.
-- Cerrar el escritorio durante una transferencia activa pide confirmación antes
-  de cancelar; rechazar el cierre deja el envío en marcha.
-- Spectrum Next reinicia el estado obsoleto que deja otro TAP en el ESP, en vez
-  de mostrar una falsa espera sobre un puerto inaccesible para el escritorio.
-- Se han eliminado trabajo redundante de manifiestos y almacenamiento temporal
-  inicializado, dejando más margen temporal y de payload dentro del cargador.
+- **Transferencias Next mucho más rápidas.** BridgeZX selecciona automáticamente
+  el enlace de alta velocidad cuando supera la verificación y vuelve de forma
+  segura al modo alternativo cuando hace falta. La ruta compatible con firmware
+  ESP antiguo también es considerablemente más rápida. Usa `.brzxn -fast` o
+  `.brzxn -safe` solo si quieres fijar un modo.
+- **Compatible con el KS2 original sin flashear.** El servidor Next detecta
+  automáticamente el firmware Wi-Fi ESP antiguo. El cliente de escritorio
+  muestra **LEGACY** cuando está activo este modo de compatibilidad.
+- **Vuelta a NextZXOS con BREAK.** Pulsa BREAK mientras el servidor espera para
+  volver sin reiniciar. BridgeZX restaura el aspecto y el estado del prompt, y
+  deja el ESP a 115200 baudios para que otros comandos dot Wi-Fi,
+  incluido NextSync, funcionen inmediatamente. Durante una transferencia,
+  BREAK la cancela y el cliente de escritorio informa de la cancelación.
+- **Arranque más rápido y seguro.** Next se recupera mejor después de un
+  reinicio parcial, otro programa Wi-Fi o una sesión anterior de BridgeZX.
+- **Instalación estándar de NextZXOS.** `BRZXN` y `BRZXN.BIN` pasan a `/DOT`.
+  Las instalaciones 1.1 necesitan una actualización manual de los dos ficheros
+  una sola vez; las siguientes actualizaciones vuelven a ser automáticas.
+- **Indicador de espacio SD estable.** Conserva la misma escala cuando se
+  actualiza durante una transferencia.
 
-## Seguridad de transferencias y actualizaciones del cliente
+## Actualización de una instalación existente
 
-- La cancelación y la limpieza de workers Qt gestionan correctamente su
-  propiedad, incluida la recuperación acotada si un hilo no se detiene con
-  normalidad.
-- Las actualizaciones por línea de comandos validan el destino elegido. La
-  cancelación de la extracción, los enlaces simbólicos de directorio omitidos,
-  las interrupciones y la ausencia de dependencias de la GUI tienen resultados
-  explícitos.
-- Como renovación secundaria de la interfaz, el banner usa el logotipo BridgeZX
-  y muestra el Classic o Next detectado. Windows y Linux solicitan barras de
-  título oscuras nativas cuando están disponibles; macOS sigue el esquema de
-  color de la aplicación.
+- **Spectrum Next 1.1.x:** copia `BRZXN` y `BRZXN.BIN` del paquete Next a
+  `/DOT`; después elimina los antiguos `BRZXN`, `BRZXN.BIN`, `BRZXN.BAK` y
+  `BRZXN.NEW` de `/BIN`. Esta actualización debe hacerse a mano porque cambian
+  tanto el cargador como su directorio.
+- **Classic 1.1.x:** actualiza el cliente de escritorio y el servidor. No hace
+  falta sustituir el cargador `/BIN/BRZX`; actualiza `BRZX.BIN` desde la
+  aplicación de escritorio o cópialo manualmente.
+- **Desde la versión 1.0:** sustituye manualmente los dos ficheros del Spectrum
+  correspondiente, como en una primera instalación.
 
-## Servidores Classic y Next
-
-- El arranque en frío de Next reinicia por GPIO una sesión obsoleta del ESP; la
-  recuperación suave restaura `CIPMODE=0` antes de reconstruir el servidor.
-- Las reducciones estructurales seguras dejan el payload Classic en 15.501
-  bytes y el de Next en 16.187 bytes. Sus cargadores se mantienen en 684 y 690
-  bytes.
-- La pantalla de la SD conserva una estructura fija de 12 caracteres. Los
-  glifos vacío, cuarto, mitad, tres cuartos y lleno ofrecen 48 pasos de uso sin
-  cambiar el ancho. El uso se actualiza tras completar una transferencia y
-  entre manifiestos de una operación larga, nunca mientras se recibe un
-  payload.
-- La renovación visual unifica Classic y Next bajo el nombre BridgeZX, mientras
-  otra línea identifica la máquina y su versión de esxDOS o NEXTOS. También se
-  muestran el sufijo compacto `.2` y el copyright en mayúsculas. Los comandos y
-  binarios existentes siguen siendo `BRZX`/`BRZX.BIN` para Classic y
-  `BRZXN`/`BRZXN.BIN` para Next.
-
-## Fiabilidad
-
-- Una respuesta de error de fichero prevalece ahora sobre ACK, y un ACK
-  binario solo se acepta como respuesta exacta de un byte.
-- Las operaciones globales activas quedan aisladas de manifiestos de conexiones
-  ajenas, cabeceras parciales, sobres de cancelación incorrectos y cierres de
-  sockets no relacionados.
-- Los componentes con versiones independientes negocian mediante la capacidad
-  del protocolo. BRXQ v3 comprueba el destino y la integridad del payload, pero
-  no autentica al remitente; mantén el servidor Spectrum en una LAN de
-  confianza.
-
-## Actualización desde 1.1 o 1.1.1
-
-La capacidad del protocolo, el contrato de memoria y los cargadores son
-compatibles. Un cliente de escritorio empaquetado puede actualizarse y
-actualizar el servidor conectado. Una actualización normal del servidor solo
-envía `BRZX.BIN` o `BRZXN.BIN`; instalar los cargadores incluidos es opcional
-para usuarios de 1.1. Quien venga de 1.0 debe sustituir una vez cargador y
-payload conjuntamente.
+No mezcles los ficheros Classic y Next. Instala el cliente de escritorio 1.2.0
+junto con el servidor Spectrum 1.2.0.
 
 ## Descargas
 
 | Destino | Fichero |
 |---|---|
-| Servidor ZX Classic | `BridgeZX-1.1.2-ZX.zip` |
-| Servidor Spectrum Next | `BridgeZX-1.1.2-Next.zip` |
-| Windows x64 | `BridgeZX-1.1.2-Windows-x64.zip` |
-| Linux x86_64 | `BridgeZX-1.1.2-Linux-x86_64.tar.gz` |
-| macOS Apple Silicon | `BridgeZX-1.1.2-macOS-arm64.zip` |
-| macOS Intel | `BridgeZX-1.1.2-macOS-x86_64.zip` |
-| Payload de actualización Classic | `brzx-1.1.2.bin` |
-| Payload de actualización Next | `brzxn-1.1.2.bin` |
+| Servidor ZX Classic | `BridgeZX-1.2.0-ZX.zip` |
+| Servidor Spectrum Next | `BridgeZX-1.2.0-Next.zip` |
+| Windows x64 | `BridgeZX-1.2.0-Windows-x64.zip` |
+| Linux x86_64 | `BridgeZX-1.2.0-Linux-x86_64.tar.gz` |
+| macOS Apple Silicon | `BridgeZX-1.2.0-macOS-arm64.zip` |
+| macOS Intel | `BridgeZX-1.2.0-macOS-x86_64.zip` |
+| Payload de actualización Classic | `brzx-1.2.0.bin` |
+| Payload de actualización Next | `brzxn-1.2.0.bin` |
 | Manifiesto de actualización | `bridgezx-update.json` |
 
 Los alias estables `brzx.bin` y `brzxn.bin` apuntan a los payloads actuales.

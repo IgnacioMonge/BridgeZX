@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import struct
 from pathlib import Path
 from typing import Callable, Sequence, Tuple
@@ -10,9 +9,6 @@ from typing import Callable, Sequence, Tuple
 from . import constants as C
 from .crc import crc16_ccitt_bytes, crc16_ccitt_file, crc16_ccitt_file_snapshot
 from .names import format_fixed_ascii, format_spectrum_size, validate_remote_path
-
-_ACK_OK = re.compile(r"(?i)\AOK(?:\r\n)?\Z")
-_ACK_ACK = re.compile(r"(?i)\AACK(?:\r\n)?\Z")
 
 QUEUE_MANIFEST_VERSION = 3
 QUEUE_MANIFEST_SIZE_BYTES = 6
@@ -26,19 +22,8 @@ _UINT64_MAX = 0xFFFFFFFFFFFFFFFF
 _UINT16_MAX = 0xFFFF
 
 
-def lain_handshake_packet(probe_name: str = "PING") -> bytes:
-    name_b = _encode_lain_name(probe_name)
-    nlen = len(name_b)
-    hdr = bytearray(15 + nlen)
-    hdr[0:4] = b"LAIN"
-    # Size(4) + CRC(2) left as zeros (probe / size=0)
-    hdr[10:12] = b"FN"
-    hdr[12] = 1
-    hdr[13] = 1
-    hdr[14] = nlen
-    if nlen:
-        hdr[15 : 15 + nlen] = name_b
-    return bytes(hdr)
+def lain_handshake_packet() -> bytes:
+    return lain_data_header(0, 0, index=1, total=1, name="PING")
 
 
 def lain_data_header(
@@ -367,27 +352,6 @@ def validate_queue_manifest_payload(
             raise ValueError(f"Manifest {label} is inconsistent")
 
 
-def build_manifest_frame(
-    paths: Sequence[str | Path],
-    total_payload: int,
-    sizes: Sequence[int] | None = None,
-    **manifest_kwargs: int,
-) -> Tuple[bytes, bytes]:
-    """Return (header, payload) for the queue manifest transfer.
-
-    ``paths`` should be spectrum remote paths (see build_queue_manifest_payload).
-    """
-    payload = build_queue_manifest_payload(
-        paths,
-        total_payload,
-        sizes=sizes,
-        **manifest_kwargs,
-    )
-    total = len(paths)
-    header = build_queue_manifest_header(payload, total)
-    return header, payload
-
-
 def build_file_frame(
     path: str | Path,
     *,
@@ -419,28 +383,3 @@ def build_file_frame(
         payload_out.append(payload)
     header = lain_data_header(plen, crc, index=index, total=total, name=spectrum_name)
     return header, plen, crc
-
-
-def is_lain_ack(text: str = "", data: bytes | None = None) -> bool:
-    # The binary ACK is a complete one-byte reply unit.  Do not accept an ACK
-    # marker embedded in a TCP chunk containing arbitrary/foreign bytes.
-    if data is not None and 0x06 in data:
-        return data == b"\x06"
-    if not text:
-        return False
-    return bool(_ACK_OK.search(text) or _ACK_ACK.search(text))
-
-_ACK_ER = re.compile(r"(?i)\AER(?:\r\n(?:\x06)?|\x06)?\Z")
-
-
-def is_lain_file_error(text: str = "", data: bytes | None = None) -> bool:
-    """Spectrum rejected this file (e.g. CRC) but is ready for the next one."""
-    if not text and not data:
-        return False
-    acc = text or ""
-    if data and not text:
-        try:
-            acc += data.decode("ascii", errors="ignore")
-        except Exception:
-            pass
-    return bool(_ACK_ER.search(acc))

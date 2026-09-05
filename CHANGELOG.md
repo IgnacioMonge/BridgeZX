@@ -5,12 +5,51 @@ All notable BridgeZX changes are documented here. The format follows
 client, Spectrum server, and wire capability versions are explicit and may
 advance independently.
 
+## [1.2.0] - 2026-09-05
+
+**Blazing Star** makes Spectrum Next transfers much faster, adds stock KS2
+Wi-Fi compatibility and provides a clean return to NextZXOS.
+
+### Spectrum Next
+
+- Added automatic 2 Mbaud operation with a verified fallback to 230400 baud.
+  The `.brzxn -fast` and `.brzxn -safe` options force either mode when needed.
+- Increased compatibility-mode throughput without sacrificing transfer
+  reliability.
+- Added automatic support for the stock KS2 ESP Wi-Fi firmware without a
+  firmware flash or a separate server. The desktop and command-line clients
+  select the matching transfer mode, and the desktop labels compatibility mode
+  as **LEGACY**.
+- Added a clean exit: BREAK while idle returns to NextZXOS, restores the prompt
+  appearance and machine state, and leaves the ESP at 115200 baud so tools such
+  as NextSync work without a reset. BREAK during a transfer cancels it instead.
+- Made startup faster and more reliable after soft resets, other Wi-Fi programs
+  and previous BridgeZX sessions.
+- Strengthened Wi-Fi address and listener checks while retaining support for
+  older firmware with fewer status commands.
+
+### Desktop client and Spectrum display
+
+- Reports a transfer cancelled with BREAK on the Spectrum as a cancellation,
+  instead of an unknown result.
+- Corrected the SD-space indicator so refreshing it during a transfer keeps the
+  same scale.
+
+### Installation and updates
+
+- Moved `BRZXN` and `BRZXN.BIN` from `/BIN` to the standard NextZXOS `/DOT`
+  directory.
+- The Next server requires its new loader, while automatic updates replace only
+  `BRZXN.BIN`. Existing 1.1 Next installations must copy both files manually
+  once; later server updates are automatic again.
+- Classic remains in `/BIN`; its loader and transfer behaviour are unchanged.
+
 ## [1.1.2] - 2026-08-24
 
 BridgeZX 1.1.2 is a reliability release. It hardens result parsing,
 multi-manifest isolation, cancellation, self-update and Next ESP recovery;
-reduces server work and payload size; and adds truthful SD status. BRXQ v3
-`q3` and the 1.1 loader contract remain unchanged.
+reduces server work and payload size; and adds truthful SD status. The wire
+protocol and the 1.1 loader contract remain unchanged.
 
 ### Reliability and protocol hardening
 
@@ -20,7 +59,8 @@ reduces server work and payload size; and adds truthful SD status. BRXQ v3
 - Kept active global operations isolated from nonzero-index manifests, partial
   foreign headers, malformed cancel envelopes and unrelated socket closures.
 - Clarified that independently versioned components interoperate by wire
-  capability, and documented q3 autoupdate's trusted-LAN security boundary.
+  compatibility, and documented server autoupdate's trusted-LAN security
+  boundary.
 
 ### Desktop client
 
@@ -74,8 +114,8 @@ reduces server work and payload size; and adds truthful SD status. BRXQ v3
 ## [1.1.1] - 2026-08-16
 
 BridgeZX 1.1.1 is a maintenance release for the 1.1 client and Spectrum
-servers. It keeps the BRXQ v3 `q3` wire capability and remains compatible with
-the 1.1 loaders.
+servers. It keeps the existing wire protocol and remains compatible with the
+1.1 loaders.
 
 ### Desktop client
 
@@ -141,8 +181,8 @@ desktop and Spectrum component updates.
 - Changed the Spectrum live ETA from the active file to the complete correlated
   operation, using exact global remaining bytes, the current transfer speed and
   a saturated `HH:MM:SS` display. Manifestless updates retain per-file ETA.
-- Made `BRIDGEZX/2` plus capability `q3`, matching target, and exact product
-  version mandatory. Removed the legacy bootstrap and all normal BRXQ v2,
+- Made the current server greeting, matching target, and exact product version
+  mandatory. Removed the legacy bootstrap and all normal BRXQ v2,
   `dir1`, and manifestless compatibility paths.
 - Kept autoupdate as an exclusive one-file payload flow; the loader still
   requires paired manual installation for the first 1.1 deployment.
@@ -590,6 +630,7 @@ explain the accepted result.
 - Initial public BridgeZX release with an esxDOS server, Windows client,
   CRC-16 verification, direct SD writes and visual transfer feedback.
 
+[1.2.0]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.1.1...v1.1.2
 [1.1]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.0...v1.1
 [1.0]: https://github.com/IgnacioMonge/BridgeZX/compare/v0.5.3...v1.0

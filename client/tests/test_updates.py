@@ -131,6 +131,8 @@ class TestVersionsAndReleaseMetadata(unittest.TestCase):
         )
         self.assertIn('artifacts/brzx-${server_version}.bin', workflow)
         self.assertIn('artifacts/brzxn-${server_version}.bin', workflow)
+        self.assertIn("mkdir -p artifacts/zx artifacts/next/DOT", workflow)
+        self.assertIn('"../BridgeZX-${server_version}-Next.zip" DOT', workflow)
         self.assertIn('if [[ "${release_version}" == "${server_version}" ]]', workflow)
         self.assertIn("write-update-manifest.py", workflow)
         self.assertIn("release-assets/bridgezx-update.json", workflow)
@@ -381,7 +383,7 @@ class TestVersionsAndReleaseMetadata(unittest.TestCase):
         cases.append(duplicate)
         for field, value in (
             ("browser_download_url", "http://example/brzx.bin"),
-            ("size", C.SERVER_PAYLOAD_MAX_BYTES + 1),
+            ("size", C.BRZX_PAYLOAD_MAX_BYTES + 1),
             ("digest", "sha256:bad"),
         ):
             data = json.loads(body)
@@ -500,7 +502,7 @@ class TestApplyUpdate(unittest.TestCase):
         bad = ReleaseAsset(
             "brzx.bin",
             "https://github.com/example/brzx.bin",
-            C.SERVER_PAYLOAD_MAX_BYTES + 1,
+            C.BRZX_PAYLOAD_MAX_BYTES + 1,
             release.assets["brzx.bin"].sha256,
         )
         release = Release(release.version, {**release.assets, "brzx.bin": bad})

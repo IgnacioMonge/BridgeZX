@@ -98,9 +98,9 @@ checkProtectedPath:
     or a
     jr z, .cwd_root
 
-    ; Only an exact /BIN CWD plus an exact live leaf is protected.
-    ; /BIN/SUB/BRZX*.BIN remains an ordinary nested file.
-    ld de, prot_bin
+    ; Only an exact live-directory CWD plus an exact live leaf is protected.
+    ; A nested BRZX*.BIN remains an ordinary file.
+    ld de, prot_live_dir
     call .cmpDir
     jr nz, .not_protected
     inc hl
@@ -127,7 +127,7 @@ checkProtectedPath:
     ld de, prot_tmp
     call .cmpDir
     jr z, .is_protected
-    ld de, prot_bin
+    ld de, prot_live_dir
     call .cmpDir
     jr nz, .not_protected
     inc hl
@@ -866,23 +866,28 @@ filename = #7F71       ; 13 bytes — uninit RAM
 ; Absolute paths for safe autoupdate (code space, not 13-byte filename slot)
 path_update_tmp:
     IFDEF NEXT_UART
-    db "/BIN/BRZXN.NEW", 0
+    db "/DOT/BRZXN.NEW", 0
     ELSE
     db "/BIN/BRZX.NEW", 0
     ENDIF
 path_update_final:
     IFDEF NEXT_UART
-    db "/BIN/BRZXN.BIN", 0
+    db "/DOT/BRZXN.BIN", 0
     ELSE
     db "/BIN/BRZX.BIN", 0
     ENDIF
 path_update_bak:
     IFDEF NEXT_UART
-    db "/BIN/BRZXN.BAK", 0
+    db "/DOT/BRZXN.BAK", 0
     ELSE
     db "/BIN/BRZX.BAK", 0
     ENDIF
-prot_bin: db "BIN", 0
+prot_live_dir:
+    IFDEF NEXT_UART
+    db "DOT", 0
+    ELSE
+    db "BIN", 0
+    ENDIF
 live_payload_name:
     IFDEF NEXT_UART
     db "BRZXN.BIN", 0
@@ -890,7 +895,8 @@ live_payload_name:
     db "BRZX.BIN", 0
     ENDIF
 
-; Open /BIN/BRZX.NEW for write (create/overwrite). Skips CWD protected check.
+; Open the target's BRZX*.NEW for write (create/overwrite).
+; Skips the CWD protected check.
 ; Out: Cy=1 error, A=code. Cy=0 success, fhandle set.
 prepareUpdateFile:
     call closeOnly
@@ -997,6 +1003,7 @@ deleteUpdateTemp:
     ret
 
 msg_upd_ren: db "Reload fail - reset", 0
+msg_upd_ren_length = $ - msg_upd_ren - 1
 
 ; ====================================================================
 ; Banner metadata. Classic uses M_DRIVEINFO for capacity and F_GETFREE for the

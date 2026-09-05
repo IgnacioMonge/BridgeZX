@@ -33,22 +33,121 @@ def constant_value(text: str, name: str) -> int:
 
 
 class TestRecoveryGuards(unittest.TestCase):
+    def test_next_break_exit_preserves_dot_command_return_contract(self) -> None:
+        layout = source("payload_layout.inc")
+        loader = source("brzx_loader.asm")
+        net = source("modules/net.asm")
+        ui = source("modules/ui.asm")
+
+        self.assertEqual(constant_value(layout, "NEXTZXOS_RETURN_ADDR"), 0x2003)
+        self.assertIn("ASSERT nextzxos_return = NEXTZXOS_RETURN_ADDR", loader)
+        self.assertIn("rst #18\n    dw #0D6B", loader)
+        for state in (
+            "nextzxos_sp",
+            "nextzxos_ix",
+            "nextzxos_iy",
+            "nextzxos_cpu_speed",
+            "nextzxos_attr_p",
+            "nextzxos_attr_t",
+            "nextzxos_bordcr",
+            "nextzxos_screen_attr",
+        ):
+            self.assertIn(f"ld ({state}),", loader)
+        self.assertIn("ld ix, (nextzxos_ix)\n    ld iy, (nextzxos_iy)", loader)
+        self.assertIn("ld a, (23693)\n    ld (nextzxos_attr_p), a", loader)
+        self.assertIn("ld a, (23695)\n    ld (nextzxos_attr_t), a", loader)
+        self.assertIn("ld a, (23624)\n    ld (nextzxos_bordcr), a", loader)
+        self.assertIn("ld a, (#5800)\n    ld (nextzxos_screen_attr), a", loader)
+        self.assertLess(
+            loader.index("ld a, (nextzxos_screen_attr)"),
+            loader.index("rst #18\n    dw #0D6B"),
+        )
+        self.assertGreater(
+            loader.index("ld a, (nextzxos_attr_p)\n    ld (23693), a"),
+            loader.index("rst #18\n    dw #0D6B"),
+        )
+        self.assertIn("ld a, (nextzxos_attr_p)\n    ld (23693), a", loader)
+        self.assertIn("ld a, (nextzxos_attr_t)\n    ld (23695), a", loader)
+        self.assertIn("ld a, (nextzxos_bordcr)\n    ld (23624), a", loader)
+        self.assertIn("ld a, 2\n    ld (23659), a", loader)
+        cancel = section("modules/net.asm", "CheckUserCancel:", "; Z=0 when")
+        self.assertIn("jp z, ExitToNextZXOS", cancel)
+        self.assertIn("jp Wifi_UserCancel", cancel)
+        user_cancel = section("modules/net.asm", "Wifi_UserCancel:", "Wifi_ManifestIdleAbort:")
+        self.assertLess(
+            user_cancel.index("call flushUartQuick"),
+            user_cancel.index("call sendCancel"),
+        )
+        self.assertIn("call sendCancel", user_cancel)
+        self.assertIn("call checkOkErr", user_cancel)
+        self.assertIn("call WaitUpdateClientClose", user_cancel)
+        replies = section("modules/net.asm", "sendAck:", "probe_cipsend:")
+        self.assertIn('cancel_payload: db "CA", 13, 10, 0', replies)
+        exit_path = section("modules/net.asm", "ExitToNextZXOS:", "msg_status_exit:")
+        self.assertIn("call Normalize115200", exit_path)
+        self.assertIn("call Wifi_HardReset115200", exit_path)
+        self.assertNotIn("(23659)", exit_path)
+        self.assertNotIn("(23693)", exit_path)
+        self.assertNotIn("(23624)", exit_path)
+        self.assertIn("jp NEXTZXOS_RETURN_ADDR", exit_path)
+        self.assertNotIn("BREAK:", ui)
+
+    def test_peer_close_is_cancelled_but_transport_failures_stay_aborted(self) -> None:
+        net = source("modules/net.asm")
+        wifi_event = net.split(".handleEspEvent:", 1)[1].split(
+            ".seq_wifi_disconnect:", 1
+        )[0]
+        aborts = net.split("; --- Entry points for abort ---", 1)[1].split(
+            "; BREAK cancels active work", 1
+        )[0]
+
+        self.assertIn("jp nz, Wifi_ProtoAbort", wifi_event)
+        peer_close = aborts.split("Wifi_ClosedAbort:", 1)[1].split(
+            "Wifi_ProtoAbort:", 1
+        )[0]
+        self.assertIn("ld hl, msg_status_cancel", peer_close)
+        self.assertIn("jr generic_abort_status", peer_close)
+        self.assertIn("Wifi_ProtoAbort:\n    jr generic_abort", aborts)
+        timeout = aborts.split("Wifi_PayloadTimeoutAbort:", 1)[1].split(
+            "CheckDiscardLease:", 1
+        )[0]
+        self.assertIn("cp 4\n    jp z, DropUnrelatedSocket", timeout)
+        self.assertIn("jr generic_abort", timeout)
+
+    def test_next_install_paths_use_dot_and_classic_stays_in_bin(self) -> None:
+        loader = source("brzx_loader.asm")
+        esxdos = source("modules/esxdos.asm")
+
+        for name in ("BIN", "BAK"):
+            self.assertIn(f'"/DOT/BRZXN.{name}"', loader)
+            self.assertIn(f'"/BIN/BRZX.{name}"', loader)
+        for name in ("NEW", "BIN", "BAK"):
+            self.assertIn(f'"/DOT/BRZXN.{name}"', esxdos)
+            self.assertIn(f'"/BIN/BRZX.{name}"', esxdos)
+        self.assertNotIn('"/BIN/BRZXN.', loader + esxdos)
+        self.assertIn('prot_live_dir:\n    IFDEF NEXT_UART\n    db "DOT", 0', esxdos)
+
     def test_host_and_server_share_payload_contract(self) -> None:
         layout = source("payload_layout.inc")
         client = source("../client/bridgezx/constants.py")
         for assembly_name, client_name in (
             ("PAYLOAD_ADDR", "BRZX_PAYLOAD_ADDRESS"),
             ("PAYLOAD_HEADER_LEN", "BRZX_PAYLOAD_HEADER_BYTES"),
-            ("PAYLOAD_MAX", "SERVER_PAYLOAD_MAX_BYTES"),
         ):
             with self.subTest(assembly_name=assembly_name):
                 self.assertEqual(
                     constant_value(layout, assembly_name),
                     constant_value(client, client_name),
                 )
+        self.assertEqual(
+            constant_value(layout, "PAYLOAD_MAX_CLASSIC"),
+            constant_value(client, "BRZX_PAYLOAD_MAX_BYTES"),
+        )
+        self.assertEqual(
+            constant_value(layout, "PAYLOAD_MAX_NEXT"),
+            constant_value(client, "BRZXN_PAYLOAD_MAX_BYTES"),
+        )
         self.assertEqual(constant_value(client, "QUEUE_BUF_BYTES"), 0x1000)
-        self.assertNotIn("PAYLOAD_MAX_CLASSIC", layout)
-        self.assertNotIn("PAYLOAD_MAX_NEXT", layout)
 
     def test_assembler_owns_memory_layout_bounds(self) -> None:
         dot = source("dot.asm")
@@ -63,7 +162,22 @@ class TestRecoveryGuards(unittest.TestCase):
             "ASSERT stack_top < #FC00",
         ):
             self.assertIn(assertion, dot)
+        self.assertIn("MAX_CHUNK = #0800", dot)
+        self.assertIn(
+            "LEGACY_FLOW_1K_BLOCK_BYTES = #0400\nbuffer = #D800", dot
+        )
+        self.assertIn("MAX_CHUNK = #2000\nbuffer = #C000", dot)
         self.assertIn("queue_buf = #E300\nQUEUE_BUF_SIZE = #1000", dot)
+        client = source("../client/bridgezx/constants.py")
+        self.assertLessEqual(
+            constant_value(client, "LEGACY_FLOW_BLOCK_BYTES"),
+            constant_value(dot, "MAX_CHUNK"),
+        )
+        self.assertEqual(
+            constant_value(client, "LEGACY_FLOW_1K_BLOCK_BYTES"),
+            constant_value(dot, "LEGACY_FLOW_1K_BLOCK_BYTES"),
+        )
+        self.assertIn('passive_recv_id: db \'0\', ",2048"', source("modules/net.asm"))
 
     def test_update_commit_precedes_ack_and_restart(self) -> None:
         finalize = section(
@@ -94,16 +208,50 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertNotIn("installUpdate", probe)
         self.assertNotIn("update_pending", source("boot.asm") + source("modules/net.asm"))
 
-    def test_update_reload_failure_uses_the_status_band(self) -> None:
+    def test_update_reload_failure_never_returns_to_replaced_payload(self) -> None:
         net = source("modules/net.asm")
         restart = net.split("restart_blob_src:", 1)[1].split("restart_blob_end:", 1)[0]
         fatal = restart.split(".fatal:", 1)[1].split(".signature:", 1)[0]
+        terminal = fatal.split(".draw_half:", 1)[0]
         self.assertIn("rst #8 : db #9B", fatal)
-        self.assertIn("ret", fatal)
+        self.assertNotRegex(terminal, r"(?m)^\s*ret\b")
+        self.assertIn("di", terminal)
+        self.assertIn(".stop:\n    halt\n    jr .stop", terminal)
+        # Every software call/jump in the failure renderer stays in the blob.
+        for target in re.findall(r"(?m)^\s*(?:call|jp|jr)\s+(?:\w+,\s*)?(\.\w+|\w[\w.]*)", fatal):
+            self.assertTrue(target.startswith("."), target)
+            self.assertIn(target + ":", fatal)
         self.assertNotIn("rst #10", fatal)
+        self.assertIn("ld hl, #50C0", fatal)
+        self.assertIn("ld hl, #5AC0", fatal)
+        self.assertIn("ld a, ATTR_STATUS_FAIL", fatal)
+        cache = section("modules/net.asm", "RestartInstalledPayload:", "restart_blob_src:")
+        self.assertLess(cache.index("ldir"), cache.index("call Display.decompressChar"))
+        self.assertLess(cache.index("call Display.decompressChar"), cache.index("jp queue_buf"))
+        self.assertIn("ld de, restart_blob_src.error_glyphs", cache)
+        self.assertIn(".error_glyphs:", restart)
         stop = net.split("UpdateRollbackStop:", 1)[1].split("sendAck:", 1)[0]
         self.assertIn("ld c, ATTR_STATUS_FAIL", stop)
         self.assertIn("call Display.showStatus", stop)
+
+    def test_all_foreign_discard_entries_share_size_and_socket_guards(self) -> None:
+        gate = section("modules/net.asm", "StartDiscardUnrelated:", "DropUnrelatedSocket:")
+        self.assertLess(gate.index("call EsxDOS.checkFileSizeLimit"), gate.index("ld (discard_mode), a"))
+        self.assertIn("jp c, DropUnrelatedSocket", gate)
+        for start, end in (
+            (".p3_reject_unrelated:", ".p3_update_idle:"),
+            ("StartQueueManifest:", "StartCancelFrame:"),
+            ("StartCancelFrame:", "ValidateManifestBudget:"),
+        ):
+            with self.subTest(entry=start):
+                self.assertIn("StartDiscardUnrelated", section("modules/net.asm", start, end))
+        drop = section("modules/net.asm", "DropUnrelatedSocket:", "CheckUserCancel:")
+        self.assertIn("ld a, (active_socket_id)", drop)
+        self.assertIn("ld (msg_at_close_id + 12), a", drop)
+        self.assertIn("call espSendCmdZ", drop)
+        self.assertIn("jp recv_keep_ui_preserve_lease", drop)
+        for forbidden in ("closeAllConnections", "Wifi_RestoreListen", "OperationStateInit", "ld (xfer_start_frames)"):
+            self.assertNotIn(forbidden, drop)
 
     def test_update_install_has_recoverable_rename_order(self) -> None:
         install = section("modules/esxdos.asm", "installUpdate:", "; HL = path (ASCIIZ).")
@@ -167,54 +315,288 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("PASSIVE_RETRIES  = 3", net)
         self.assertIn("call .passiveMatchLong", passive)
         self.assertIn("jp .passiveRetryOrWait", passive)
+        self.assertIn("call Wifi_RearmServerVerified", abort)
         self.assertIn("call Wifi_RearmServer", abort)
         self.assertIn("call nc, getMyIp", abort)
         self.assertIn("call Wifi_RestoreListen", abort)
         self.assertLess(
-            abort.index("call Wifi_RearmServer"),
+            abort.index("call Wifi_RearmServerVerified"),
             abort.index("call Wifi_RestoreListen"),
         )
 
     def test_next_cold_start_resets_inherited_esp_session(self) -> None:
-        init = section("modules/net.asm", "init:", ".err:")
-        self.assertIn("call Wifi_ResetInheritedEsp", init)
+        init = section("modules/net.asm", "init:", ".err_msg:")
+        self.assertIn("call Wifi_StartupListen", init)
         self.assertIn("call Wifi_RestoreListen", init)
-        self.assertLess(
-            init.index("IFDEF NEXT_UART"),
-            init.index("call Wifi_ResetInheritedEsp"),
+        self.assertIn(
+            "call Wifi_ResetInheritedEsp\n    jr c, .err\n    jp showListeningInfo",
+            init,
         )
-        self.assertLess(
-            init.index("call Wifi_ResetInheritedEsp"),
-            init.index("ELSE"),
+
+        # Next startup accepts only a live 115200 ESP: one short probe, then
+        # an immediate GPIO reset. No escape sequence and no other baud.
+        startup = section(
+            "modules/net.asm", "Wifi_StartupListen:", "Wifi_RestoreListen:"
         )
-        self.assertGreater(
-            init.index("call Wifi_RestoreListen"),
-            init.index("ELSE"),
-        )
+        self.assertIn("call VerifyAt115200", startup)
+        self.assertEqual(startup.count("Wifi_ResetInheritedEsp"), 3)
+        self.assertIn("call Wifi_RearmServerVerified", startup)
+        self.assertIn("call getMyIp\n    ret nc", startup)
+        self.assertNotIn("Wifi_EnsureCommandMode", startup)
+        self.assertNotIn("setBaud2000000", startup)
 
         inherited = section(
             "modules/net.asm", "Wifi_ResetInheritedEsp:", "Wifi_RestoreListen:"
         )
-        self.assertIn("call @Uart.espHardReset", inherited)
-        self.assertIn("call @Uart.init", inherited)
-        self.assertIn("ld (baud_230400_active), a", inherited)
-        self.assertIn("call Wifi_AfterEspReset", inherited)
-        self.assertIn("jp getMyIp", inherited)
+        self.assertIn("call Wifi_HardReset115200", inherited)
+        self.assertIn("call Wifi_WaitForIp", inherited)
+        self.assertIn("jp Wifi_RearmServer", inherited)
+        self.assertNotIn("Wifi_AfterEspReset", inherited)
         self.assertLess(
-            inherited.index("call @Uart.espHardReset"),
-            inherited.index("call Wifi_AfterEspReset"),
+            inherited.index("call Wifi_HardReset115200"),
+            inherited.index("call Wifi_WaitForIp"),
         )
 
-        after_reset = section(
-            "modules/net.asm", "Wifi_AfterEspReset:", "Wifi_ConfigureListen:"
+        hard_reset = section(
+            "modules/net.asm", "Wifi_HardReset115200:", "Enable230400:"
         )
-        self.assertIn("call getMyIp", after_reset)
-        self.assertIn("jr nc, Wifi_ConfigureListen", after_reset)
+        for token in (
+            "ld b, GPIO_RESET_TRIES",
+            "push bc",
+            "call @Uart.espResetPulse",
+            "call @Uart.init",
+            "ld (fast_baud_active), a",
+            "ld a, GPIO_READY_TICKS",
+            "call Wifi_WaitReady",
+            "pop bc",
+            "ret nc",
+            "djnz .reset",
+        ):
+            self.assertIn(token, hard_reset)
+        self.assertIn("GPIO_RESET_TRIES    = 2", source("modules/net.asm"))
+        self.assertLess(
+            hard_reset.index("call @Uart.init"),
+            hard_reset.index("call @Uart.espResetPulse"),
+        )
+        self.assertLess(
+            hard_reset.index("call @Uart.espResetPulse"),
+            hard_reset.index("ld a, GPIO_READY_TICKS"),
+        )
+
+        self.assertEqual(
+            source("modules/net.asm").count("call Wifi_HardReset115200"), 3
+        )
+        self.assertEqual(
+            source("modules/net.asm").count(
+                "call Wifi_HardReset115200\n    ret c"
+            ),
+            2,
+        )
+
+        wait_ip = section(
+            "modules/net.asm", "Wifi_WaitForIp:", "Wifi_StartupListen:"
+        )
+        for token in (
+            "ld e, 12",
+            "push de",
+            "call getMyIp",
+            "pop de",
+            "ret nc",
+            "dec e",
+            "ld b, 25",
+            "halt",
+            "djnz .pause",
+        ):
+            self.assertIn(token, wait_ip)
+        self.assertNotIn("cp 'P'", wait_ip)
         reset = section(
             "modules/net.asm", "Wifi_ResetESP:", "Wifi_AfterEspReset:"
         )
-        self.assertIn("jr Wifi_AfterEspReset", reset)
-        self.assertIn("jr z, Wifi_ConfigureListen", reset)
+        self.assertIn(
+            "IFDEF NEXT_UART\n    jp Wifi_ResetInheritedEsp\n    ELSE",
+            reset,
+        )
+
+    def test_cifsr_parser_is_anchored_to_exact_staip_asm(self) -> None:
+        get_ip = section("modules/net.asm", "getMyIp:", "; HELPERS AT/UART")
+        for token in (
+            "ld hl, .seq_staip",
+            "call matchSeq",
+            "call checkOkErr",
+            '.seq_staip: db "CIFSR:STAIP,\\\"", 0',
+        ):
+            self.assertIn(token, get_ip)
+        self.assertNotIn("cp 'P'", get_ip)
+
+    def test_next_soft_rearm_is_verified_but_reset_configuration_stays_raw(self) -> None:
+        net = source("modules/net.asm")
+        restore = section(
+            "modules/net.asm", "Wifi_RestoreListen:", "Wifi_RearmServer:"
+        )
+        self.assertIn("jp Wifi_ResetInheritedEsp", restore)
+        self.assertIn("call Wifi_RearmServerVerified", restore)
+        self.assertIn("call Wifi_RearmServer\n    ENDIF", restore)
+
+        verified = section(
+            "modules/net.asm", "Wifi_RearmServerVerified:", "Wifi_VerifyServer:"
+        )
+        self.assertIn(
+            "call Wifi_RearmServer\n    ret c\n    jp Wifi_VerifyServer",
+            verified,
+        )
+
+        raw = section(
+            "modules/net.asm", "Wifi_RearmServer:", "Wifi_RearmServerVerified:"
+        )
+        self.assertNotIn("Wifi_VerifyServer", raw)
+        configure = section(
+            "modules/net.asm", "Wifi_ConfigureListen:", ".configure_failed:"
+        )
+        self.assertIn("call Wifi_RearmServer", configure)
+        self.assertNotIn("Wifi_RearmServerVerified", configure)
+
+        verify = section(
+            "modules/net.asm", "Wifi_VerifyServer:", "Wifi_ResetESP:"
+        )
+        self.assertIn('msg_cipserver_status: db "+CIPSERVER:1,", 0', net)
+        for token in (
+            "call espSendAtCmdZ\n    ret c",
+            "call StartXferTimeout",
+            "call matchSeqDeadline",
+            "ld hl, server_port_text",
+            "cp 13",
+            "cp 10",
+            "cp ','",
+            "call checkOkErr",
+            '.error_tail: db "RROR", 0',
+            '.fail_tail: db "AIL", 0',
+            "call Wifi_FlushSilence\n    or a\n    ret",
+        ):
+            self.assertIn(token, verify)
+        self.assertNotIn("call StartAtTimeout", verify)
+        self.assertLess(
+            verify.index("call espSendAtCmdZ"),
+            verify.index("call StartXferTimeout"),
+        )
+        self.assertLess(
+            verify.index("call StartXferTimeout"),
+            verify.index("call matchSeqDeadline"),
+        )
+        self.assertLess(
+            verify.index("call matchSeqDeadline"),
+            verify.index("call checkOkErr"),
+        )
+
+    def test_next_baud_failure_resets_directly(self) -> None:
+        verify = section("modules/net.asm", "VerifyAt115200:", "Enable230400:")
+        enable = section("modules/net.asm", "Enable230400:", "Normalize115200:")
+        normalize = section("modules/net.asm", "Normalize115200:", "WaitTwoFrames:")
+
+        verify_order = (
+            "call @Uart.setBaud115200",
+            "call Wifi_FlushSilence",
+            "call espSendAtCmdZ",
+            "call checkOkErr",
+            "ld (fast_baud_active), a",
+        )
+        verify_positions = [verify.index(token) for token in verify_order]
+        self.assertEqual(verify_positions, sorted(verify_positions))
+        self.assertIn("call espSendAtCmdZ\n    ret c", verify)
+        self.assertIn("call checkOkErr\n    ret c", verify)
+
+        self.assertTrue(enable.startswith("\n    ld a, 1\n    jr EnableBaud"))
+        self.assertIn("Enable2000000:\n    ld a, 2\n\nEnableBaud:", enable)
+        enable_setup_order = (
+            "call espSendAtCmdZ",
+            "call WaitTwoFrames",
+            "call @Uart.setBaud230400",
+        )
+        enable_setup_positions = [
+            enable.index(token) for token in enable_setup_order
+        ]
+        self.assertEqual(enable_setup_positions, sorted(enable_setup_positions))
+        self.assertIn("call @Uart.setBaud2000000", enable)
+        enable_probe = enable.split(".verify:", 1)[1]
+        enable_order = (
+            "call Wifi_FlushSilence",
+            "call espSendAtCmdZ",
+            "call checkOkErr",
+            "call Wifi_ResetInheritedEsp",
+            "ret c",
+            "xor a",
+        )
+        enable_positions = [enable_probe.index(token) for token in enable_order]
+        self.assertEqual(enable_positions, sorted(enable_positions))
+        self.assertIn(
+            "call espSendAtCmdZ\n    jr c, .recover115200\n    call checkOkErr",
+            enable_probe,
+        )
+        self.assertNotIn("call VerifyAt115200", enable)
+        self.assertNotIn("call Wifi_HardReset115200", enable)
+        self.assertNotIn("Wifi_RestoreListen", enable)
+        self.assertIn(
+            'msg_at_uart_2000000: db "+UART_CUR=2000000,8,1,0,0", 0',
+            source("modules/net.asm"),
+        )
+        self.assertIn(
+            'msg_at_uart_230400: db "+UART_CUR=230400,8,1,0,0", 0',
+            source("modules/net.asm"),
+        )
+
+        normalize_order = (
+            "call espSendAtCmdZ",
+            "call WaitTwoFrames",
+            "call VerifyAt115200",
+            "ret nc",
+            "call Wifi_HardReset115200",
+        )
+        normalize_positions = [normalize.index(token) for token in normalize_order]
+        self.assertEqual(normalize_positions, sorted(normalize_positions))
+        self.assertEqual(normalize.count("call VerifyAt115200"), 1)
+        self.assertNotIn("jr c, .hardReset115200", normalize)
+
+        ready = section("boot.asm", ".ready:", ".recv:")
+        self.assertIn("call Wifi.Enable2000000", ready)
+        self.assertIn("call Wifi.Enable230400", ready)
+        self.assertIn("ld (safe_mode_notice_pending), a", ready)
+        self.assertNotIn("call drawSafeMode", ready)
+        self.assertNotIn("drawFastSpeedBadge", ready)
+        self.assertIn("cp BAUD_PREF_FAST\n    jr z, .fastBaudUnavailable", ready)
+        unavailable = ready.split(".fastBaudUnavailable:", 1)[1]
+        self.assertIn("call Display.showStatus", unavailable)
+        self.assertIn("call Wifi.WaitKey", unavailable)
+        self.assertIn("jp Wifi.ExitToNextZXOS", unavailable)
+        self.assertNotIn("call Wifi.init\n    jr .ready", ready)
+
+        parser = section("boot.asm", "ConfigureServerPort:", "port_arg_start:")
+        self.assertIn('.optFast: db "FAST", 0', parser)
+        self.assertIn('.optSafe: db "SAFE", 0', parser)
+        self.assertIn("and #DF", parser)
+        self.assertIn("ld (baud_preference), a", parser)
+        startup = section("boot.asm", "start:", ".configure_dir:")
+        self.assertIn("call ConfigureServerPort", startup)
+        self.assertNotIn("call Wifi.OperationStateInit", startup)
+
+    def test_next_restore_probes_inherited_baud_before_gpio(self) -> None:
+        restore = section(
+            "modules/net.asm", "Wifi_RestoreListen:", "Wifi_RearmServer:"
+        )
+        next_path = restore.split("IFDEF NEXT_UART", 1)[1].split("ENDIF", 1)[0]
+        ordered = (
+            "ld a, (fast_baud_active)",
+            "or a",
+            "jr nz, .gpio_reset",
+            "call @Uart.setBaud2000000",
+            "ld a, 2\n    ld (fast_baud_active), a",
+            "call Wifi_EnsureCommandMode",
+            "jr nc, .soft_path",
+            "jp Wifi_ResetInheritedEsp",
+        )
+        positions = [next_path.index(token) for token in ordered]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn(
+            "call Wifi_EnsureCommandMode\n    jr nc, .soft_path", next_path
+        )
 
     def test_rearm_exits_transparent_mode_before_mux(self) -> None:
         net = source("modules/net.asm")
@@ -284,6 +666,99 @@ class TestRecoveryGuards(unittest.TestCase):
         )
         self.assertIn('db " q3"', net)
 
+    def test_next_runtime_fallback_uses_explicit_flow_control(self) -> None:
+        self.assertIn("DEFINE NEXT_PASSIVE_RECV", source("dot_next.asm"))
+        self.assertIn("DEFINE NEXT_DUAL_RECV", source("dot_next.asm"))
+        self.assertFalse((SERVER / "dot_next_legacy.asm").exists())
+        self.assertFalse((SERVER / "brzxl_loader.asm").exists())
+        self.assertNotIn("brzxl", source("Makefile").lower())
+        net = source("modules/net.asm")
+        self.assertIn("IFDEF NEXT_PASSIVE_RECV\nmsg_at_ciprecvmode1", net)
+        rearm = section("modules/net.asm", "Wifi_RearmServer:", "Wifi_RearmServerVerified:")
+        self.assertIn("IFDEF NEXT_FORCE_LEGACY_FLOW", rearm)
+        self.assertIn("jr .legacy_receive_mode", rearm)
+        self.assertIn("call checkOkErr\n    jr nc, .receive_mode_ready", rearm)
+        self.assertIn("or a\n    scf\n    ret z", rearm)
+        self.assertIn("ld (legacy_flow_mode), a", rearm)
+        self.assertIn("ld hl, 'f' | ('1' << 8)", rearm)
+        self.assertIn("ld (probe_flow_suffix), hl", rearm)
+        self.assertIn("ld (probe_flow_suffix + 2), a", rearm)
+        self.assertNotIn("drawLegacyBannerMark", rearm)
+        checker = section("modules/net.asm", "checkOkErr:", "Wifi_FlushSilence:")
+        self.assertIn(".timeout_err:\n    IFDEF NEXT_DUAL_RECV\n    xor a", checker)
+        self.assertIn("ld a, 1", checker)
+        self.assertIn("probe_flow_suffix: db ','", net)
+        dual_receive = section("modules/net.asm", ".haveData:", ".passiveRequest:")
+        self.assertIn("ld (data_avail), de\n        jp .readChunk", dual_receive)
+        slow_wait = section("modules/net.asm", ".waitIPD_slow:", ".slow_timeout_abort:")
+        self.assertIn("ld a, (legacy_flow_mode)", slow_wait)
+        self.assertIn("jr nz, .slow_timeout_abort", slow_wait)
+        self.assertLess(
+            slow_wait.index("ld a, (legacy_flow_mode)"),
+            slow_wait.index("jp .passiveRequest"),
+        )
+        payload = section("modules/net.asm", ".payload:", ".manifest_payload:")
+        manifest = section("modules/net.asm", ".manifest_payload:", ".manifest_complete:")
+        self.assertIn("call MaybeLegacyFlowAck", payload)
+        self.assertIn("call MaybeLegacyFlowAck", manifest)
+        self.assertLess(
+            payload.index("call MaybeUpdateTransferInfo"),
+            payload.index("call MaybeLegacyFlowAck"),
+        )
+        self.assertLess(
+            manifest.index("call UpdateCountersBC"),
+            manifest.index("call MaybeLegacyFlowAck"),
+        )
+        flow_ack = section("modules/net.asm", "MaybeLegacyFlowAck:", "UpdateCountersBC:")
+        self.assertIn("ld hl, (done_lo)", flow_ack)
+        self.assertIn("and ((LEGACY_FLOW_1K_BLOCK_BYTES >> 8) - 1)", flow_ack)
+        self.assertIn("jp SendLegacyFlowCredit", flow_ack)
+        credit = section("modules/net.asm", "SendLegacyFlowCredit:", "UpdateCountersBC:")
+        self.assertIn("ld a, (legacy_flow_mode)", credit)
+        self.assertIn("call flushUartQuick", credit)
+        self.assertIn("jp sendAck", credit)
+        manifest_header = section(
+            "modules/net.asm", ".queue_manifest_index_ok:", ".p3_file:"
+        )
+        self.assertIn(
+            "call StartQueueManifest\n    IFDEF NEXT_DUAL_RECV\n"
+            "    call SendLegacyFlowCredit",
+            manifest_header,
+        )
+        file_header = section("modules/net.asm", ".session_tick_ready:", ".payload:")
+        self.assertIn(
+            "ld a, 4 : ld (hdr_phase), a\n    IFDEF NEXT_DUAL_RECV\n"
+            "    call SendLegacyFlowCredit",
+            file_header,
+        )
+        banner = source("boot.asm")
+        self.assertNotIn("drawFastSpeedBadge", banner)
+        self.assertNotIn("speedBadgeFastGlyph", banner)
+        safe_mode = section("boot.asm", "drawSafeModeIfPending:", "drawBannerMeta:")
+        self.assertIn(
+            "ld a, (safe_mode_notice_pending)\n    or a\n    ret z\n"
+            "    xor a\n    ld (safe_mode_notice_pending), a",
+            safe_mode,
+        )
+        self.assertIn("ld (Wifi.font64_reduced), a", safe_mode)
+        self.assertIn("ld a, 5", safe_mode)
+        self.assertIn("ld (Wifi.font64_y_offset), a", safe_mode)
+        self.assertIn("ld a, 20", safe_mode)
+        self.assertIn("ld e, SAFE_MODE_COL64", safe_mode)
+        self.assertIn('msg_safe_mode: db "SAFE MODE", 0', safe_mode)
+        self.assertIn("SAFE_MODE_COL64 = 64 - 9", banner)
+
+        waiting = section("modules/ui.asm", "Wifi_UiResetToWaiting:", "msg_status_receiving_file:")
+        self.assertIn("call @drawSafeModeIfPending", waiting)
+        self.assertLess(
+            waiting.index("call QueueClearRows"),
+            waiting.index("call @drawSafeModeIfPending"),
+        )
+        self.assertLess(
+            waiting.index("call @drawSafeModeIfPending"),
+            waiting.index("jp Display.showStatus"),
+        )
+
     def test_wifi_events_preserve_an_idle_continuation_lease(self) -> None:
         event = section("modules/net.asm", ".handleEspEvent:", ".seq_wifi_disconnect:")
         local_state = section(
@@ -352,8 +827,9 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("ld a, (operation_state_active)", gate)
         self.assertIn("jp .p3_reject_unrelated", gate)
         reject = section("modules/net.asm", ".p3_reject_unrelated:", ".p3_update_idle:")
-        self.assertIn("ld (discard_mode), a", reject)
-        self.assertIn("ld (hdr_phase), a", reject)
+        self.assertIn("call StartDiscardUnrelated", reject)
+        shared = section("modules/net.asm", "StartDiscardUnrelated:", "DropUnrelatedSocket:")
+        self.assertIn("ld (hdr_phase), a", shared)
         self.assertNotIn("Wifi_ProtoAbort", reject)
 
     def test_cancel_envelope_requires_fixed_index_and_total(self) -> None:
@@ -371,7 +847,7 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("ld a, (batch_total)", cancel)
         self.assertIn("cp 1", cancel)
         self.assertIn("ld de, 12", cancel)
-        self.assertIn("ld (discard_mode), a", cancel)
+        self.assertIn("jp StartDiscardUnrelated", cancel)
         payload = section("modules/net.asm", "ValidateCancelPayload:", "ManifestMatchesActiveOperation:")
         self.assertIn("msg_cancel_magic", payload)
         self.assertIn("operation_state_op_id", payload)

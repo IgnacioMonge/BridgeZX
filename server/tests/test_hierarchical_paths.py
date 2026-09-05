@@ -74,7 +74,9 @@ def leaf_matches_lain(manifest_path: bytes, lain_name: bytes) -> bool:
 
 
 
-def protected_target(cwd: bytes, relative: bytes, live: bytes) -> bool:
+def protected_target(
+    cwd: bytes, relative: bytes, live: bytes, live_dir: bytes = b"BIN"
+) -> bool:
     """Model the absolute protected-tree policy used by checkProtectedPath."""
     cwd = fold_upper(cwd)
     relative = fold_upper(relative)
@@ -88,7 +90,7 @@ def protected_target(cwd: bytes, relative: bytes, live: bytes) -> bool:
         or target.startswith(b"/SYS/")
         or target == b"/TMP"
         or target.startswith(b"/TMP/")
-        or target == b"/BIN/" + fold_upper(live)
+        or target == b"/" + fold_upper(live_dir) + b"/" + fold_upper(live)
     )
 
 
@@ -190,6 +192,17 @@ class TestHierarchicalPathModels(unittest.TestCase):
         ):
             with self.subTest(cwd=cwd, path=path):
                 self.assertFalse(protected_target(cwd, path, live))
+
+        next_live = b"BRZXN.BIN"
+        self.assertTrue(
+            protected_target(b"/DOT", next_live, next_live, live_dir=b"DOT")
+        )
+        self.assertTrue(
+            protected_target(b"C:/", b"dot/brzxn.bin", next_live, live_dir=b"DOT")
+        )
+        self.assertFalse(
+            protected_target(b"/BIN", next_live, next_live, live_dir=b"DOT")
+        )
 
     def test_mkdir_pass_is_skipped_only_for_adjacent_equal_parents(self):
         paths = [

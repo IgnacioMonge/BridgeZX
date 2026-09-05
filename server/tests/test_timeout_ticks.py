@@ -8,6 +8,7 @@ from pathlib import Path
 TIMEOUT_TICKS = 181
 AT_TIMEOUT_TICKS = 4
 RESET_READY_TICKS = 251
+GPIO_READY_TICKS = 251
 MANIFEST_IDLE_TICKS = 4 << 8
 NET_SOURCE = (
     Path(__file__).resolve().parents[1] / "modules" / "net.asm"
@@ -28,6 +29,7 @@ class TestTimeoutTicks(unittest.TestCase):
             ("AT_TIMEOUT_TICKS   =", AT_TIMEOUT_TICKS),
             ("XFER_TIMEOUT_TICKS =", TIMEOUT_TICKS),
             ("RESET_READY_TICKS   =", RESET_READY_TICKS),
+            ("GPIO_READY_TICKS    =", GPIO_READY_TICKS),
             ("MANIFEST_IDLE_TICK_HI =", MANIFEST_IDLE_TICKS >> 8),
         ):
             assignment = f"{prefix} {value}"
@@ -51,6 +53,21 @@ class TestTimeoutTicks(unittest.TestCase):
     def test_reset_ready_window_is_cpu_speed_independent(self):
         self.assertGreaterEqual((RESET_READY_TICKS - 1) / 60, 4.0)
         self.assertGreaterEqual((RESET_READY_TICKS - 1) / 50, 5.0)
+
+    def test_gpio_ready_window_is_cpu_speed_independent(self):
+        self.assertGreaterEqual((GPIO_READY_TICKS - 1) / 60, 4.0)
+        self.assertGreaterEqual((GPIO_READY_TICKS - 1) / 50, 5.0)
+
+    def test_ready_matcher_owns_its_budget_and_result_flags(self):
+        wait = NET_SOURCE.split("Wifi_WaitReady:", 1)[1].split(
+            "Wifi_ReadBcUntilDeadline:", 1
+        )[0]
+        self.assertIn("ld bc, 4096", wait)
+        self.assertIn("call StartTimeout", wait)
+        self.assertIn("ld hl, recv_no_ui.seq_ready", wait)
+        self.assertIn("jr nc, .timeout", wait)
+        self.assertIn(".ready:\n    or a\n    ret", wait)
+        self.assertIn(".timeout:\n    scf\n    ret", wait)
 
     def test_at_uart_read_preserves_outer_retry_counter(self):
         routine = NET_SOURCE.split("readByteAtTimeout:", 1)[1].split(
@@ -118,6 +135,28 @@ class TestTimeoutTicks(unittest.TestCase):
         )
         self.assertIn("call ReadIm2Ticks", keep)
         self.assertIn("ld (xfer_start_frames), hl", keep)
+
+    def test_foreign_drain_checks_absolute_lease_during_busy_and_idle_receive(self):
+        guard = NET_SOURCE.split("CheckDiscardLease:", 1)[1].split(
+            "StartDiscardUnrelated:", 1
+        )[0]
+        self.assertIn("cp 4\n    ret nz", guard)
+        self.assertIn("ld a, (operation_state_active)", guard)
+        self.assertIn("ld de, (xfer_start_frames)", guard)
+        self.assertIn("cp MANIFEST_IDLE_TICK_HI", guard)
+        self.assertIn("jp nc, Wifi_ManifestIdleAbort", guard)
+        self.assertNotIn("ld (xfer_start_frames)", guard)
+        for start, end in (
+            ("readByteTimeout:", "readByteAtTimeout:"),
+            ("readByteDeadline:", "matchSeqDeadline:"),
+            (".waitIPD_loop:", ".waitIPD_manifest:"),
+            (".readChunk:", ".fast_recv_arm_timeout:"),
+            (".fast_recv_poll:", ".fast_recv_user_cancel:"),
+            (".gen_recv_poll:", ".gen_recv_user_cancel:"),
+        ):
+            with self.subTest(path=start):
+                loop = NET_SOURCE.split(start, 1)[1].split(end, 1)[0]
+                self.assertIn("call CheckDiscardLease", loop)
 
 
 if __name__ == "__main__":
