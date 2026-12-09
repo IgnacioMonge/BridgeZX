@@ -90,80 +90,32 @@ class TestBannerMeta(unittest.TestCase):
         self.assertEqual(esxdos_version(0x0880), "0.8.8")
         self.assertEqual(esxdos_version(0x0890), "0.8.9")
 
-    def test_title_patch_and_platform_fit_before_the_badge(self) -> None:
+    def test_version_and_platform_fit_before_the_badge(self) -> None:
         boot = source("boot.asm")
         versions = (ROOT / "client/bridgezx/versions.py").read_text(encoding="utf-8")
-        version = re.search(r'^SERVER_VERSION = "([^"]+)"$', versions, re.MULTILINE)
-        self.assertIsNotNone(version)
-        parts = re.fullmatch(r"([0-9])\.([0-9])\.([0-8])", version.group(1))
-        self.assertIsNotNone(parts)
-        major, minor, patch = map(int, parts.groups())
-        stretch = int(re.search(r"BANNER_STRETCH_COLS = (\d+)", boot).group(1))
-        patch_cell = int(re.search(r"BANNER_PATCH_CELL = (\d+)", boot).group(1))
-        meta_col64 = int(re.search(r"BANNER_META_COL64 = (\d+)", boot).group(1))
-        meta_cell = int(re.search(r"BANNER_META_CELL = (\d+)", boot).group(1))
-        title = f"BridgeZX {major}.{minor}"
-        self.assertEqual(len(title) * 6, stretch * 8)
-        self.assertEqual(stretch, patch_cell)
-        self.assertEqual(meta_cell, patch_cell + 1)
-        self.assertEqual(meta_col64, meta_cell * 2 + 1)
-        meta_cells = int(re.search(r"BANNER_META_CELLS = (\d+)", boot).group(1))
-        self.assertEqual((meta_cell + meta_cells) * 8, 216)
-        lines = (
-            "for divMMC (esxDOS 0.8.9)",
-            "for Spectrum Next (NextZXOS 2.08)",
-            "M.I. MONGE GARCIA (2026)",
-        )
-        for line in lines:
-            self.assertLessEqual(len(line), (meta_cell + meta_cells) * 2 - meta_col64)
-            self.assertIn(line.split(" 0.", 1)[0].split(" 2.", 1)[0], boot)
-
-        patch_draw = boot.split("drawBannerMeta:", 1)[1].split("drawBannerPlatform:", 1)[0]
-        self.assertIn("BANNER_PATCH_COL64 = BANNER_PATCH_CELL * 2", boot)
-        self.assertNotIn("IF BANNER_PATCH_LEVEL", patch_draw)
-        self.assertIn("ld a, BANNER_PATCH_COL64", patch_draw)
-        self.assertIn("ld a, '.'\n    call Wifi.putChar64", patch_draw)
-        self.assertIn("ld a, '0' + BANNER_PATCH_LEVEL", patch_draw)
-        self.assertIn("call Wifi.drawChar64", patch_draw)
-        self.assertIn("ld hl, #4100 + BANNER_PATCH_CELL", patch_draw)
-        self.assertIn("srl (hl)", patch_draw)
-        self.assertIn("call shiftBannerCellRight", patch_draw)
-        shift = boot.split("shiftBannerCellRight:", 1)[1].split(
-            "drawBannerPlatform:", 1
-        )[0]
-        self.assertIn("srl (hl)", shift)
-        self.assertIn("set 7, (hl)", shift)
-        self.assertIn("res 7, (hl)", shift)
-        self.assertLess(
-            patch_draw.index("ld a, '.'"),
-            patch_draw.index("ld a, '0' + BANNER_PATCH_LEVEL"),
-        )
-        self.assertNotIn("bannerPatchDigits", boot)
-        self.assertNotIn("drawBannerPatchMarks", boot)
-
-        makefile = source("Makefile")
-        self.assertIn("banner_patch.inc", makefile)
-        self.assertIn("banner version must be N.N.0 through N.N.8", makefile)
+        version = re.search(r'^SERVER_VERSION = "([^"]+)"$', versions, re.MULTILINE).group(1)
+        self.assertIn("BANNER_META_COL64 = 32\nBANNER_META_ROW = 1\n", boot)
+        for platform in ("esxDOS 0.8.9", "NextZXOS 2.10"):
+            self.assertLessEqual(32 + len(f"{version} ({platform})"), 57)
+        self.assertIn('include "probe_version.inc"', boot)
+        self.assertNotIn("BANNER_PATCH", boot)
+        self.assertNotIn("banner_patch.inc", source("Makefile"))
 
     def test_reduced_font_reuses_the_packed_glyphs_without_collapsing_0_8_g(self) -> None:
         queue = source("modules/queue_ui.asm")
-        font = queue.split("font64_packed:", 1)[1].split("msg_destination:", 1)[0]
-        packed = [int(token[1:], 16) for token in re.findall(r"#[0-9A-Fa-f]{2}", font)]
-        lut = (0x00, 0x22, 0x44, 0x55, 0x66, 0x88, 0xAA, 0xCC, 0xEE, 0xFF)
+        font = source("font64_bowl.inc").split("font64_packed:", 1)[1]
+        bowl = [int(token[1:], 16) for token in re.findall(r"#[0-9A-Fa-f]{2}", font)]
 
-        def reduced(char: str) -> tuple[int, ...]:
-            glyph = packed[(ord(char) - 32) * 3 : (ord(char) - 31) * 3]
-            rows = [lut[nibble] for byte in glyph for nibble in (byte >> 4, byte & 15)]
-            return rows[0], rows[1], rows[2], rows[3] | rows[4], rows[5]
+        def bowl_reduced(char: str) -> tuple[int, ...]:
+            glyph = bowl[(ord(char) - 32) * 3 : (ord(char) - 31) * 3]
+            rows = [nibble for byte in glyph for nibble in (byte >> 4, byte & 15)]
+            return rows[0], rows[1], rows[2], rows[3], rows[5]
 
-        patterns = {char: reduced(char) for char in "08G"}
-        self.assertEqual(len(set(patterns.values())), 3)
-        self.assertEqual(patterns["0"], (0x44, 0xAA, 0xAA, 0xEE, 0x44))
-        self.assertEqual(patterns["8"], (0x44, 0xAA, 0x44, 0xAA, 0x44))
-        self.assertEqual(patterns["G"], (0x44, 0xAA, 0x88, 0xEE, 0x44))
-        self.assertIn("font64_reduced: db 0", queue)
-        self.assertIn("call font64Lookup          ; row 4", queue)
-        self.assertIn("call draw64Pattern         ; merged row 3+4", queue)
+        self.assertEqual(len({bowl_reduced(char) for char in "0123456789"}), 10)
+        # BridgeZX's own Z: Bow's repeats its 2; this one keeps its diagonal.
+        self.assertEqual(bowl_reduced("Z"), (0xE, 0x2, 0x4, 0x8, 0xE))
+        self.assertEqual(len({bowl_reduced(char) for char in "08G"}), 3)
+        self.assertIn('include "font64_bowl.inc"', queue)
 
     def test_disk_usage_fills_the_credit_field_without_shrinking_pwd(self) -> None:
         boot = source("boot.asm")
@@ -226,8 +178,8 @@ class TestBannerMeta(unittest.TestCase):
         self.assertIn('msg_disk_virtual: db "SD:virtual", 0', boot)
         self.assertNotIn("DISK_BAR_ATTR", boot)
 
-        bar = boot.split("drawDiskUsageBar:", 1)[1].split("paintBannerMetaAttr:", 1)[0]
-        self.assertIn("call Wifi.putChar64", bar)
+        bar = boot.split("drawDiskUsageBar:", 1)[1].split("; disk_total contains", 1)[0]
+        self.assertIn("call UI.putChar64", bar)
         self.assertIn("sub 4\n    jr nc, .full", bar)
         self.assertIn("add a, DISK_GLYPH_FULL", bar)
         self.assertIn("cp c\n    ret z", boot)
@@ -238,49 +190,31 @@ class TestBannerMeta(unittest.TestCase):
             "    ld b, a\n"
             "    ld a, (disk_bar_max_quarters)\n"
             "    push bc\n"
+            "    ENDIF\n"
             "    call EsxDOS.usedDiskQuarters",
             boot,
         )
         self.assertNotIn("drawDiskUsageCaps", boot)
-        self.assertIn("ld a, DISK_BAR_COL64\n    ld (Wifi.font64_col), a", boot)
+        self.assertIn("ld a, DISK_BAR_COL64\n    ld (UI.font64_col), a", boot)
         self.assertIn("ld b, DISK_BAR_SEGMENTS", boot)
         self.assertIn("cp 10\n    jr nc, .number", boot)
         one_digit_padding = boot.split("cp 10", 1)[1].split(".number:", 1)[0]
-        self.assertNotIn("call Wifi.putChar64", one_digit_padding)
-        self.assertIn("ld (Wifi.font64_col), a", one_digit_padding)
-        self.assertIn("cp 133", queue)
-        self.assertIn(
-            "db #88,#88,#88,#86,#88,#88,#86,#68,#88,#86,#66,#88,#86,#66,#68",
-            queue,
-        )
+        self.assertNotIn("call UI.putChar64", one_digit_padding)
+        self.assertIn("ld (UI.font64_col), a", one_digit_padding)
+        boxes = queue.split("; Disk usage boxes:", 1)[1].splitlines()[1]
+        packed = [int(x, 16) for x in re.findall(r"#([0-9A-Fa-f]{2})", boxes)]
+        rows = [n for byte in packed for n in (byte >> 4, byte & 15)]
+        self.assertEqual(len(rows), 30)
+        for empty in range(5):  # outline sides above the bottom-up fill
+            self.assertEqual(rows[6 * empty:6 * empty + 6],
+                             [14] + [10] * empty + [14] * (5 - empty))
 
-        # Five exact box states: solid, 3/4, 1/2, 1/4, outline.
-        lut = (0x00, 0x22, 0x44, 0x55, 0x66, 0x88, 0xAA, 0xCC, 0xEE, 0xFF)
-        decode = lambda packed: [
-            lut[nibble]
-            for byte in packed
-            for nibble in (byte >> 4, byte & 15)
-        ]
-        self.assertEqual(decode((0x88, 0x88, 0x88)), [0xEE] * 6)
-        self.assertEqual(decode((0x86, 0x88, 0x88)), [0xEE, 0xAA] + [0xEE] * 4)
-        self.assertEqual(decode((0x86, 0x68, 0x88)), [0xEE, 0xAA, 0xAA, 0xEE, 0xEE, 0xEE])
-        self.assertEqual(decode((0x86, 0x66, 0x88)), [0xEE, 0xAA, 0xAA, 0xAA, 0xEE, 0xEE])
-        self.assertEqual(decode((0x86, 0x66, 0x68)), [0xEE, 0xAA, 0xAA, 0xAA, 0xAA, 0xEE])
-
-        self.assertIn("ATTR_BANNER_META_TOP = 01000111b", display)
-        self.assertIn("ATTR_BANNER_META_BOT = 00000111b", display)
-        self.assertIn("ld c, Display.ATTR_BANNER_META_TOP", boot)
-        self.assertIn("ld c, Display.ATTR_BANNER_META_BOT", boot)
         banner = boot.split("drawBannerMeta:", 1)[1].split("drawBannerPlatform:", 1)[0]
-        self.assertLess(banner.index("call drawBannerPlatform"), banner.index("ld hl, msg_credit"))
-        self.assertIn("ld (Wifi.font64_reduced), a", banner)
-        platform_draw = boot.split("drawBannerPlatform:", 1)[1].split("drawDiskUsage:", 1)[0]
-        self.assertIn("xor a\n    ld e, BANNER_META_COL64", platform_draw)
-        self.assertNotIn("drawBannerCopyright:", boot)
-        self.assertNotIn("metaStr1:", boot)
-        self.assertNotIn("detected", boot)
-        self.assertIn('msg_credit: db "M.I. MONGE GARCIA (2026)", 0', boot)
-        self.assertNotIn("(C)", boot)
+        self.assertIn("call drawBannerPlatform", banner)
+        self.assertIn("ld (UI.font64_reduced), a", banner)
+        self.assertIn("BANNER_META_Y_OFFSET = -1", boot)
+        self.assertNotIn("msg_credit", boot)
+        self.assertNotIn("paintBannerMetaAttr:", boot)
 
         left_cells = int(re.search(r"TOP_STATUS_LEFT_CELLS = (\d+)", queue).group(1))
         destination_max = int(re.search(r"DEST_NAME_MAX = (\d+)", queue).group(1))
@@ -312,6 +246,13 @@ class TestBannerMeta(unittest.TestCase):
         self.assertLess(esx.index("refreshDiskFree:"), esx.index("IFDEF NEXT_UART\n; A=unit"))
         self.assertIn("ESX ESX_P3DOS", esx)
         self.assertNotIn("ld sp, dir_buffer", esx)
+        platform = boot.split("drawBannerPlatform:", 1)[1].split("drawDiskUsage:", 1)[0]
+        # Long-name detection runs once at startup and only on esxDOS 0.9.0+.
+        self.assertLess(
+            platform.index("call EsxDOS.queryDosVersion"),
+            platform.index("cp #09                      ; long names start with esxDOS 0.9.0\n"
+                           "        jr c, .version\n"),
+        )
         start = boot.split("start:", 1)[1].split("ConfigureServerPort:", 1)[0]
         self.assertLess(start.index("djnz .close_handles"), start.index("call drawBannerMeta"))
         net = source("modules/net.asm")
@@ -319,7 +260,7 @@ class TestBannerMeta(unittest.TestCase):
         self.assertIn("call refreshDiskUsageBar", preflight)
         completion = net.split(".batch_complete_status:", 1)[1].split(".crc_fail:", 1)[0]
         self.assertLess(
-            completion.index("call QueueDrawCompletionInfo"),
+            completion.index("call UI.QueueDrawCompletionInfo"),
             completion.index("call queryAndRefreshDiskUsageBar"),
         )
         self.assertLess(

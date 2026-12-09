@@ -1,4 +1,4 @@
-    module Wifi
+    module UI
 
 ; =============================================================================
 ; CONSTANTES Y HELPERS DE COLOR
@@ -15,21 +15,6 @@ setInk:
     ret
 
 ; =============================================================================
-; HELPERS DE IMPRESIÓN
-; =============================================================================
-; putCR - print carriage return
-putCR:
-    ld a, 13
-    jp Display.putC
-
-printMsgCR:
-    push hl
-    call putCR
-    pop hl
-    call Display.putStr
-    jr putCR
-
-; =============================================================================
 ; STATUS BAR
 ; =============================================================================
 ATTR_STATUS_NEUTRAL = #47
@@ -43,98 +28,134 @@ msg_status_ok:         db "Transfer Completed", 0
 msg_status_done_errors: db "Completed with errors", 0
 msg_status_fail:       db "Aborted", 0
 
-; "Receiving " + DDD/DDD is centered by Display.showStatus at column 12;
-; therefore the mutable count begins at absolute text column 22.
-STATUS_COUNT_COL   = 22
-STATUS_COUNT_BYTE  = (STATUS_COUNT_COL * 6) / 8
-STATUS_COUNT_BYTES = 6
-
 LoadBatchProgress:
-    ld a, (batch_curr)
+    ld a, (Wifi.batch_curr)
     ld b, a
-    ld a, (batch_total)
+    ld a, (Wifi.batch_total)
     ret
 
 showStatusReceivingFile:
-    ld a, (batch_curr)
+    ld a, (Wifi.batch_curr)
     ld e, a
     ld d, 0
     ld hl, (queue_buf + 28)
     add hl, de
+    push hl                     ; global current
     ld de, (last_status_global_current)
     or a
     sbc hl, de
     jr nz, .ssrf_need
-    ld hl, (operation_state_global_files)
+    ld hl, (Wifi.operation_state_global_files)
     ld de, (last_status_global_total)
-    or a
-    sbc hl, de
-    ret z
+    sbc hl, de                  ; the equal compare above left CF=0
+    jr nz, .ssrf_need
+    pop hl
+    ret
 .ssrf_need:
-    ld a, (batch_curr)
-    ld e, a
-    ld d, 0
-    ld hl, (queue_buf + 28)
-    add hl, de
+    pop hl
     ld (last_status_global_current), hl
-    ld a, '/'
-    ld (msg_status_receiving_count + 3), a
     ld de, msg_status_receiving_count
-    call patchWord3
-    ld hl, (operation_state_global_files)
+    call patchWord3             ; returns HL = DE + 2
+    inc hl
+    ld (hl), '/'
+    inc hl
+    ex de, hl
+    ld hl, (Wifi.operation_state_global_files)
     ld (last_status_global_total), hl
-    ld de, msg_status_receiving_count + 4
     call patchWord3
 
-    ; Below 100 files use the compact DD/DD form requested by the UI. Keep the
-    ; seven-character mutable field so the fast partial repaint geometry does
-    ; not change; its two unused characters become trailing spaces.
-    ld hl, (operation_state_global_files)
-    ld a, h
-    or a
+    ld a, (msg_status_receiving_count + 4)
+    cp ' '                      ; a digit is above ' ': CF=0 on both paths
     jr nz, .ssrf_count_ready
-    ld a, l
-    cp 100
-    jr nc, .ssrf_count_ready
     ld hl, msg_status_receiving_count + 1
     ld de, msg_status_receiving_count
-    ld bc, 2
-    ldir
-    ld hl, msg_status_receiving_count + 5
-    ld de, msg_status_receiving_count + 3
-    ld bc, 2
-    ldir
-    ld a, '/'
-    ld (msg_status_receiving_count + 2), a
-    ld a, ' '
-    ld (msg_status_receiving_count + 5), a
-    ld (msg_status_receiving_count + 6), a
+    ld bc, 3
+    ldir                        ; "DD/"
+    inc hl                      ; skip the blank total hundreds
+    ld c, 2
+    ldir                        ; "DD"
+    xor a                       ; "DD/DD" ends the compact message
+    ld (de), a
 .ssrf_count_ready:
-
-    ; A different message needs the normal full-band paint once.
-    ld hl, (Display.last_status_ptr)
-    ld de, msg_status_receiving_file
-    or a
-    sbc hl, de
+    ld hl, msg_status_receiving_file
+    call Display.RefreshStatus  ; shown already: no frame wait mid-stream
+    ret z
     ld hl, msg_status_receiving_file
     ld c, ATTR_STATUS_NEUTRAL
-    jp nz, Display.showStatus
+    jp Display.showStatus
+    IFDEF NEXT_UART
+; A = progress 0..255: the status's rounded percentage, redrawn on change.
+StatusPercent:
+    ld d, a
+    ld e, 100
+    mul d, e
+    ld a, e
+    add a, 128
+    ld a, d
+    adc a, 0
+    ld hl, status_pct
+    cp (hl)
+    ret z
+    ld (hl), a
+    ld l, a
+    ld h, 0
+    ld de, msg_pct_tail
+    ld bc, msg_status_receiving_file
+    call SetStatusSuffix
+    ld hl, msg_status_receiving_file
+    jp Display.RefreshStatus
 
-    ; Same message: overwrite the fixed seven-character field in the unstretched
-    ; source row, then stretch its six-byte envelope. drawC masks all 42 pixels.
-    di
-    ld hl, (22 << 8) | STATUS_COUNT_COL
-    ld (Display.coords), hl
-    ld hl, msg_status_receiving_count
-    call Display.putStr
+; HL = 0..999, DE = ASCIIZ tail, BC = the message that owns the suffix:
+; " (" + HL's digits + tail.
+SetStatusSuffix:
+    ld (Display.status_owner), bc
+    push de
+    ld de, status_digits
+    call patchWord3             ; " XX" or "XXX", tens zero-padded
+    ld hl, status_text
+    ld (Display.status_suffix), hl
+    ex de, hl
+    ld a, ' '
+    ld (de), a
+    inc de
+    ld a, '('
+    ld (de), a
+    inc de
+    ld hl, status_digits
+    ld b, 2
+.lead:
+    ld a, (hl)
+    cp '1'                      ; a blank and leading zeros sort below
+    jr nc, .digits
+    inc hl
+    djnz .lead
+.digits:
+    inc b
+.copy:
+    ld a, (hl)
+    ld (de), a
+    inc hl
+    inc de
+    djnz .copy
+    pop hl
+.tail:
+    ld a, (hl)
+    ld (de), a
+    inc hl
+    inc de
+    or a
+    jr nz, .tail
+    ret
 
-    ld a, STATUS_COUNT_BYTES
-    ld hl, #57C0 + STATUS_COUNT_BYTE
-    ld de, #57E0 + STATUS_COUNT_BYTE
-    call Display.stretchFourCols
-    ld hl, #53C0 + STATUS_COUNT_BYTE
-    ld de, #57C0 + STATUS_COUNT_BYTE
-    jp Display.stretchFourCols
+status_pct: db #FF              ; percentage shown; #FF none yet
+status_digits = UI_EXTRA_SCRATCH
+status_text = status_digits + 3
+    ASSERT status_text + 11 <= queue_buf
+; Both buffers are written by SetStatusSuffix before Display reads them.
+msg_pct_tail: db "%)", 0
+msg_err_tail: db " ERR)", 0
+msg_unknown_tail: db " (?)", 0
+    ENDIF
 
 last_status_global_current: dw #ffff
 last_status_global_total:   dw #ffff
@@ -144,22 +165,20 @@ last_status_global_total:   dw #ffff
 patchWord3:
     push de
     ld bc, 100
-    call Div16
+    call Wifi.Div16
     ld a, l
     or a
     jr nz, .pw3_hundreds
-    ld a, ' '
-    jr .pw3_store_hundreds
+    ld a, ' ' - '0'
 .pw3_hundreds:
     add a, '0'
-.pw3_store_hundreds:
     pop hl
     ld (hl), a
     inc hl
     push hl
     ex de, hl
-    ld bc, 10
-    call Div16
+    ld c, 10                    ; Div16 kept B = 0
+    call Wifi.Div16
     ld a, l
     add a, '0'
     pop hl
@@ -178,7 +197,7 @@ showStatusConnecting:
 ; Bottom status band (rows 22-23), double-height, red: "Deleting: FILENAME"
 ; Built from the current BRXQ manifest leaf, truncated to 12 characters.
 showStatusDeleting:
-    call QueueFindCurrentName
+    call Wifi.QueueFindCurrentName
     jr c, .sd_empty
     call QueuePathLeafDepth
     ld a, b
@@ -209,49 +228,68 @@ msg_status_deleting:
 
 ; =============================================================================
 ; GLOBAL PROGRESS — 32 full-cell steps on one full-height 8px ULA row.
-; Pending cells are dark blue, completed cells bright green, and one full
-; two-bar bright-yellow cell marks the current position.
+; Dark blue track, two intensities of the direction ink and a bright head.
 ; Direct VRAM writes only; no font decompression during transfer.
 ; =============================================================================
 BAR_BLOCKS = 32
 BAR_HEIGHT = 8
 BAR_PAIR_PATTERN = #EE        ; 111.111. = two 3px bars
 ATTR_BAR_PENDING = #01        ; dark blue ink on black
-ATTR_BAR_DONE = #44           ; bright green ink on black
+    IFDEF NEXT_UART
+ATTR_BAR_HEAD = #47           ; bright white ink on black
+    ELSE
 ATTR_BAR_HEAD = #46           ; bright yellow ink on black
+    ENDIF
+BAR_INK_RECEIVE = 4           ; green
+BAR_INK_SEND = 3              ; magenta
 BAR_ATTR_ADDR = #5A80         ; attribute row 20
 
+    IFNDEF NEXT_UART
+; Carry selects normal ink for the first half, BRIGHT for the second half.
+BarFillInk:
+    ld a, BAR_INK_RECEIVE
+.fill = $ - 1                  ; SendInit selects magenta for this command
+    ret c
+    or #40
+    ret
+    ENDIF
+
 DrawEmptyBar:
-    call ClearProgressBar
+    IFNDEF NEXT_UART
+    xor a                       ; the track now owns the notice's top scan
+    ld (Wifi.LFN_NOTICE_TICKS), a
+    ENDIF
+    ld de, (20 << 8) | 22       ; D=start row, E=end row (exclusive)
+    call QueueClearRange
     xor a
-    ld (last_bar_blocks), a
+    ld (Wifi.last_bar_blocks), a
     ld (font64_y_offset), a
     dec a                       ; A=255 — invalidate paint caches
     ld h, a
     ld l, a
     ld (last_status_global_current), hl
     ld (last_status_global_total), hl
-    ld (last_painted_speed), a
-    ld (last_painted_eta_hour), a
-    ld (last_painted_eta_min), a
-    ld (last_painted_eta_sec), a
-    call InitTotalBarTrack
-    jp Display.drawStatusSeparator
-
-ClearProgressBar:
-    ld de, (20 << 8) | 22       ; D=start row, E=end row (exclusive)
-    jp QueueClearRange
+    ld (last_painted_speed), hl     ; speed + ETA hour
+    ld (last_painted_eta_min), hl   ; ETA min + sec
+    IFDEF NEXT_UART
+    ld a, #FF
+    ld (status_pct), a
+    ld hl, 0
+    ld (Display.status_owner), hl
+    ld a, (Wifi.fast_baud_active)
+    call @L2.Far : db L2E_CHART_INIT
+    ret
+    ELSE
+    call Display.drawStatusSeparator ; row 21: disjoint from the track below
+    ENDIF
 
 ; Build the fixed full-height blue track, then place the initial left head.
+    IFNDEF NEXT_UART
 InitTotalBarTrack:
     ld a, QUEUE_PROGRESS_ROW
     ld c, ATTR_BAR_PENDING
     call Display.setAttr
-    ld d, QUEUE_PROGRESS_ROW
-    ld e, 0
-    call Display.findAddr
-    ld h, d
-    ld l, e
+    ld hl, #4000 | (QUEUE_PROGRESS_ROW & 24) << 8 | (QUEUE_PROGRESS_ROW & 7) << 5
     ld c, BAR_HEIGHT
 .scan:
     push hl
@@ -269,51 +307,57 @@ InitTotalBarTrack:
     ld b, ATTR_BAR_HEAD
     jp PaintTotalBarAttr
 
+    ENDIF
+
 ; =============================================================================
 ; BARRA DE PROGRESO (NORMALIZACIÓN ITERATIVA + DIBUJADO INCREMENTAL)
 ; =============================================================================
 LoadFileProgressIntoCalc:
-    ld hl, (total_size_lo)
+    ld hl, (Wifi.total_size_lo)
     ld (calc_total_lo), hl
-    ld hl, (total_size_hi)
-    ld (calc_total_hi), hl
-    ld hl, (done_lo)
+    ld de, (Wifi.xfer_rem_lo)
+    or a
+    sbc hl, de
     ld (calc_done_lo), hl
-    ld hl, (done_hi)
+    ld hl, (Wifi.total_size_hi)
+    ld (calc_total_hi), hl
+    ld de, (Wifi.xfer_rem_hi)
+    sbc hl, de
     ld (calc_done_hi), hl
+    ex de, hl
+    ld hl, (calc_done_lo)
     ret
 
 UpdateProgressBar:
-    ld a, (queue_manifest_loaded)
+    call LoadFileProgressIntoCalc
+    ld a, (Wifi.queue_manifest_loaded)
     or a
-    jr z, .current_file_values
+    jr z, .normalize_loop
     ; The global progress denominator is the operation's u32 exact total from
     ; BRXQ v3 offset 34, copied once at first-manifest acceptance.  Do not use
     ; the local batch byte field at offsets 6..9 here.
-    ld hl, (operation_state_total_bytes) : ld (calc_total_lo), hl
-    ld hl, (operation_state_total_bytes + 2) : ld (calc_total_hi), hl
-    ld hl, (session_bytes_lo)
-    ld de, (done_lo)
-    add hl, de
+    ; LoadFileProgressIntoCalc returned DEHL = file bytes done.
+    ld bc, (Wifi.session_bytes_lo)
+    add hl, bc
     ld (calc_done_lo), hl
-    ld hl, (session_bytes_hi)
-    ld de, (done_hi)
+    ld hl, (Wifi.session_bytes_hi)
     adc hl, de
     ld (calc_done_hi), hl
-    jr .normalize_loop
-
-.current_file_values:
-    call LoadFileProgressIntoCalc
-
+    ld hl, (Wifi.operation_state_total_bytes) : ld (calc_total_lo), hl
+    ld hl, (Wifi.operation_state_total_bytes + 2) : ld (calc_total_hi), hl
 .normalize_loop:
     ld hl, (calc_total_hi)
     ld a, h : or l : jr nz, .do_shift
     ld hl, (calc_total_lo)
+    IFDEF NEXT_UART
+    ld a, h : or a : jr z, .calc_now   ; keep done*256 in 16 bits
+    ELSE
     ld a, h : cp 8 : jr c, .calc_now   ; keep done*32 in 16 bits
+    ENDIF
 
 .do_shift:
-    ld hl, calc_total_hi + 1 : call ShiftRightOnce32
-    ld hl, calc_done_hi + 1  : call ShiftRightOnce32
+    ld hl, calc_total_hi + 1 : call Wifi.ShiftRightOnce32
+    ld hl, calc_done_hi + 1  : call Wifi.ShiftRightOnce32
     jr .normalize_loop
 
 .calc_now:
@@ -321,24 +365,41 @@ UpdateProgressBar:
     ld hl, (calc_done_lo)
     ld a, b : or c : ret z
 
+    IFDEF NEXT_UART
+    ; Chart x follows (done * 256) / total.
+    ld h, l
+    ld l, 0
+    call Wifi.Div16
+    ld a, h
+    or a
+    ld a, l
+    jr z, .chart
+    ld a, 255
+.chart:
+    push af
+    call StatusPercent
+    pop af
+    ld hl, xfer_speed_kbs
+    ld c, (hl)
+    call @L2.Far : db L2E_CHART_TO
+    ret
+    ELSE
     ; (Done * 32) / Total  — 32 full-cell segments wide
     add hl, hl : add hl, hl : add hl, hl : add hl, hl : add hl, hl
 
-    call Div16
+    call Wifi.Div16
     ld a, l : cp BAR_BLOCKS + 1 : jr c, .limit_ok
     ld a, BAR_BLOCKS
 .limit_ok:
 
     ; Incremental: only draw new blocks (delta). Never full redraw mid-xfer.
-    ld hl, last_bar_blocks
+    ld hl, Wifi.last_bar_blocks
     ld c, (hl)
     cp c
     ret z
-    jr c, .bar_went_back       ; new < old (session reset) — store only
-
     ld (hl), a
+    ret c                       ; new < old (session reset) — store only
     sub c
-    ret z
     ld b, a
 
     ld a, c : inc a
@@ -350,19 +411,19 @@ UpdateProgressBar:
     inc a
     djnz .draw_delta
     ret
+    ENDIF
 
-.bar_went_back:
-    ld (hl), a
-    ret
-
-; Complete cell A (1..32) and move the full yellow head to the next cell.
-; Step 32 leaves the whole bar green with no head.
+    IFNDEF NEXT_UART
+; Complete cell A (1..32) and advance the head, removing it at step 32.
 DrawTotalBarBlock:
     dec a
-    push af
-    ld b, ATTR_BAR_DONE
+    ld c, a
+    cp BAR_BLOCKS / 2
+    call BarFillInk
+    ld b, a
+    ld a, c
     call PaintTotalBarAttr
-    pop af
+    ld a, c
     inc a                       ; next head cell
     cp BAR_BLOCKS
     ret nc                      ; step 32: no head remains
@@ -370,85 +431,100 @@ DrawTotalBarBlock:
     jr PaintTotalBarAttr
 
 ; A=cell 0..31, B=attribute. Bitmap geometry was initialized once above.
+; Destroys AF: both callers restore or no longer need A.
 PaintTotalBarAttr:
-    push de
     push hl
-    ld e, a
-    ld d, 0
-    ld hl, BAR_ATTR_ADDR
-    add hl, de
+    ld h, high BAR_ATTR_ADDR
+    add a, low BAR_ATTR_ADDR
+    ld l, a
     ld (hl), b
     pop hl
-    pop de
     ret
+    ASSERT low BAR_ATTR_ADDR + BAR_BLOCKS <= 256
+
+    ENDIF
 
 InitProgressGate:
-    ; Do NOT clear last_bar_blocks here — multi-file session bar must keep fill.
-    ld hl, (total_size_lo)
-    ld de, (total_size_hi)
+    ; Do NOT clear Wifi.last_bar_blocks here — multi-file session bar must keep fill.
+    ld hl, (Wifi.total_size_lo)
+    ld de, (Wifi.total_size_hi)
     ld bc, BAR_BLOCKS - 1
     add hl, bc
     jr nc, .ipg_shift
     inc de
 .ipg_shift:
     ld b, 5
-    call ShiftRightN_32
-    ld a, d : or e : jr nz, .ipg_max
-    ld a, h : or l : jr nz, .ipg_keep
-    inc hl
-.ipg_keep:
-    jr .ipg_store
-.ipg_max:
+    call Wifi.ShiftRightN_32
+    ld a, d : or e : jr z, .ipg_fit
     ld hl, #ffff
+.ipg_fit:
+    ld a, h : or l : jr nz, .ipg_store
+    inc hl
 .ipg_store:
-    ld (bar_step), hl
-    ld (bar_countdown), hl
+    ld (Wifi.bar_step), hl
+    ld (Wifi.bar_countdown), hl
     ret
 
 MaybeUpdateProgressBar:
     ; Gate both progress bars by transferred bytes.
-    ld hl, (bar_countdown)
+    ld hl, (Wifi.bar_countdown)
     or a
     sbc hl, bc
-    ld (bar_countdown), hl
-    ret nc
+    ld (Wifi.bar_countdown), hl
+    jr c, .reached
+    ret nz
+.reached:
+    ; step - (overshoot % step), bounded even for a one-byte step.
+    ex de, hl
+    ld hl, 0
+    or a : sbc hl, de
+    ld bc, (Wifi.bar_step)
+    ld d, h : ld e, l            ; remainder already equals a sub-step overshoot
+    or a : sbc hl, bc
+    jr c, .remainder_ready
+    ex de, hl                   ; larger overshoot still needs the exact modulo
+    call Wifi.Div16
+.remainder_ready:
+    ld h, b : ld l, c
+    or a : sbc hl, de
+    ld (Wifi.bar_countdown), hl
     call UpdateProgressBar
-    call QueueDrawMiniBarCached
-    ld hl, (bar_step)
-    ld (bar_countdown), hl
-    ret
+    jp QueueDrawMiniBarCached
 
 ; =============================================================================
 ; TRANSFER INFO (Done% / KB/s / ETA)
 ; =============================================================================
 INFOLINE_ROW = 18
-INFO_TICK_STEP = 50           ; Classic refresh; Next uses stats_tick_hz
+INFO_TICK_STEP = 50           ; Classic refresh; Next uses Wifi.stats_tick_hz
 INFO_FIRST_TICKS_50 = 5       ; first payload sample after ~100 ms
 INFO_FIRST_TICKS_60 = 6
 
 MaybeUpdateTransferInfo:
-    call ReadIm2Ticks
-    ld de, (last_info_ticks)
+    IFDEF NEXT_UART
+    ld a, (Wifi.IM2_TICKS)
+    call @L2.Far : db L2E_ANIMATE
+    ENDIF
+    call Wifi.ReadIm2Ticks
+    ld de, (Wifi.last_info_ticks)
     push hl
     or a
     sbc hl, de
     ld a, h
     or a
     jr nz, .muti_update
-    ld a, l
     IFDEF NEXT_UART
-    ld c, a
-    ld a, (stats_tick_hz)
+    ld a, (Wifi.stats_tick_hz)
     ld b, a
-    ld a, c
+    ld a, l
     cp b
     ELSE
+    ld a, l
     cp INFO_TICK_STEP
     ENDIF
     jr c, .muti_skip
 .muti_update:
     pop hl
-    ld (last_info_ticks), hl
+    ld (Wifi.last_info_ticks), hl
     ; U1: bar/minibar already advanced by MaybeUpdateProgressBar (byte gate).
     ; Only recompute/paint speed+ETA digits here — no second full bar redraw.
     jr UpdateTransferInfo
@@ -456,24 +532,38 @@ MaybeUpdateTransferInfo:
     pop hl
     ret
 
-; Live transfer stats (255 = unknown / "--", 0 = "<1" with ETA divisor 1)
+; Live transfer stats (255 = unknown / "--", 0 = "<1" on screen only)
 xfer_speed_kbs: db 255
 xfer_eta_hour:  db 255
 xfer_eta_min:   db 255
 xfer_eta_sec:   db 255
+; Last Vel/ETA digits painted to VRAM (255 = never).
+last_painted_speed:   db 255
+last_painted_eta_hour: db 255
+last_painted_eta_min: db 255
+last_painted_eta_sec: db 255
+    ASSERT last_painted_speed == xfer_speed_kbs + 4
+    ASSERT last_painted_eta_sec == xfer_speed_kbs + 7
 
 ; UpdateTransferInfo - recompute KB/s + ETA and paint digits only
 UpdateTransferInfo:
-    call ReadXferElapsedTicks24
+    call Wifi.ReadXferElapsedTicks24
 UpdateTransferInfoAtTicks:
-    ld (.saved_tick_hi), a
+    ld (eta_product), hl
+    ld (eta_product + 2), a
     or h : or l : ret z              ; keep the previous sample at zero ticks
-    push hl                          ; [stack: ticks]
+    xor a
+    ld (eta_product + 3), a
     ; Per-current-file stats (timer restarts each file via InitProgressGate)
+    ; Speed and ETA both measure original file bytes reconstructed so far.
     call LoadFileProgressIntoCalc
-    ld hl, (calc_done_lo) : ld de, (calc_done_hi)
-    ld a, d : or e : or h : or l : jp z, .drop_ticks
+    ld a, d : or e : or h : or l : ret z
 
+    ; Scale the byte numerator by Hz/2. Classic is fixed at 50 Hz; Next may
+    ; report 50 or 60 Hz.
+    IFNDEF NEXT_UART
+    call .scale_rate_bytes
+    ELSE
     ; Exact-byte rate, rounded to nearest integer:
     ; bytes * Hz / (ticks * 1024) = bytes * (Hz/2) / (ticks * 512).
     ; The numerator fits 32 bits; an oversized time denominator is handled below.
@@ -490,8 +580,7 @@ UpdateTransferInfoAtTicks:
     ex de, hl
     ld bc, (calc_total_hi) : adc hl, bc
     ex de, hl                       ; bytes * 25
-    IFDEF NEXT_UART
-    ld a, (stats_tick_hz)
+    ld a, (Wifi.stats_tick_hz)
     cp 60
     jr nz, .speed_scaled
     ld bc, (calc_total_lo) : add hl, bc
@@ -499,14 +588,15 @@ UpdateTransferInfoAtTicks:
     ld bc, (calc_total_hi) : adc hl, bc
     ex de, hl                       ; bytes * 30 at 60 Hz
 .speed_scaled:
+    ld (Wifi.operation_state_rate_bytes), hl
+    ld (Wifi.operation_state_rate_bytes + 2), de
     ENDIF
-    ld (calc_done_lo), hl : ld (calc_done_hi), de
+.rate_bytes_scaled:
 
     ; denominator = elapsed ticks * 512.  Overflow means a definite <1 KiB/s
     ; sample because the numerator is bounded by the 2 MiB file contract.
-    pop hl                            ; low elapsed ticks
-    ld a, 0
-.saved_tick_hi = $ - 1
+    ld hl, (eta_product)              ; low elapsed ticks
+    ld a, (eta_product + 2)
     ld e, a : ld d, 0
     ld b, 9
 .den_shift:
@@ -516,8 +606,9 @@ UpdateTransferInfoAtTicks:
     ld (calc_total_lo), hl : ld (calc_total_hi), de
 
     ; Compare exact operands before rounding so a true sub-1 rate is never
-    ; promoted to 1 on screen.  ETA maps this display sentinel to divisor 1.
-    ld hl, (calc_done_lo) : ld de, (calc_done_hi)
+    ; promoted to 1 on screen. ETA retains its exact logical numerator.
+    ld hl, (Wifi.operation_state_rate_bytes)
+    ld de, (Wifi.operation_state_rate_bytes + 2)
     ld bc, (calc_total_lo)
     or a : sbc hl, bc
     ex de, hl
@@ -528,22 +619,19 @@ UpdateTransferInfoAtTicks:
 .speed_at_least_one:
     ; Round to nearest integer, then use a bounded subtract: the display caps
     ; at 99 and this path runs only at the ~1 Hz UI cadence.
-    ld hl, (calc_total_lo) : ld de, (calc_total_hi)
-    srl d : rr e : rr h : rr l      ; denominator / 2
-    ld bc, (calc_done_lo) : add hl, bc
+    ; denominator/2 is elapsed_ticks*256, available directly from eta_product.
+    ld hl, (Wifi.operation_state_rate_bytes)
+    ld de, (Wifi.operation_state_rate_bytes + 2)
+    ld c, 0
+    ld a, (eta_product)
+    ld b, a
+    add hl, bc
     ex de, hl
-    ld bc, (calc_done_hi) : adc hl, bc
+    ld bc, (eta_product + 1)
+    adc hl, bc
     ex de, hl
     ld bc, 0                         ; quotient
 .speed_div_loop:
-    push bc : push hl : push de
-    ld bc, (calc_total_lo)
-    or a : sbc hl, bc
-    ex de, hl
-    ld bc, (calc_total_hi)
-    sbc hl, bc
-    pop de : pop hl : pop bc
-    jr c, .speed_div_done
     push bc
     ld bc, (calc_total_lo)
     or a : sbc hl, bc
@@ -551,7 +639,9 @@ UpdateTransferInfoAtTicks:
     ld bc, (calc_total_hi)
     sbc hl, bc
     ex de, hl
+    ; Keep each subtraction. The final underflow remainder is unused.
     pop bc
+    jr c, .speed_div_done
     inc c
     ld a, c : cp 99 : jr c, .speed_div_loop
 .speed_div_done:
@@ -562,98 +652,164 @@ UpdateTransferInfoAtTicks:
     xor a
 .speed_ready:
     ld (xfer_speed_kbs), a
-
-    ld a, (queue_manifest_loaded)
+    ld a, (Wifi.queue_manifest_loaded)
     or a : jr z, .eta_file_remaining
 
-    ; BRXQ ETA is operation-wide: exact global bytes minus completed files and
-    ; the active file's bytes.  Keep the live speed from the active file so the
-    ; estimate reacts to current hardware conditions without another expensive
-    ; session-wide divider in the receive path.
-    ld hl, (session_bytes_lo)
-    ld bc, (done_lo)
-    add hl, bc
-    ld (calc_done_lo), hl
-    ld hl, (session_bytes_hi)
-    ld bc, (done_hi)
-    adc hl, bc
-    ld (calc_done_hi), hl
-
-    ld hl, (operation_state_total_bytes)
-    ld de, (calc_done_lo)
+    ; Remaining bytes across the operation, retaining the exact live rate.
+    ld hl, (Wifi.operation_state_total_bytes)
+    ld de, (Wifi.session_bytes_lo)
     or a : sbc hl, de
     ld (calc_total_lo), hl
-    ld hl, (operation_state_total_bytes + 2)
-    ld de, (calc_done_hi)
+    ld hl, (Wifi.operation_state_total_bytes + 2)
+    ld de, (Wifi.session_bytes_hi)
     sbc hl, de
     jr c, .eta_zero
     ld d, h : ld e, l
     ld hl, (calc_total_lo)
-    ld b, 10 : call ShiftRightN_32   ; DEHL = remaining whole KiB
-    ld a, d : or e : or h : or l : jr z, .eta_zero
-    ld a, (xfer_speed_kbs)
-    or a : jr nz, .eta_global_speed_ready
-    inc a
-.eta_global_speed_ready:
-    ld c, a
-    call Div32By8                    ; DEHL = remaining seconds
-    call StoreEtaSeconds32
-    jr .paint
+    jr .eta_remaining
 
 .eta_file_remaining:
     ; Manifestless control transfers retain their original per-file ETA.
-    call LoadFileProgressIntoCalc
-    ld hl, (calc_total_lo) : ld de, (calc_total_hi)
-    ld b, 10 : call ShiftRightN_32   ; total KB
-    push hl
-    ld hl, (calc_done_lo) : ld de, (calc_done_hi)
-    ld b, 10 : call ShiftRightN_32   ; done KB
-    ld d, h : ld e, l
-    pop hl
-    or a : sbc hl, de                ; remaining KB
-    ld a, h : or l : jr z, .eta_zero
-    ld a, (xfer_speed_kbs)
-    or a : jr nz, .eta_file_speed_ready
-    inc a
-.eta_file_speed_ready:
-    ld c, a : ld b, 0
-    call Div16                       ; HL = eta_seconds
-    ld de, 0
+    ld hl, (Wifi.total_size_lo) : ld de, (Wifi.total_size_hi)
+.eta_remaining:
+    ld bc, (calc_done_lo)
+    or a : sbc hl, bc
+    ex de, hl
+    ld bc, (calc_done_hi)
+    sbc hl, bc
+    ex de, hl
+    jr c, .eta_zero
+    call CalculateEtaSeconds
     call StoreEtaSeconds32
     jr .paint
 .eta_zero:
     xor a
     ld (xfer_eta_hour), a
-    ld (xfer_eta_min), a
-    ld (xfer_eta_sec), a
+    ld h, a
+    ld l, a
+    ld (xfer_eta_min), hl       ; minutes + seconds
 .paint:
-    ; Skip VRAM if Vel/ETA digits unchanged (stops continuous bottom flicker)
-    ld a, (xfer_speed_kbs)
-    ld hl, last_painted_speed
+    ; Four contiguous live/cache bytes: skip VRAM when speed and ETA match.
+    ; BC/DE are scratch throughout UpdateTransferInfoAtTicks.
+    ld hl, xfer_speed_kbs
+    ld de, last_painted_speed
+    ld b, 4
+.compare_painted:
+    ld a, (de)
     cp (hl)
     jr nz, .do_paint
-    ld a, (xfer_eta_hour)
-    ld hl, last_painted_eta_hour
-    cp (hl)
-    jr nz, .do_paint
-    ld a, (xfer_eta_min)
-    ld hl, last_painted_eta_min
-    cp (hl)
-    jr nz, .do_paint
-    ld a, (xfer_eta_sec)
-    ld hl, last_painted_eta_sec
-    cp (hl)
-    ret z
+    inc hl
+    inc de
+    djnz .compare_painted
+    ret
 .do_paint:
-    ld a, (xfer_speed_kbs) : ld (last_painted_speed), a
-    ld a, (xfer_eta_hour) : ld (last_painted_eta_hour), a
-    ld a, (xfer_eta_min) : ld (last_painted_eta_min), a
-    ld a, (xfer_eta_sec) : ld (last_painted_eta_sec), a
+    ld c, b                     ; copy from the first changed byte onward
+    ld b, 0
+    ldir
     jp QueuePaintSpeedEta
 
-.drop_ticks:
-    pop hl
+    IFNDEF NEXT_UART
+.scale_rate_bytes:
+    ; Preserve each multiplicand on the stack instead of mirroring it through
+    ; calc_total: ((bytes * 4) + bytes) * 4 + (bytes * 5) = bytes * 25.
+    push de : push hl
+    add hl, hl : rl e : rl d
+    add hl, hl : rl e : rl d
+    pop bc : add hl, bc : ex de, hl
+    pop bc : adc hl, bc : ex de, hl
+    push de : push hl
+    add hl, hl : rl e : rl d
+    add hl, hl : rl e : rl d
+    pop bc : add hl, bc : ex de, hl
+    pop bc : adc hl, bc : ex de, hl
+    ld (Wifi.operation_state_rate_bytes), hl
+    ld (Wifi.operation_state_rate_bytes + 2), de
     ret
+    ENDIF
+
+; Exact ETA = remaining bytes * elapsed ticks / (done bytes * tick Hz).
+; Input DEHL=remaining, eta_product=24-bit ticks, rate_bytes=done*(Hz/2), nonzero.
+; The 32x24 product takes 24 rounds and restoring division 32, independent
+; of speed. A quotient overflow is already far beyond the 99:59:59 display.
+CalculateEtaSeconds:
+    ld (calc_total_lo), hl : ld (calc_total_hi), de
+    ld hl, 0 : ld de, 0
+    ld b, 24
+.multiply:
+    push bc
+    ld a, (eta_product)
+    rrca
+    jr nc, .shift_product
+    ld bc, (calc_total_lo)
+    add hl, bc
+    ex de, hl
+    ld bc, (calc_total_hi)
+    adc hl, bc
+    ex de, hl
+.shift_product:
+    rr d : rr e : rr h : rr l
+    push hl
+    ld hl, eta_product + 3
+    rr (hl) : dec hl
+    rr (hl) : dec hl
+    rr (hl) : dec hl
+    rr (hl)
+    pop hl
+    pop bc
+    djnz .multiply
+
+    ; Eight unused high tick bits are zero. Finish their shifts by moving
+    ; bytes once: DEHL:eta_product currently holds the exact product * 256.
+    ld bc, (eta_product + 1) : ld (eta_product), bc
+    ld a, (eta_product + 3) : ld c, a : ld b, l : ld (eta_product + 2), bc
+    ld l, h : ld h, e : ld e, d : ld d, 0
+
+    ; DEHL is the high product word. It must be below the divisor for the
+    ; quotient to fit 32 bits; the divisor is <= 2 MiB * 30 (< 2^26).
+    call .subtract
+    jr nc, .saturated
+    ld b, 32
+.divide:
+    push bc
+    or a
+    push hl
+    ld hl, eta_product
+    rl (hl) : inc hl
+    rl (hl) : inc hl
+    rl (hl) : inc hl
+    rl (hl)
+    pop hl
+    rl l : rl h : rl e : rl d
+    call .subtract
+    jr c, .next
+    ld a, (eta_product)
+    inc a
+    ld (eta_product), a
+.next:
+    pop bc
+    djnz .divide
+    ld hl, (eta_product) : ld de, (eta_product + 2)
+    ; The stored rate numerator used Hz/2, so halve the quotient last.
+    srl d : rr e : rr h : rr l
+    ret
+.subtract:
+    push hl : push de
+    ld bc, (Wifi.operation_state_rate_bytes)
+    or a : sbc hl, bc
+    ex de, hl
+    ld bc, (Wifi.operation_state_rate_bytes + 2)
+    sbc hl, bc
+    ex de, hl
+    jr c, .restore
+    pop bc : pop bc
+    ret
+.restore:
+    pop de : pop hl
+    ret
+.saturated:
+    ld hl, #FFFF : ld d, h : ld e, l
+    ret
+eta_product = UI_SCRATCH_BASE + 16  ; four bytes initialized from elapsed ticks
 
 ; Divide unsigned DEHL by C (1..99), returning the 32-bit quotient in DEHL.
 ; The remainder stays below 99, so the 8-bit restoring accumulator cannot
@@ -678,81 +834,61 @@ Div32By8:
 ; Convert unsigned ETA seconds in DEHL to the fixed HH:MM:SS fields.  Values
 ; beyond the display contract saturate at 99:59:59.
 StoreEtaSeconds32:
-    ld a, d
-    or a : jr nz, .eta_time_max
-    ld a, e
-    cp #05
-    jr c, .eta_hour_init
-    jr nz, .eta_time_max
-    ld a, h
-    cp #7E
-    jr c, .eta_hour_init
-    jr nz, .eta_time_max
-    ld a, l
-    cp #40
-    jr nc, .eta_time_max
-.eta_hour_init:
-    xor a
+    call ConvertSeconds32
     ld (xfer_eta_hour), a
-.eta_hour_loop:
-    ld a, d
-    or e
-    jr nz, .eta_subtract_hour
-    ld a, h
-    cp high 3600
-    jr c, .eta_hour_done
-    jr nz, .eta_subtract_hour
-    ld a, l
-    cp low 3600
-    jr c, .eta_hour_done
-.eta_subtract_hour:
-    ld a, l
-    sub low 3600
-    ld l, a
-    ld a, h
-    sbc a, high 3600
-    ld h, a
-    jr nc, .eta_hour_no_borrow
-    dec de
-.eta_hour_no_borrow:
-    ld a, (xfer_eta_hour)
-    inc a
-    ld (xfer_eta_hour), a
-    jr .eta_hour_loop
-.eta_hour_done:
-    ld bc, 60
-    call Div16
     ld a, l
     ld (xfer_eta_min), a
     ld a, e
     ld (xfer_eta_sec), a
     ret
+
+; Pure saturated HH:MM:SS conversion. Input DEHL=unsigned seconds.
+; Output A=hours (0..99), L=minutes, E=seconds (0..59).
+; Destroys AF, BC, DE, HL; no persistent state changes.
+ConvertSeconds32:
+    ld a, d
+    or a
+    jr nz, .eta_time_max
+    ld a, e
+    cp 6
+    jr nc, .eta_time_max
+    ld d, 100
+    ld bc, -3600
+.eta_hour_loop:
+    add hl, bc
+    jr c, .eta_hour_next
+    ld a, e
+    or a
+    jr z, .eta_hour_done
+    dec e
+.eta_hour_next:
+    dec d
+    jr nz, .eta_hour_loop
 .eta_time_max:
     ld a, 99
-    ld (xfer_eta_hour), a
-    ld a, 59
-    ld (xfer_eta_min), a
-    ld (xfer_eta_sec), a
+    ld l, 59
+    ld e, l
+    ret
+.eta_hour_done:
+    sbc hl, bc                  ; or a on E above cleared CF
+    push de
+    ld bc, 60
+    call Wifi.Div16
+    pop bc
+    ld a, 100
+    sub b
     ret
 
-; Reset stats when a new transfer phase starts
+; Reset stats when a new transfer phase starts. Destroys A, B, HL.
 ResetTransferStats:
+    ld hl, xfer_speed_kbs
+    ld b, 8
     ld a, 255
-    ld (xfer_speed_kbs), a
-    ld (xfer_eta_hour), a
-    ld (xfer_eta_min), a
-    ld (xfer_eta_sec), a
-    ld (last_painted_speed), a
-    ld (last_painted_eta_hour), a
-    ld (last_painted_eta_min), a
-    ld (last_painted_eta_sec), a
+.clear:
+    ld (hl), a
+    inc hl
+    djnz .clear
     ret
-
-; Last Vel/ETA digits painted to VRAM (255 = never)
-last_painted_speed:   db 255
-last_painted_eta_hour: db 255
-last_painted_eta_min: db 255
-last_painted_eta_sec: db 255
 
 ; =============================================================================
 ; TECLADO
@@ -770,19 +906,11 @@ CheckBreak:
 
 ; AnyKeyDown — CF=1 if any Spectrum key is down (scans all 8 half-rows).
 AnyKeyDown:
-    ld bc, #FEFE
-    ld d, 8
-.akd_loop:
+    ld bc, #00FE            ; A8-A15 low: read all eight half-rows at once
     in a, (c)
-    or #E0
-    cp #FF
-    jr nz, .akd_yes
-    rlc b
-    dec d
-    jr nz, .akd_loop
-    or a                    ; CF=0
-    ret
-.akd_yes:
+    or #E0                  ; CF=0
+    inc a                   ; Z: no key bit is low
+    ret z
     scf
     ret
 
@@ -816,9 +944,11 @@ WaitKeyStart:
     ret c
     call AnyKeyDown
     jr nc, .wk_wait_press
-    IFDEF NEXT_UART
     call CheckBreak
-    jp z, ExitToNextZXOS
+    IFDEF NEXT_UART
+    jp z, Wifi.ExitToNextZXOS
+    ELSE
+    jp z, Wifi.ExitToBasic
     ENDIF
 
     ; Debounce
@@ -834,6 +964,13 @@ WaitKeyStart:
     halt
     call .wk_network_ready
     ret c
+    ; BREAK whose CAPS SHIFT was seen before SPACE.
+    call CheckBreak
+    IFDEF NEXT_UART
+    jp z, Wifi.ExitToNextZXOS
+    ELSE
+    jp z, Wifi.ExitToBasic
+    ENDIF
     call AnyKeyDown
     jr nc, .wk_done
     dec hl
@@ -890,7 +1027,7 @@ Wifi_UiClearTransferArea:
 
     ; Clear pixels + attributes from info row to row 20
     ld e, 21
-    jp QueueClearRange
+    jp QueueClearIdleRange
 
 Wifi_UiResetToWaiting:
     call Wifi_UiClearTransferArea
@@ -898,6 +1035,7 @@ Wifi_UiResetToWaiting:
     ; Keep completion/error screens intact until this transition is requested.
     call QueueClearRows
     IFDEF NEXT_UART
+    call @L2.Far : db L2E_PANEL_CLEAR ; no rules, chart or figure while idle
     call @drawSafeModeIfPending
     ENDIF
     ld hl, msg_status_waiting : ld c, ATTR_STATUS_NEUTRAL : jp Display.showStatus
@@ -907,7 +1045,7 @@ msg_status_receiving_count: db " 00/ 00", 0
 
 ; =============================================================================
 ; Temporales de UI en scratch no inicializado. Cada cálculo los escribe antes
-; de leerlos; xfer_start_frames se arma al entrar en recv_keep_ui.
+; de leerlos; xfer_start_frames se arma al entrar en Wifi.recv_keep_ui.
 ; =============================================================================
 ui_scratch_start  = #7F38
 calc_total_lo     = ui_scratch_start

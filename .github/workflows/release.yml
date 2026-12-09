@@ -18,6 +18,7 @@ env:
 jobs:
   server:
     name: Spectrum servers
+    if: github.repository == 'IgnacioMonge/BridgeZX'
     runs-on: ubuntu-22.04
     outputs:
       release_version: ${{ steps.version.outputs.release }}
@@ -26,6 +27,8 @@ jobs:
       protocol: ${{ steps.version.outputs.protocol }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          submodules: true
 
       - uses: actions/setup-python@v6
         with:
@@ -63,9 +66,9 @@ jobs:
       - name: Test and build both servers
         shell: bash
         run: |
+          make -C server brzx next-poc senders
+          python -m pip install z80==1.2.0
           python -m unittest discover -s server/tests -v
-          make -C server
-          make -C server next-poc
 
       - name: Package server files
         shell: bash
@@ -75,8 +78,11 @@ jobs:
           mkdir -p artifacts/zx artifacts/next/DOT
           cp server/build/brzx artifacts/zx/BRZX
           cp server/build/brzx.bin artifacts/zx/BRZX.BIN
+          cp vendor/UartZX/LICENSE artifacts/zx/UartZX-LICENSE.txt
           cp server/build/next/brzxn artifacts/next/DOT/BRZXN
           cp server/build/next/brzxn.bin artifacts/next/DOT/BRZXN.BIN
+          cp server/build/next/brzxmenu artifacts/next/BRZXMENU.DOT
+          cp vendor/UartZX/LICENSE artifacts/next/UartZX-LICENSE.txt
           cp server/build/brzx.bin "artifacts/brzx-${server_version}.bin"
           cp server/build/next/brzxn.bin "artifacts/brzxn-${server_version}.bin"
           if [[ "${release_version}" == "${server_version}" ]]; then
@@ -84,10 +90,10 @@ jobs:
             cp server/build/next/brzxn.bin artifacts/brzxn.bin
           fi
           pushd artifacts/zx
-          7z a -tzip "../BridgeZX-${server_version}-ZX.zip" BRZX BRZX.BIN
+          7z a -tzip "../BridgeZX-${server_version}-ZX.zip" BRZX BRZX.BIN UartZX-LICENSE.txt
           popd
           pushd artifacts/next
-          7z a -tzip "../BridgeZX-${server_version}-Next.zip" DOT
+          7z a -tzip "../BridgeZX-${server_version}-Next.zip" DOT BRZXMENU.DOT UartZX-LICENSE.txt
           popd
 
       - uses: actions/upload-artifact@v7
@@ -101,6 +107,7 @@ jobs:
 
   windows:
     name: Windows x64 client
+    if: github.repository == 'IgnacioMonge/BridgeZX'
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v6
@@ -110,11 +117,17 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           architecture: x64
 
-      - name: Build and package
+      - name: Build, test and package
         shell: pwsh
         working-directory: client
-        run: |
-          python scripts/build.py --archive
+        run: python scripts/build.py --archive
+
+      - name: Run client unit tests
+        shell: pwsh
+        working-directory: client
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
       - uses: actions/upload-artifact@v7
         with:
@@ -124,6 +137,7 @@ jobs:
 
   linux:
     name: Linux x86_64 client
+    if: github.repository == 'IgnacioMonge/BridgeZX'
     runs-on: ubuntu-22.04
     env:
       QT_QPA_PLATFORM: offscreen
@@ -158,6 +172,7 @@ jobs:
 
   macos:
     name: macOS ${{ matrix.arch }} client
+    if: github.repository == 'IgnacioMonge/BridgeZX'
     strategy:
       fail-fast: false
       matrix:
@@ -181,6 +196,7 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           python scripts/build.py --archive
+          ./.venv/bin/python -m unittest discover -s tests -v
 
       - uses: actions/upload-artifact@v7
         with:
@@ -190,7 +206,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.repository == 'IgnacioMonge/BridgeZX' && startsWith(github.ref, 'refs/tags/v')
     needs:
       - server
       - windows
@@ -232,9 +248,38 @@ jobs:
             --draft \
             --title "${title}" \
             --notes-file RELEASE_NOTES.md
+          expected_assets=9
+          if [[ "${{ needs.server.outputs.release_version }}" == "${{ needs.server.outputs.server_version }}" ]]; then
+            expected_assets=11
+          fi
           asset_count="$(gh release view "${GITHUB_REF_NAME}" --json assets --jq '.assets | length')"
-          if [[ "${asset_count}" -ne 11 ]]; then
-            echo "Draft release has ${asset_count} assets; expected 11" >&2
+          if [[ "${asset_count}" -ne "${expected_assets}" ]]; then
+            echo "Draft release has ${asset_count} assets; expected ${expected_assets}" >&2
             exit 1
           fi
+          gh release view "${GITHUB_REF_NAME}" --json assets \
+            --jq '.assets[] | [.apiUrl, .name] | @tsv' |
+            while IFS=$'\t' read -r asset_url asset_name; do
+              case "${asset_name}" in
+                "brzx-${{ needs.server.outputs.server_version }}.bin")
+                  label="Automatic updater: Classic payload ${{ needs.server.outputs.server_version }}"
+                  ;;
+                "brzxn-${{ needs.server.outputs.server_version }}.bin")
+                  label="Automatic updater: Next payload ${{ needs.server.outputs.server_version }}"
+                  ;;
+                brzx.bin)
+                  label="Legacy updater compatibility: Classic"
+                  ;;
+                brzxn.bin)
+                  label="Legacy updater compatibility: Next"
+                  ;;
+                bridgezx-update.json)
+                  label="Automatic updater metadata"
+                  ;;
+                *)
+                  continue
+                  ;;
+              esac
+              gh api --method PATCH "${asset_url}" -f label="${label}" >/dev/null
+            done
           gh release edit "${GITHUB_REF_NAME}" --draft=false --latest

@@ -17,9 +17,10 @@ import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Callable
+from typing import Callable, Mapping
 
 from .updates import (
     MAX_CLIENT_ASSET_BYTES,
@@ -41,7 +42,7 @@ INSTALLER_READY_TIMEOUT_S = 5.0
 INSTALLER_READY_POLL_S = 0.05
 _DITTO_POLL_S = 0.05
 _DITTO_STOP_TIMEOUT_S = 1.0
-WINDOWS_REPLACE_ATTEMPTS = 5
+WINDOWS_REPLACE_ATTEMPTS = 12
 WINDOWS_REPLACE_DELAY_S = 0.5
 ORPHAN_GRACE_S = 24 * 60 * 60
 _INSTALL_SWITCH = "--bridgezx-apply-update"
@@ -54,6 +55,7 @@ _RUNONCE_KEY = r"Software\Microsoft\Windows\CurrentVersion\RunOnce"
 _OWNER_NAME = "owner.json"
 _INSTALLER_READY_NAME = "installer.ready"
 _INSTALL_COMPLETE_NAME = "install.complete"
+_ROLLBACK_BACKUP_NAME = "rollback-backup.txt"
 _TOKEN_RE = re.compile(r"[0-9a-f]{16}\Z")
 _STAGE_DIR_RE = re.compile(r"bridgezx-client-update-[A-Za-z0-9_-]+\Z")
 
@@ -224,14 +226,30 @@ def _validate_zip(
                 mode = info.external_attr >> 16
                 if stat.S_ISLNK(mode):
                     try:
-                        target = zipped.read(info).decode("utf-8")
-                    except (UnicodeDecodeError, OSError) as exc:
+                        with zipped.open(info, "r") as link_stream:
+                            raw_target = link_stream.read(4097)
+                        if len(raw_target) > 4096:
+                            raise ClientUpdateError(
+                                f"Invalid archive link: {info.filename}"
+                            )
+                        target = raw_target.decode("utf-8")
+                    except (
+                        UnicodeDecodeError,
+                        OSError,
+                        zipfile.BadZipFile,
+                        zlib.error,
+                        EOFError,
+                        RuntimeError,
+                        NotImplementedError,
+                    ) as exc:
                         raise ClientUpdateError(
                             f"Invalid archive link: {info.filename}"
                         ) from exc
                     _safe_link_target(member, target)
             return infos
     except InterruptedError:
+        raise
+    except ClientUpdateError:
         raise
     except (OSError, zipfile.BadZipFile) as exc:
         raise ClientUpdateError(f"Invalid client ZIP archive: {exc}") from exc
@@ -253,6 +271,7 @@ def _extract_zip(
         _validate_extracted_tree(destination, cancel=cancel)
         _check_cancel(cancel)
         return
+    extracted_bytes = 0
     try:
         with zipfile.ZipFile(archive) as zipped:
             for info in infos:
@@ -272,12 +291,24 @@ def _extract_zip(
                         block = source.read(1024 * 1024)
                         if not block:
                             break
+                        extracted_bytes += len(block)
+                        if extracted_bytes > MAX_EXTRACTED_CLIENT_BYTES:
+                            raise ClientUpdateError("Extracted client is too large")
                         output.write(block)
         _validate_extracted_tree(destination, cancel=cancel)
         _check_cancel(cancel)
     except InterruptedError:
         raise
-    except (OSError, zipfile.BadZipFile) as exc:
+    except ClientUpdateError:
+        raise
+    except (
+        OSError,
+        zipfile.BadZipFile,
+        zlib.error,
+        EOFError,
+        RuntimeError,
+        NotImplementedError,
+    ) as exc:
         raise ClientUpdateError(f"Could not extract client ZIP: {exc}") from exc
 
 
@@ -382,13 +413,27 @@ def _extract_tar(
     cancel: Callable[[], bool] | None = None,
 ) -> None:
     members = _validate_tar(archive, cancel=cancel)
+    resolved_root = destination.resolve()
+    extracted_bytes = 0
     try:
         with tarfile.open(archive, "r:gz") as tar:
             for member in members:
                 _check_cancel(cancel)
                 relative = _safe_archive_path(member.name.rstrip("/"))
                 target = destination.joinpath(*relative.parts)
+                try:
+                    target.parent.resolve(strict=False).relative_to(resolved_root)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise ClientUpdateError(
+                        f"Archive member parent escapes staging: {member.name}"
+                    ) from exc
                 target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    target.parent.resolve().relative_to(resolved_root)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise ClientUpdateError(
+                        f"Archive member parent escapes staging: {member.name}"
+                    ) from exc
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=True)
                 elif member.issym():
@@ -403,6 +448,10 @@ def _extract_tar(
                         )
                     os.link(link_target, target)
                 elif member.isfile():
+                    if target.is_symlink():
+                        raise ClientUpdateError(
+                            f"Archive member overwrites symbolic link: {member.name}"
+                        )
                     source = tar.extractfile(member)
                     if source is None:
                         raise ClientUpdateError(
@@ -414,12 +463,17 @@ def _extract_tar(
                             block = source.read(1024 * 1024)
                             if not block:
                                 break
+                            extracted_bytes += len(block)
+                            if extracted_bytes > MAX_EXTRACTED_CLIENT_BYTES:
+                                raise ClientUpdateError("Extracted client is too large")
                             output.write(block)
                     if os.name != "nt":
-                        target.chmod(member.mode & 0o7777)
+                        target.chmod(member.mode & 0o0777)
         _validate_extracted_tree(destination, cancel=cancel)
         _check_cancel(cancel)
     except InterruptedError:
+        raise
+    except ClientUpdateError:
         raise
     except (OSError, tarfile.TarError) as exc:
         raise ClientUpdateError(f"Could not extract Linux client: {exc}") from exc
@@ -459,10 +513,20 @@ def _client_metadata_path(bundle: Path) -> Path:
     return bundle / CLIENT_METADATA_NAME
 
 
-def _preflight_install_target(target: Path) -> None:
-    """Prove parent create/rename rights before downloading a client package."""
+def _expected_bundle_name(platform_key: str) -> str:
+    return _bundle_layout(Path(), platform_key)[0].name
+
+
+def _preflight_install_target(
+    target: Path, expected_bundle_name: str | None = None
+) -> None:
+    """Prove bundle name and parent create/rename rights before downloading."""
     if not target.is_dir():
         raise ClientUpdateError(f"Current client installation is missing: {target}")
+    if expected_bundle_name is not None and target.name != expected_bundle_name:
+        raise ClientUpdateError(
+            f"Current client installation must be named {expected_bundle_name}: {target}"
+        )
     token = secrets.token_hex(8)
     probe = target.parent / f".{target.name}.update-write-{token}"
     renamed = probe.with_name(f"{probe.name}.renamed")
@@ -522,7 +586,7 @@ def stage_client_update(
             "Automatic client replacement is available only in a packaged application"
         )
     install_target = install_target.resolve()
-    _preflight_install_target(install_target)
+    _preflight_install_target(install_target, _expected_bundle_name(selected))
 
     asset = asset_for_client(release, selected)
     report = progress or (lambda _message: None)
@@ -532,8 +596,7 @@ def stage_client_update(
     try:
         _write_stage_owner(root)
         extracted.mkdir()
-        if cancel and cancel():
-            raise InterruptedError("Update cancelled")
+        _check_cancel(cancel)
         report(f"Downloading BridgeZX client {release.client.version}…")
         kwargs = {}
         if opener is not None:
@@ -547,15 +610,13 @@ def stage_client_update(
             cancel=cancel,
             **kwargs,
         )
-        if cancel and cancel():
-            raise InterruptedError("Update cancelled")
+        _check_cancel(cancel)
         report("Client archive verified; preparing replacement…")
         if selected == "linux-x86_64":
             _extract_tar(archive, extracted, cancel=cancel)
         else:
             _extract_zip(archive, extracted, selected, cancel=cancel)
-        if cancel and cancel():
-            raise InterruptedError("Update cancelled")
+        _check_cancel(cancel)
         bundle, launcher, marker = _bundle_layout(extracted, selected)
         if not bundle.is_dir() or not launcher.is_file():
             raise ClientUpdateError("Client archive has an unexpected layout")
@@ -597,6 +658,18 @@ def _sync_file(path: Path) -> None:
         os.fsync(stream.fileno())
 
 
+def _subprocess_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Restore LD_LIBRARY_PATH when a frozen Linux app launches another binary."""
+    env = dict(os.environ if base is None else base)
+    if sys.platform.startswith("linux") and is_packaged_client():
+        orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if orig is not None:
+            env["LD_LIBRARY_PATH"] = orig
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
 def launch_client_installer(staged: StagedClientUpdate) -> None:
     """Launch the replacement helper and wait until it validates its inputs."""
     token = secrets.token_hex(8)
@@ -608,24 +681,27 @@ def launch_client_installer(staged: StagedClientUpdate) -> None:
         raise ClientUpdateError(
             f"Could not reset the client installer handshake: {exc}"
         ) from exc
-    instruction.write_text(
-        json.dumps(
-            {
-                "schema": 1,
-                "source": str(staged.bundle.resolve()),
-                "target": str(staged.target.resolve()),
-                "launcher": _launcher_relative(staged.bundle, staged.launcher),
-                "version": staged.version,
-                "protocol": staged.protocol,
-                "old_pid": os.getpid(),
-                "token": token,
-                "stage": str(staged.root.resolve()),
-            },
-            indent=2,
+    try:
+        instruction.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "source": str(staged.bundle.resolve()),
+                    "target": str(staged.target.resolve()),
+                    "launcher": _launcher_relative(staged.bundle, staged.launcher),
+                    "version": staged.version,
+                    "protocol": staged.protocol,
+                    "old_pid": os.getpid(),
+                    "token": token,
+                    "stage": str(staged.root.resolve()),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
         )
-        + "\n",
-        encoding="utf-8",
-    )
+    except OSError as exc:
+        raise ClientUpdateError(f"Could not prepare the client installer: {exc}") from exc
     try:
         _sync_file(instruction)
     except OSError:
@@ -640,6 +716,8 @@ def launch_client_installer(staged: StagedClientUpdate) -> None:
         )
     else:
         kwargs["start_new_session"] = True
+    if sys.platform.startswith("linux") and is_packaged_client():
+        kwargs["env"] = _subprocess_env()
     try:
         process = subprocess.Popen(
             [str(staged.launcher), _INSTALL_SWITCH, str(instruction)],
@@ -890,7 +968,7 @@ def _start_installed_client(
     stage: Path | None = None,
     error: str = "",
 ) -> subprocess.Popen:
-    env = os.environ.copy()
+    env = _subprocess_env()
     if ack is not None and backup is not None and stage is not None:
         env[_ACK_ENV] = str(ack)
         env[_BACKUP_ENV] = str(backup)
@@ -985,12 +1063,12 @@ def apply_client_update_instruction(path: Path) -> None:
     target_moved = False
     backup_path = backup
     preserve_incoming_backup = False
+    for generated in (backup, incoming, failed):
+        if generated.exists():
+            raise ClientUpdateError(
+                f"Client install path already exists: {generated}"
+            )
     try:
-        for generated in (backup, incoming, failed):
-            if generated.exists():
-                raise ClientUpdateError(
-                    f"Client install path already exists: {generated.name}"
-                )
         _copy_bundle(source, incoming)
         _sync_bundle(incoming)
         if os.name == "nt":
@@ -999,7 +1077,13 @@ def apply_client_update_instruction(path: Path) -> None:
             target_moved = True
             _replace_windows_path(incoming, target)
         else:
+            # Record recovery before the exchange, while failure can still
+            # leave the original installation untouched.
+            recovery = stage / _ROLLBACK_BACKUP_NAME
+            recovery.write_text(f"{token}\n", encoding="ascii")
+            _sync_file(recovery)
             _atomic_exchange(target, incoming)
+            preserve_incoming_backup = True
             target_moved = True
             backup_path = incoming
         launcher = target.joinpath(*launcher_relative.parts)
@@ -1029,11 +1113,26 @@ def apply_client_update_instruction(path: Path) -> None:
                 new_process.wait(5)
         if target_moved:
             if os.name == "nt" and backup.is_dir():
-                if target.exists():
-                    _replace_windows_path(target, failed)
-                _replace_windows_path(backup, target)
+                try:
+                    if target.exists():
+                        _replace_windows_path(target, failed)
+                    _replace_windows_path(backup, target)
+                except OSError as rollback_exc:
+                    raise ClientUpdateError(
+                        f"{exc}; Windows rollback failed: {rollback_exc}. "
+                        f"Previous client preserved at: {backup} "
+                        f"(close any running BridgeZX process and restore "
+                        f"{backup.name} to {target.name})"
+                    ) from rollback_exc
             elif os.name != "nt" and target.exists() and incoming.exists():
-                _atomic_exchange(target, incoming)
+                try:
+                    _atomic_exchange(target, incoming)
+                except (OSError, ClientUpdateError) as rollback_exc:
+                    raise ClientUpdateError(
+                        f"{exc}; rollback failed: {rollback_exc}. "
+                        f"Previous client preserved at: {incoming}"
+                    ) from rollback_exc
+                preserve_incoming_backup = False
         _unregister_windows_recovery(token)
         old_launcher = target.joinpath(*launcher_relative.parts)
         if old_launcher.is_file():
@@ -1267,9 +1366,7 @@ def _remove_update_artifacts(paths: tuple[Path, ...]) -> None:
         _remove_update_artifact(path)
 
 
-def _live_stage_artifacts(stage: Path, target: Path) -> tuple[Path, ...]:
-    if not _stage_owner_is_running(stage):
-        return ()
+def _stage_artifacts(stage: Path, target: Path) -> tuple[Path, ...]:
     try:
         data = _read_instruction(stage / "install.json")
         if Path(str(data["target"])).resolve() != target:
@@ -1322,12 +1419,28 @@ def reconcile_client_update_artifacts(
         except (OSError, RuntimeError):
             continue
         stages.append(stage)
+        artifacts = _stage_artifacts(stage, install_target)
         if _stage_owner_is_running(stage):
             live_stages.add(stage)
             live_generated.update(
                 path.absolute()
-                for path in _live_stage_artifacts(stage, install_target)
+                for path in artifacts
             )
+        if artifacts:
+            backup = artifacts[1]
+            try:
+                recovery_path = stage / _ROLLBACK_BACKUP_NAME
+                recovery = (
+                    recovery_path.read_text(encoding="ascii")
+                    if recovery_path.stat().st_size <= 18
+                    else ""
+                )
+            except (OSError, UnicodeError):
+                recovery = ""
+            token = backup.name.rsplit("-", 1)[-1]
+            if recovery == f"{token}\n" and backup.is_dir() and not backup.is_symlink():
+                live_stages.add(stage)
+                live_generated.add(backup.absolute())
         cleanup = _completed_cleanup_from_stage(stage, install_target)
         if cleanup is not None:
             cleanups[(cleanup.backup.resolve(), cleanup.stage.resolve())] = cleanup

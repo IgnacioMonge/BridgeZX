@@ -17,11 +17,9 @@ CRC16_TABLE_SIZE = 512
 ; Safe to call once at boot; clobbers AF,BC,DE,HL.
 ; -----------------------------------------------------------------------------
 CrcInitTable:
-    ld hl, crc16_table
-    xor a                       ; A = index 0..255
+    ld hl, crc16_table          ; page-aligned: L = index 0..255
 .gen_idx:
-    push af
-    ld d, a                     ; seed = index << 8
+    ld d, l                     ; seed = index << 8
     ld e, 0
     ld b, 8
 .gen_bits:
@@ -41,41 +39,53 @@ CrcInitTable:
     ld (hl), d                  ; high[index] at #E100
     dec h
     inc l
-    pop af
-    inc a
     jr nz, .gen_idx
     ret
+    ASSERT low crc16_table == 0, "CrcInitTable indexes with L"
 
 ; -----------------------------------------------------------------------------
 ; CrcUpdateBuf — table-driven update
 ; In:  HL = buffer, BC = byte count
-; Out: (crc_cur) updated; AF,BC,HL,DE clobbered (DE preserved)
+; Out: (crc_cur) updated; AF clobbered; BC,DE,HL preserved
 ; -----------------------------------------------------------------------------
 CrcUpdateBuf:
     ld a, b
     or c
     ret z
-    push de
+    push hl
+    push bc
+    exx
     ld de, (crc_cur)            ; D=high, E=low
+    ld h, high crc16_table
+    exx
+    ; B counts the first partial page; C counts pages (0 means 256).
+    ; The zero-length guard above keeps DJNZ's 0=256 convention internal.
+    ld a, c
+    dec bc
+    inc b
+    ld c, b
+    ld b, a
 .byte_loop:
     ld a, (hl)
     inc hl
+    exx
     xor d                       ; A = (crc>>8) ^ data = table index
-    push hl
     ld l, a
-    ld h, high crc16_table      ; HL -> low[index] at #E000
     ld a, e                     ; A = old low
     ld e, (hl)                  ; new low = table low
     inc h                       ; HL -> high[index] at #E100
     xor (hl)                    ; new high = old low ^ table high
     ld d, a
-    pop hl
-    dec bc
-    ld a, b
-    or c
-    jr nz, .byte_loop
+    dec h
+    exx
+    djnz .byte_loop
+    dec c
+    jp nz, .byte_loop
+    exx
     ld (crc_cur), de
-    pop de
+    exx
+    pop bc
+    pop hl
     ret
 
 ; Verifica si el CRC calculado coincide con el esperado

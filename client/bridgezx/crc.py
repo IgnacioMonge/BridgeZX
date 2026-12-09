@@ -24,12 +24,7 @@ def crc16_ccitt_file(
     on_chunk: Callable[[int], None] | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> int:
-    crc = 0xFFFF
-    for block in _file_blocks(path, chunk_size, expected_size, cancel):
-        crc = crc16_ccitt_update(crc, block)
-        if on_chunk is not None:
-            on_chunk(len(block))
-    return crc
+    return _hash_file_blocks(path, chunk_size, expected_size, on_chunk, cancel, collect=False)[1]
 
 
 def crc16_ccitt_file_snapshot(
@@ -41,14 +36,27 @@ def crc16_ccitt_file_snapshot(
     cancel: Callable[[], bool] | None = None,
 ) -> tuple[bytes, int]:
     """Read one stable payload snapshot and return it with its CRC."""
-    payload = bytearray()
+    return _hash_file_blocks(path, chunk_size, expected_size, on_chunk, cancel, collect=True)
+
+
+def _hash_file_blocks(
+    path: Union[str, Path],
+    chunk_size: int,
+    expected_size: int | None,
+    on_chunk: Callable[[int], None] | None,
+    cancel: Callable[[], bool] | None,
+    *,
+    collect: bool,
+) -> tuple[bytes, int]:
+    payload = bytearray() if collect else None
     crc = 0xFFFF
     for block in _file_blocks(path, chunk_size, expected_size, cancel):
-        payload.extend(block)
+        if payload is not None:
+            payload.extend(block)
         crc = crc16_ccitt_update(crc, block)
         if on_chunk is not None:
             on_chunk(len(block))
-    return bytes(payload), crc
+    return bytes(payload) if payload is not None else b"", crc
 
 
 def _file_blocks(

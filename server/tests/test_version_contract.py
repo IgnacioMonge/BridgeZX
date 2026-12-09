@@ -22,9 +22,9 @@ class TestVersionContract(unittest.TestCase):
         self.assertEqual(
             versions,
             {
-                "RELEASE_VERSION": "1.2.0",
-                "CLIENT_VERSION": "1.2.0",
-                "SERVER_VERSION": "1.2.0",
+                "RELEASE_VERSION": "1.3.0",
+                "CLIENT_VERSION": "1.3.0",
+                "SERVER_VERSION": "1.3.0",
             },
         )
         self.assertIsNotNone(protocol)
@@ -40,7 +40,7 @@ class TestVersionContract(unittest.TestCase):
         self.assertIn('version = {attr = "bridgezx.__version__"}', project)
         self.assertIn("VERSION_SOURCE := ../client/bridgezx/versions.py", makefile)
         self.assertIn("SERVER_VERSION", makefile)
-        self.assertIn('include "version.inc"', boot)
+        self.assertIn('include "probe_version.inc"', boot)
         self.assertNotRegex(boot, r'Bridge(?:Next|ZX) [0-9]')
 
     def test_probe_metadata_uses_shared_version_and_bounded_payload(self) -> None:

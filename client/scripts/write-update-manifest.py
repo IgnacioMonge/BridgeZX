@@ -33,10 +33,12 @@ def manifest() -> dict[str, object]:
             "classic": {
                 "version": SERVER_VERSION,
                 "asset": f"brzx-{SERVER_VERSION}.bin",
+                "package": f"BridgeZX-{SERVER_VERSION}-ZX.zip",
             },
             "next": {
                 "version": SERVER_VERSION,
                 "asset": f"brzxn-{SERVER_VERSION}.bin",
+                "package": f"BridgeZX-{SERVER_VERSION}-Next.zip",
             },
         },
     }
@@ -53,7 +55,7 @@ def main() -> int:
         servers = data["servers"]
         assert isinstance(client, dict) and isinstance(servers, dict)
         names = list(client["assets"].values()) + [
-            component["asset"] for component in servers.values()
+            component[key] for component in servers.values() for key in ("asset", "package")
         ]
         missing = sorted(name for name in names if not (assets_dir / name).is_file())
         if missing:

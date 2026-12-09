@@ -5,9 +5,6 @@ from pathlib import Path
 from typing import Optional
 
 
-UTIL_SOURCE = (
-    Path(__file__).resolve().parents[1] / "modules" / "util.asm"
-).read_text(encoding="utf-8")
 QUEUE_UI_SOURCE = (
     Path(__file__).resolve().parents[1] / "modules" / "queue_ui.asm"
 ).read_text(encoding="utf-8")
@@ -34,11 +31,11 @@ def disk_blocks_z80(byte_count: int) -> int:
 def eta_seconds_z80(
     total_bytes: int, done_bytes: int, speed_kbs: int
 ) -> Optional[int]:
-    """Model the server's bounded global remaining-KiB / live-KiB/s ETA."""
+    """Reference ETA at an unsaturated rate; binary arithmetic is tested separately."""
     if speed_kbs <= 0:
         return None
-    remaining_kb = max(0, total_bytes - done_bytes) >> 10
-    return min(remaining_kb // speed_kbs, ETA_MAX_SECONDS)
+    remaining = max(0, total_bytes - done_bytes)
+    return min(int(remaining / (speed_kbs * 1024)), ETA_MAX_SECONDS)
 
 
 def eta_hms_z80(
@@ -116,21 +113,6 @@ def decimal_length_z80(text: str, max_digits: int, max_value: int) -> Optional[i
     return value
 
 
-def div16_z80(dividend: int, divisor: int) -> tuple[int, int]:
-    """Model the restoring 16-bit division, including the 17-bit remainder."""
-    if not 0 < divisor <= 0xFFFF:
-        raise ValueError("divisor must be a non-zero 16-bit value")
-    quotient = dividend & 0xFFFF
-    remainder = 0
-    for _ in range(16):
-        remainder = (remainder << 1) | (quotient >> 15)
-        quotient = (quotient << 1) & 0xFFFF
-        if remainder >= divisor:
-            remainder -= divisor
-            quotient |= 1
-    return quotient, remainder
-
-
 def div32_by8_z80(dividend: int, divisor: int) -> tuple[int, int]:
     """Model Div32By8's restoring quotient register and byte remainder."""
     if not 0 < divisor < 128:
@@ -167,7 +149,8 @@ def completion_row_z80(
     place(0, f"FILES {count3(files)} DIR {dirs} ERR {count3(errors)}")
     place(26, f"SIZE {size[:7].rstrip()}")
     place(38, f"TIME {hours:02d}:{minutes:02d}:{seconds:02d}")
-    place(53, f"AVG {min(average_kbs, 99):>2} KB/s")
+    average = "<1" if average_kbs == 0xFFFF else f"{min(average_kbs, 99):>2}"
+    place(53, f"AVG {average} KB/s")
     return "".join(fields)
 
 
@@ -182,12 +165,12 @@ def completion_average_z80(
         denominator += (ticks * 1024 + tick_hz - 1) // tick_hz
     if denominator <= 0:
         return 99
-    return max(1, min(99, total_bytes // denominator))
+    return 0xFFFF if total_bytes < denominator else min(99, total_bytes // denominator)
 
 
 class TestServerArithmetic(unittest.TestCase):
     def test_completion_average_uses_total_bytes_without_early_kib_truncation(self):
-        self.assertEqual(completion_average_z80(512, 1), 1)
+        self.assertEqual(completion_average_z80(512, 1), 0xFFFF)
         self.assertEqual(completion_average_z80(1536, 1), 1)
         self.assertEqual(completion_average_z80(10 * 1024, 2), 5)
         self.assertEqual(completion_average_z80(512, 0, 25), 1)
@@ -200,9 +183,9 @@ class TestServerArithmetic(unittest.TestCase):
         self.assertNotIn("call ShiftRightN_32", stats)
         self.assertIn("ld (calc_done_lo), hl", stats)
         self.assertIn("ld (calc_total_lo), hl", stats)
-        self.assertIn("ld hl, (session_elapsed_sec)", stats)
-        self.assertIn("ld a, (session_elapsed_ticks)", stats)
-        self.assertIn(".rate_min:\n    ld hl, 1", stats)
+        self.assertIn("ld hl, (Wifi.session_elapsed_sec)", stats)
+        self.assertIn("ld a, (Wifi.session_elapsed_ticks)", stats)
+        self.assertIn(".rate_min:\n    ld hl, #FFFF", stats)
         self.assertNotIn("operation_state_sd_write_ticks", QUEUE_UI_SOURCE)
         self.assertNotIn("StartSdIoTimer", NET_SOURCE)
         self.assertNotIn("StopSdIoTimer", NET_SOURCE)
@@ -225,9 +208,10 @@ class TestServerArithmetic(unittest.TestCase):
         )
         self.assertTrue(wide.startswith("FILES 999 DIR 999+ ERR 999"))
         self.assertNotIn("|", wide)
-        self.assertIn("ld de, (session_elapsed_sec_hi)", QUEUE_UI_SOURCE)
-        self.assertIn("cp 100\n    jr nz, .hour_loop", QUEUE_UI_SOURCE)
-        self.assertIn('msg_completion_time_max: db "99:59:59", 0', QUEUE_UI_SOURCE)
+        self.assertIn("ld de, (Wifi.session_elapsed_sec_hi)", QUEUE_UI_SOURCE)
+        self.assertIn("call ConvertSeconds32", QUEUE_UI_SOURCE)
+        self.assertIn("ld a, 99\n    ld l, 59\n    ld e, l", UI_SOURCE)
+        self.assertNotIn("msg_completion_time_max", QUEUE_UI_SOURCE)
         self.assertIn("TIME 99:59:59", wide)
 
     def test_completion_elements_keep_one_static_distribution(self):
@@ -247,22 +231,6 @@ class TestServerArithmetic(unittest.TestCase):
                 self.assertEqual(row[38:42], "TIME")
                 self.assertEqual(row[53:], avg_field)
                 self.assertTrue(row.endswith("KB/s"))
-
-    def test_div16_handles_full_unsigned_divisor_range(self):
-        for dividend, divisor in (
-            (0, 1),
-            (0x7FFF, 0x8000),
-            (0x8000, 0x8000),
-            (0xFFFF, 0x8001),
-            (0xFFFF, 0xFFFF),
-        ):
-            with self.subTest(dividend=dividend, divisor=divisor):
-                self.assertEqual(div16_z80(dividend, divisor), divmod(dividend, divisor))
-        routine = UTIL_SOURCE.split("Div16:", 1)[1].split(
-            "; Shift right 32 bits", 1
-        )[0]
-        self.assertIn("adc hl, hl\n    jr c, .div_overflow", routine)
-        self.assertIn(".div_overflow:\n", routine)
 
     def test_div32_by8_covers_global_eta_range(self):
         for dividend, divisor in (
@@ -308,15 +276,17 @@ class TestServerArithmetic(unittest.TestCase):
         self.assertEqual(eta_hms_z80(0xFFFFFFFF, 0, 1), (99, 59, 59))
         self.assertEqual(eta_hms_z80(1024, 2048, 1), (0, 0, 0))
         self.assertIsNone(eta_seconds_z80(1024, 0, 0))
+        self.assertEqual(eta_seconds_z80(1 << 20, 0, 0.25), 4096)
+        self.assertEqual(eta_seconds_z80(1 << 20, 0, 150), 6)
 
         transfer = UI_SOURCE.split("UpdateTransferInfoAtTicks:", 1)[1].split(
             ".paint:", 1
         )[0]
-        self.assertIn("ld a, (queue_manifest_loaded)", transfer)
-        self.assertIn("ld hl, (operation_state_total_bytes)", transfer)
-        self.assertIn("ld hl, (session_bytes_lo)", transfer)
-        self.assertIn("ld bc, (done_lo)", transfer)
-        self.assertIn("call Div32By8", transfer)
+        self.assertIn("ld a, (Wifi.queue_manifest_loaded)", transfer)
+        self.assertIn("ld hl, (Wifi.operation_state_total_bytes)", transfer)
+        self.assertIn("ld de, (Wifi.session_bytes_lo)", transfer)
+        self.assertIn("ld bc, (calc_done_lo)", transfer)
+        self.assertIn("call CalculateEtaSeconds", transfer)
         self.assertIn("call StoreEtaSeconds32", transfer)
         self.assertIn(".eta_file_remaining:", transfer)
 
@@ -386,7 +356,7 @@ class TestServerArithmetic(unittest.TestCase):
         transfer = UI_SOURCE.split("UpdateTransferInfoAtTicks:", 1)[1].split(
             ".paint:", 1
         )[0]
-        self.assertIn(".saved_tick_hi", transfer)
+        self.assertIn("ld a, (eta_product + 2)", transfer)
         self.assertIn("ld b, 9", transfer)
         self.assertIn("jr c, .speed_subone", transfer)
         self.assertNotIn("ld b, 10 : call ShiftRightN_32   ; HL = KB done", transfer)
@@ -397,11 +367,15 @@ class TestServerArithmetic(unittest.TestCase):
         )[0]
         self.assertIn("or h : or l : ret z", transfer)
         self.assertNotIn("cp 50", transfer)
-        self.assertNotIn("stats_tick_hz", transfer.split("push hl", 1)[0])
+        self.assertNotIn("stats_tick_hz", transfer.split("; Scale the byte numerator", 1)[0])
         eta_paths = UI_SOURCE.split("UpdateTransferInfoAtTicks:", 1)[1].split(
             ".paint:", 1
         )[0]
-        self.assertGreaterEqual(eta_paths.count("or a : jr nz, .eta_"), 2)
+        eta = eta_paths.split(".eta_remaining:", 1)[1]
+        self.assertNotIn("xfer_speed_kbs", eta)
+        self.assertIn("call CalculateEtaSeconds", eta)
+        self.assertIn("ld bc, (calc_done_lo)", eta)
+        self.assertNotIn("ld bc, (Wifi.done_lo)", eta)
         self.assertIn('msg_speed_subone: db "<1", 0', QUEUE_UI_SOURCE)
 
     def test_active_ipd_length_accepts_only_bounded_decimal(self):

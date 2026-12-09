@@ -62,7 +62,7 @@ def release_for(body: bytes, version: str = "1.2") -> Release:
         hashlib.sha256(body).hexdigest(),
     )
     return Release(
-        "1.3",
+        "1.4",
         {name: item},
         client=ClientRelease(version, {"windows-x64": name}),
         protocol="q3",
@@ -351,6 +351,67 @@ class TestClientUpdateStaging(unittest.TestCase):
                 client_update._preflight_install_target(target)
             self.assertEqual(list(Path(tmp).glob(".BridgeZX.update-write-*")), [])
 
+    def test_install_preflight_rejects_mismatched_bundle_name_before_download(self) -> None:
+        opener = Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "BridgeZX-Custom"
+            target.mkdir()
+            with self.assertRaisesRegex(ClientUpdateError, "must be named BridgeZX"):
+                stage_client_update(
+                    release_for(windows_archive()),
+                    platform_key="windows-x64",
+                    target=target,
+                    opener=opener,
+                )
+        opener.assert_not_called()
+
+    def test_extract_zip_enforces_actual_decompressed_size_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "client.zip"
+            dest = Path(tmp) / "extracted"
+            dest.mkdir()
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
+                zipped.writestr("BridgeZX/BridgeZX.exe", b"A" * 512)
+            with (
+                patch.object(client_update, "MAX_EXTRACTED_CLIENT_BYTES", 256),
+                self.assertRaisesRegex(ClientUpdateError, "too large"),
+            ):
+                client_update._extract_zip(archive, dest, "windows-x64")
+
+    def test_extract_tar_masks_special_mode_bits_and_blocks_escaping_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "client.tar.gz"
+            dest = Path(tmp) / "extracted"
+            dest.mkdir()
+            with tarfile.open(archive, "w:gz") as packaged:
+                info = tarfile.TarInfo("BridgeZX/BridgeZX")
+                info.size = 1
+                info.mode = 0o4755
+                packaged.addfile(info, io.BytesIO(b"x"))
+            posix_os = Mock(wraps=os)
+            posix_os.name = "posix"
+            with (
+                patch.object(client_update, "os", posix_os),
+                patch.object(Path, "chmod") as chmod_mock,
+            ):
+                client_update._extract_tar(archive, dest)
+                chmod_mock.assert_called_once_with(0o755)
+
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            symlink_tar = Path(tmp) / "symlink.tar.gz"
+            with tarfile.open(symlink_tar, "w:gz") as packaged:
+                info = tarfile.TarInfo("BridgeZX/sub/evil")
+                info.size = 1
+                packaged.addfile(info, io.BytesIO(b"x"))
+            with patch.object(
+                Path,
+                "resolve",
+                side_effect=[dest, outside / "sub"],
+            ):
+                with self.assertRaisesRegex(ClientUpdateError, "escapes staging"):
+                    client_update._extract_tar(symlink_tar, dest)
+
 
 class _RunningProcess:
     def poll(self):
@@ -426,6 +487,18 @@ class TestClientUpdateActivation(unittest.TestCase):
                 client_update.launch_client_installer(staged)
             self.assertTrue(staged.root.exists())
 
+    def test_instruction_write_failure_keeps_the_stage_retryable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = self._staged_update(Path(tmp))
+            with (
+                patch.object(Path, "write_text", side_effect=PermissionError("disk denied")),
+                patch.object(client_update.subprocess, "Popen") as launch,
+                self.assertRaisesRegex(ClientUpdateError, "disk denied"),
+            ):
+                client_update.launch_client_installer(staged)
+            launch.assert_not_called()
+            self.assertTrue(staged.launcher.is_file())
+
     def test_installer_readiness_timeout_keeps_old_gui_running(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             staged = self._staged_update(Path(tmp))
@@ -449,6 +522,7 @@ class TestClientUpdateActivation(unittest.TestCase):
             client_update._sync_file(path)
 
     def test_windows_replace_retries_transient_sharing_failures(self) -> None:
+        self.assertEqual(client_update.WINDOWS_REPLACE_ATTEMPTS, 12)
         failure = PermissionError(errno.EACCES, "sharing violation")
         failure.winerror = 32
         with (
@@ -460,6 +534,15 @@ class TestClientUpdateActivation(unittest.TestCase):
             client_update._replace_windows_path(Path("source"), Path("destination"))
         self.assertEqual(replace.call_count, 2)
         sleep.assert_called_once_with(client_update.WINDOWS_REPLACE_DELAY_S)
+
+        with (
+            patch.object(client_update.os, "replace", side_effect=failure) as replace,
+            patch.object(client_update.time, "sleep") as sleep,
+            self.assertRaises(PermissionError),
+        ):
+            client_update._replace_windows_path(Path("source"), Path("destination"))
+        self.assertEqual(replace.call_count, 12)
+        self.assertEqual(sleep.call_count, 11)
 
     @unittest.skipUnless(os.name == "nt", "Windows process handles")
     def test_windows_wait_treats_an_invalid_pid_as_already_closed(self) -> None:
@@ -601,6 +684,92 @@ class TestClientUpdateActivation(unittest.TestCase):
             self.assertIn("rolled back", starts[1][1]["error"])
             self.assertEqual(starts[1][1]["stage"], stage.resolve())
 
+    def test_failed_windows_rollback_keeps_backup_and_reports_recovery_guidance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, source, target = self._layout(Path(tmp))
+            instruction = self._instruction(stage, source, target)
+            backup = target.with_name("BridgeZX.previous-0123456789abcdef")
+            nt_os = Mock(wraps=os)
+            nt_os.name = "nt"
+            calls = []
+
+            def replace_fail_rollback(src, dst):
+                calls.append((src, dst))
+                if dst == target and src == backup:
+                    raise PermissionError(errno.EACCES, "backup locked")
+                os.replace(src, dst)
+
+            with (
+                patch.object(client_update, "os", nt_os),
+                patch.object(client_update.sys, "executable", str(source / "BridgeZX.exe")),
+                patch.object(client_update, "_wait_for_pid", return_value=True),
+                patch.object(client_update, "_register_windows_recovery"),
+                patch.object(client_update, "_unregister_windows_recovery") as unreg,
+                patch.object(
+                    client_update,
+                    "_replace_windows_path",
+                    side_effect=replace_fail_rollback,
+                ),
+                patch.object(
+                    client_update,
+                    "_start_installed_client",
+                    return_value=_StoppedProcess(),
+                ),
+                self.assertRaisesRegex(
+                    ClientUpdateError, "Windows rollback failed.*Previous client preserved at:"
+                ),
+            ):
+                apply_client_update_instruction(instruction)
+            self.assertTrue(backup.is_dir())
+            self.assertEqual((backup / "BridgeZX.exe").read_bytes(), b"old-client")
+            unreg.assert_not_called()
+
+    def test_linux_frozen_subprocesses_sanitize_ld_library_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = self._staged_update(Path(tmp))
+            process = Mock()
+            process.poll.return_value = None
+            token = "0123456789abcdef"
+
+            def confirm_ready(_delay):
+                (staged.root / client_update._INSTALLER_READY_NAME).write_text(
+                    f"{token}\n", encoding="ascii"
+                )
+
+            with (
+                patch.object(client_update.sys, "platform", "linux"),
+                patch.object(client_update.sys, "frozen", True, create=True),
+                patch.dict(
+                    os.environ,
+                    {
+                        "LD_LIBRARY_PATH": "/tmp/_MEIold",
+                        "LD_LIBRARY_PATH_ORIG": "/usr/local/lib",
+                    },
+                    clear=False,
+                ),
+                patch.object(client_update.secrets, "token_hex", return_value=token),
+                patch.object(
+                    client_update.subprocess, "Popen", return_value=process
+                ) as popen,
+                patch.object(client_update.time, "sleep", side_effect=confirm_ready),
+            ):
+                client_update.launch_client_installer(staged)
+                env1 = popen.call_args.kwargs["env"]
+                self.assertEqual(env1["LD_LIBRARY_PATH"], "/usr/local/lib")
+                self.assertNotIn("LD_LIBRARY_PATH_ORIG", env1)
+
+            with (
+                patch.object(client_update.sys, "platform", "linux"),
+                patch.object(client_update.sys, "frozen", True, create=True),
+                patch.dict(os.environ, {"LD_LIBRARY_PATH": "/tmp/_MEIold"}, clear=False),
+                patch.object(client_update.subprocess, "Popen", return_value=process) as popen,
+            ):
+                os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
+                client_update._start_installed_client(staged.launcher, stage=staged.root)
+                env2 = popen.call_args.kwargs["env"]
+                self.assertNotIn("LD_LIBRARY_PATH", env2)
+                self.assertNotIn("LD_LIBRARY_PATH_ORIG", env2)
+
     def test_copy_failure_restarts_the_untouched_old_client(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             stage, source, target = self._layout(Path(tmp))
@@ -625,6 +794,118 @@ class TestClientUpdateActivation(unittest.TestCase):
             self.assertEqual((target / "BridgeZX.exe").read_bytes(), b"old-client")
             self.assertEqual(starts[0][0], (target / "BridgeZX.exe").resolve())
             self.assertIn("disk full", starts[0][1]["error"])
+
+    def test_failed_posix_rollback_keeps_the_old_bundle_and_reports_its_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, source, target = self._layout(Path(tmp))
+            instruction = self._instruction(stage, source, target)
+            incoming = target.with_name("BridgeZX.incoming-0123456789abcdef")
+            posix_os = Mock(wraps=os)
+            posix_os.name = "posix"
+            exchanges = []
+
+            def exchange(first, second):
+                exchanges.append((first, second))
+                if len(exchanges) > 1:
+                    raise ClientUpdateError("rollback denied")
+                # Model the atomic swap without requiring the host's POSIX API.
+                old = (first / "BridgeZX.exe").read_bytes()
+                (first / "BridgeZX.exe").write_bytes((second / "BridgeZX.exe").read_bytes())
+                (second / "BridgeZX.exe").write_bytes(old)
+
+            with (
+                patch.object(client_update, "os", posix_os),
+                patch.object(client_update.sys, "executable", str(source / "BridgeZX.exe")),
+                patch.object(client_update, "_wait_for_pid", return_value=True),
+                patch.object(client_update, "_sync_bundle"),
+                patch.object(client_update, "_sync_file"),
+                patch.object(client_update, "_atomic_exchange", side_effect=exchange),
+                patch.object(client_update, "_start_installed_client", return_value=_StoppedProcess()),
+                patch.object(client_update, "_unregister_windows_recovery"),
+            ):
+                self.assertEqual(
+                    client_update.bootstrap_command([client_update._INSTALL_SWITCH, str(instruction)]),
+                    1,
+                )
+                self.assertEqual((incoming / "BridgeZX.exe").read_bytes(), b"old-client")
+                notice = (stage / "update-error.txt").read_text(encoding="utf-8")
+                self.assertIn("rollback denied", notice)
+                self.assertIn(str(incoming.resolve()), notice)
+                self.assertEqual(
+                    client_update.bootstrap_command([client_update._INSTALL_SWITCH, str(instruction)]),
+                    1,
+                )
+
+            notice = (stage / "update-error.txt").read_text(encoding="utf-8")
+            self.assertTrue(incoming.is_dir(), notice)
+            self.assertEqual((incoming / "BridgeZX.exe").read_bytes(), b"old-client")
+            self.assertIn("already exists", notice)
+            self.assertIn(str(incoming.resolve()), notice)
+            with (
+                patch.object(client_update, "_stage_owner_is_running", return_value=False),
+                patch.object(client_update, "_artifact_is_stale", return_value=True),
+            ):
+                client_update.reconcile_client_update_artifacts(
+                    target=target, temp_root=Path(tmp)
+                )
+            self.assertEqual((incoming / "BridgeZX.exe").read_bytes(), b"old-client")
+
+    def test_completed_posix_update_removes_its_recovery_marker_on_clean_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, source, target = self._layout(Path(tmp))
+            instruction = self._instruction(stage, source, target)
+            incoming = target.with_name("BridgeZX.incoming-0123456789abcdef")
+            posix_os = Mock(wraps=os)
+            posix_os.name = "posix"
+
+            def exchange(first, second):
+                old = (first / "BridgeZX.exe").read_bytes()
+                (first / "BridgeZX.exe").write_bytes((second / "BridgeZX.exe").read_bytes())
+                (second / "BridgeZX.exe").write_bytes(old)
+
+            def start(_launcher, *, ack=None, **_kwargs):
+                ack.write_text("ready\n", encoding="ascii")
+                return _RunningProcess()
+
+            with (
+                patch.object(client_update, "os", posix_os),
+                patch.object(client_update.sys, "executable", str(source / "BridgeZX.exe")),
+                patch.object(client_update, "_wait_for_pid", return_value=True),
+                patch.object(client_update, "_sync_bundle"),
+                patch.object(client_update, "_sync_file"),
+                patch.object(client_update, "_atomic_exchange", side_effect=exchange),
+                patch.object(client_update, "_start_installed_client", side_effect=start),
+                patch.object(client_update, "_unregister_windows_recovery"),
+            ):
+                apply_client_update_instruction(instruction)
+
+            self.assertTrue((stage / "rollback-backup.txt").is_file())
+            cleanup_completed_update(client_update.CompletedUpdateCleanup(incoming, stage))
+            self.assertFalse(stage.exists())
+            self.assertFalse(incoming.exists())
+            self.assertEqual((target / "BridgeZX.exe").read_bytes(), b"new-client")
+
+    def test_reconcile_preserves_only_the_recorded_failed_posix_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage, source, target = self._layout(root)
+            self._instruction(stage, source, target)
+            token = "0123456789abcdef"
+            backup = target.with_name(f"BridgeZX.incoming-{token}")
+            backup.mkdir()
+            (backup / "BridgeZX.exe").write_bytes(b"old-client")
+            (stage / "rollback-backup.txt").write_text(f"{token}\n", encoding="ascii")
+            unrelated = target.with_name(f"BridgeZX.failed-{token}")
+            unrelated.mkdir()
+            with (
+                patch.object(client_update, "_stage_owner_is_running", return_value=False),
+                patch.object(client_update, "_artifact_is_stale", return_value=True),
+            ):
+                client_update.reconcile_client_update_artifacts(target=target, temp_root=root)
+
+            self.assertTrue(stage.is_dir())
+            self.assertEqual((backup / "BridgeZX.exe").read_bytes(), b"old-client")
+            self.assertFalse(unrelated.exists())
 
     def test_durable_recovery_restores_the_backup_from_the_rename_gap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -13,10 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from bridgezx import constants as C
 from bridgezx.transfer import (
     _TRANSFER_FAULT_SEAM,
     _transfer_faults,
     send_queue,
+    validate_transfer_plan,
 )
 
 
@@ -98,6 +100,21 @@ class TransferFaultTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(struct.unpack_from("<H", sent[1], 8)[0], 0x1234)
         self.assertIsNone(_TRANSFER_FAULT_SEAM.header_crc_override)
+
+    def test_validate_transfer_plan_enforces_optional_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "BRZX"
+            data = bytearray(32)
+            data[0] = 0xC3
+            data[1:3] = (C.BRZX_PAYLOAD_ADDRESS + C.BRZX_PAYLOAD_HEADER_BYTES).to_bytes(2, "little")
+            data[3:7] = b"BRN1"
+            data[7:9] = (32).to_bytes(2, "little")
+            path.write_bytes(data)
+
+            validate_transfer_plan([path], {str(path): "BRZX"})
+            validate_transfer_plan([path], {str(path): "BRZX"}, target="next")
+            with self.assertRaisesRegex(ValueError, "wrong target"):
+                validate_transfer_plan([path], {str(path): "BRZX"}, target="classic")
 
 
 if __name__ == "__main__":

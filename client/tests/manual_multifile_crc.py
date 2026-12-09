@@ -284,7 +284,11 @@ def _run_batch(
     manifest_count = len(_partition_queue(stored_names))
     directory_count = count_remote_directories(stored_names)
     total_payload = sum(path.stat().st_size for path in files)
-    bad_crc_paths = {path for path, row in zip(files, specs, strict=True) if row[2]}
+    # The engine resolves queued paths; macOS temp (/var -> /private/var) and
+    # Windows 8.3 temp names only compare equal once both sides are resolved.
+    bad_crc_paths = {
+        path.resolve() for path, row in zip(files, specs, strict=True) if row[2]
+    }
     old_chunk_size = C.CHUNK_SIZE
     C.CHUNK_SIZE = args.payload_block
     terminal_probe_ok = not terminal_reprobe
@@ -295,7 +299,8 @@ def _run_batch(
             outcomes[snapshot.file_index] = snapshot.file_status
 
     def crc_override(path: Path, _index: int, _total: int, real_crc: int) -> int:
-        return (real_crc ^ 0xFFFF) & 0xFFFF if path in bad_crc_paths else real_crc
+        bad = Path(path).resolve() in bad_crc_paths
+        return (real_crc ^ 0xFFFF) & 0xFFFF if bad else real_crc
 
     def pace(stage: str, _count: int) -> None:
         if stage == "header":

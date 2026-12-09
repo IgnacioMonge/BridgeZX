@@ -10,6 +10,7 @@ constraints file.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import platform
@@ -48,8 +49,6 @@ _MACHINES_ARM64 = {"arm64", "aarch64"}
 # list is deliberately scoped to the generated Windows bundle; it is the
 # existing size reduction and must not become a general filesystem cleanup.
 _UNUSED_WINDOWS_QT = (
-    "_internal/PySide6/QtNetwork.pyd",
-    "_internal/PySide6/Qt6Network.dll",
     "_internal/PySide6/Qt6OpenGL.dll",
     "_internal/PySide6/Qt6Pdf.dll",
     "_internal/PySide6/Qt6Qml.dll",
@@ -261,10 +260,15 @@ def _make_macos_icon(root: Path, build_dir: Path) -> Path:
         icns.unlink()
     try:
         _run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)], cwd=root)
-    except (BuildError, subprocess.CalledProcessError):
+    except (BuildError, subprocess.CalledProcessError) as exc:
         # macOS 27 can reject a complete iconset that older iconutil versions
-        # accept. PyInstaller has Pillow available and performs the same PNG to
-        # ICNS conversion when given the source image directly.
+        # accept. PyInstaller only performs PNG to ICNS fallback conversion
+        # when Pillow (PIL) is importable.
+        if importlib.util.find_spec("PIL") is None:
+            raise BuildError(
+                "iconutil failed to build BridgeZX.icns and Pillow (PIL) is not "
+                "installed to convert app_icon.png"
+            ) from exc
         return resources / "app_icon.png"
     return icns
 
@@ -299,8 +303,6 @@ def _pyinstaller_command(
         str(build_dir / "work"),
         "--distpath",
         str(dist_dir),
-        "--exclude-module",
-        "PySide6.QtNetwork",
         "--hidden-import",
         "encodings.idna",
         "--hidden-import",
@@ -323,52 +325,18 @@ def _pyinstaller_command(
 
 
 def _set_macos_bundle_version(root: Path, app: Path, version: str) -> None:
+    import plistlib
+
     plist = app / "Contents" / "Info.plist"
-    _run(
-        [
-            "plutil",
-            "-replace",
-            "CFBundleShortVersionString",
-            "-string",
-            version,
-            str(plist),
-        ],
-        cwd=root,
-    )
-    replace = subprocess.run(
-        [
-            "plutil",
-            "-replace",
-            "CFBundleVersion",
-            "-string",
-            version,
-            str(plist),
-        ],
-        cwd=str(root),
-        text=True,
-        capture_output=True,
-    )
-    if replace.returncode:
-        _run(
-            [
-                "plutil",
-                "-insert",
-                "CFBundleVersion",
-                "-string",
-                version,
-                str(plist),
-            ],
-            cwd=root,
-        )
-    check = subprocess.run(
-        ["plutil", "-extract", "CFBundleShortVersionString", "raw", str(plist)],
-        cwd=str(root),
-        check=True,
-        text=True,
-        capture_output=True,
-    )
-    if check.stdout.strip() != version:
-        raise BuildError("The macOS bundle version was not written correctly")
+    try:
+        with plist.open("rb") as stream:
+            data = plistlib.load(stream)
+        data["CFBundleShortVersionString"] = version
+        data["CFBundleVersion"] = version
+        with plist.open("wb") as stream:
+            plistlib.dump(data, stream)
+    except Exception as exc:
+        raise BuildError(f"The macOS bundle version was not written correctly: {exc}") from exc
 
 
 def _remove_generated_path(path: Path) -> None:
@@ -383,6 +351,12 @@ def _prune_windows_bundle(bundle: Path) -> None:
         target = bundle / Path(relative)
         if target.exists() or target.is_symlink():
             _remove_generated_path(target)
+    # Qt6Core imports unversioned ICU symbols from the Windows system icuuc.dll.
+    # PyInstaller may resolve that name through PATH (e.g. Calibre's ICU 78,
+    # whose exports are versioned), and the frozen app then fails to import
+    # QtCore with "procedure not found".
+    for target in (bundle / "_internal").glob("icu*.dll"):
+        _remove_generated_path(target)
 
 
 def _bundle_paths(dist_dir: Path, target: BuildTarget) -> tuple[Path, Path, Path]:

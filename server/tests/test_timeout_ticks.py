@@ -100,7 +100,7 @@ class TestTimeoutTicks(unittest.TestCase):
         self.assertIn("ld a, h : cp d", read)
         self.assertIn("ld a, l : cp e", read)
         self.assertIn("jr nz, .retry", read)
-        self.assertIn("ld a, (xfer_start_frames_hi)", elapsed)
+        self.assertIn("ld a, (UI.xfer_start_frames_hi)", elapsed)
         self.assertIn("sbc a, d", elapsed)
 
     def test_manifest_idle_lease_boundary_and_word_wrap(self):
@@ -122,7 +122,7 @@ class TestTimeoutTicks(unittest.TestCase):
         self.assertIn("MANIFEST_IDLE_TICK_HI = 4", NET_SOURCE)
         self.assertIn("ld a, (queue_manifest_loaded)", wait)
         self.assertIn("call ReadIm2Ticks", wait)
-        self.assertIn("ld de, (xfer_start_frames)", wait)
+        self.assertIn("ld de, (UI.xfer_start_frames)", wait)
         self.assertIn("sbc hl, de", wait)
         self.assertIn("cp MANIFEST_IDLE_TICK_HI", wait)
         manifest = wait.split(".waitIPD_manifest:", 1)[1].split(
@@ -134,7 +134,7 @@ class TestTimeoutTicks(unittest.TestCase):
             manifest.index("call @Uart.uartRead"),
         )
         self.assertIn("call ReadIm2Ticks", keep)
-        self.assertIn("ld (xfer_start_frames), hl", keep)
+        self.assertIn("ld (UI.xfer_start_frames), hl", keep)
 
     def test_foreign_drain_checks_absolute_lease_during_busy_and_idle_receive(self):
         guard = NET_SOURCE.split("CheckDiscardLease:", 1)[1].split(
@@ -142,10 +142,10 @@ class TestTimeoutTicks(unittest.TestCase):
         )[0]
         self.assertIn("cp 4\n    ret nz", guard)
         self.assertIn("ld a, (operation_state_active)", guard)
-        self.assertIn("ld de, (xfer_start_frames)", guard)
+        self.assertIn("ld de, (UI.xfer_start_frames)", guard)
         self.assertIn("cp MANIFEST_IDLE_TICK_HI", guard)
         self.assertIn("jp nc, Wifi_ManifestIdleAbort", guard)
-        self.assertNotIn("ld (xfer_start_frames)", guard)
+        self.assertNotIn("ld (UI.xfer_start_frames)", guard)
         for start, end in (
             ("readByteTimeout:", "readByteAtTimeout:"),
             ("readByteDeadline:", "matchSeqDeadline:"),

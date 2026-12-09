@@ -3,14 +3,9 @@
 ; Ported from NetManZX
 ; ============================================
 
-; The 6px title is exactly 72px. Its next cell holds the derived 3x5 patch
-; suffix (.digit) before the 4px banner metadata.
-BANNER_STRETCH_COLS = 9
-BANNER_PATCH_CELL = 9
-BANNER_PATCH_COL64 = BANNER_PATCH_CELL * 2
-BANNER_META_CELL = 10
-BANNER_META_CELLS = 17
-BANNER_META_COL64 = 21
+BANNER_META_COL64 = 32
+BANNER_META_ROW = 1
+BANNER_META_Y_OFFSET = -1
 SAFE_MODE_COL64 = 64 - 9
 
 ; Right side of the top information band. An 8-character capacity field and
@@ -34,49 +29,74 @@ BAUD_PREF_AUTO = 0
 BAUD_PREF_FAST = 1
 BAUD_PREF_SAFE = 2
 
-    include "banner_patch.inc"
-
-msg_banner:
-    db "BridgeZX "
-    include "version.inc"
+    IFNDEF NEXT_UART
+    include "banner_logo.inc"
+    ENDIF
 
 start:
+    IFNDEF NEXT_UART
+    ld (caller_sp), sp
+    ld (caller_ix), ix
+    ENDIF
     ld sp, stack_top
     ld iy, #5C3A
-    xor a
-    ld (warm_restart_mode), a
-    IFDEF NEXT_UART
-    ld (baud_preference), a
-    ld (safe_mode_notice_pending), a
+    IFNDEF NEXT_UART
+    call SaveCaller
+    ELSE
+    ld a, h
+    or l
+    jr z, .cold
+    ld a, (hl)
+    cp '!'
+    jp z, RelaunchLoader         ; a reloaded image restarts through its own loader
+.cold:
     ENDIF
     call ConfigureServerPort
 
     call Display.clrscr
+    IFDEF NEXT_UART
+    ld hl, (NEXT_BANNER_MAGIC_ADDR)
+    ld de, -NEXT_BANNER_MAGIC
+    add hl, de
+    ld a, h
+    or l
+    jp nz, missingBannerLoader
+    call NEXT_BANNER_SHOW_ADDR
+    call L2.Load                 ; before .close_handles drops the dot's file
+    jp c, missingBannerLoader
+    call L2.Far : db L2E_INIT
+    ENDIF
     call Wifi.setup_im2
-
-    ; Double-height title on the left; badge on the right. The gap holds the
-    ; platform/version line and copyright; disk usage lives below.
     setLineColor 0, Display.ATTR_BANNER_TOP
-    setLineColor 1, Display.ATTR_BANNER_BOT
-    gotoXY 0, 0
-    printMsg msg_banner
-    call stretchBannerTitle
+    setLineColor 1, Display.ATTR_BANNER_TOP
+    IFNDEF NEXT_UART
+    call drawLogo
     call drawBadge
-    call Wifi.QueueDrawInitialShell
+    ENDIF
+    call UI.QueueDrawInitialShell
+
+    IFDEF NEXT_UART
+    ld hl, (send_arg_ptr)
+    ld a, h
+    or l
+    jr nz, .dir_ready             ; sending keeps the browser's current directory
+    ENDIF
 
 .configure_dir:
     ld hl, (download_arg_ptr)
     call EsxDOS.configureDownloadDir
     jr nc, .dir_ready
     ld hl, msg_dir_error
-    ld c, Wifi.ATTR_STATUS_FAIL
+    ld c, UI.ATTR_STATUS_FAIL
     call Display.showStatus
-    ld hl, 0
-    ld (download_arg_ptr), hl
-    call EsxDOS.configureDownloadDir
-    jr nc, .dir_ready
-    xor a
-    ld (EsxDOS.dir_buffer), a
+    IFDEF NEXT_UART
+    jp waitKeyReturnToLoader     ; UART has not been initialized
+    ELSE
+    ei
+.dir_failed:
+    halt                        ; payload replaced the caller's stack: cannot RET
+    jr .dir_failed
+    ENDIF
 .dir_ready:
 
     ; Copy/use the dot arguments before any esxDOS call can reuse their buffer.
@@ -94,10 +114,18 @@ start:
 
     call drawBannerMeta
 
+    IFDEF NEXT_UART
+    ld hl, (send_arg_ptr)
+    ld a, h
+    or l
+    jp nz, UI.SendStart
+    ENDIF
+
+    IFNDEF NEXT_UART
     ld a, (warm_restart_mode)
     or a
     jr nz, .warm_restart
-
+    ENDIF
     call showInitMsg
     db "Initializing UART...", 0
     call Uart.init
@@ -106,9 +134,11 @@ start:
     call showInitMsg
     db "Initializing Wi-Fi...", 0
     call Wifi.init
+    IFNDEF NEXT_UART
     jr .ready
 
 .warm_restart:
+    call EsxDOS.promoteLoader    ; the loader is not resident: the next .brzx loads it
     call showInitMsg
     db "Applying update...", 0
     call Wifi.CrcInitTable
@@ -129,6 +159,7 @@ start:
     jr .ready
 .warm_ready:
     call Wifi.showListeningInfo
+    ENDIF
 
 .ready:
     IFDEF NEXT_UART
@@ -155,9 +186,9 @@ start:
     jr .recv
 .fastBaudUnavailable:
     ld hl, msg_fast_unavailable
-    ld c, Wifi.ATTR_STATUS_FAIL
+    ld c, UI.ATTR_STATUS_FAIL
     call Display.showStatus
-    call Wifi.WaitKey
+    call UI.WaitKey
     jp Wifi.ExitToNextZXOS
     ENDIF
 .recv:
@@ -165,12 +196,20 @@ start:
     jp Wifi.recv
 
 ; HL = esxDOS/NextZXOS dot-command arguments, or 0.
-; First numeric argument is TCP port; the following token is the download directory.
+; Receive options precede the optional TCP port and download directory.
 ; Invalid port values keep the compiled default (6144).
 ConfigureServerPort:
+    ld de, download_arg_ptr       ; reset every option before parsing
+    ld b, BOOT_ARG_STATE_BYTES
     xor a
-    ld (download_arg_ptr), a
-    ld (download_arg_ptr + 1), a
+.clearState:
+    ld (de), a
+    inc de
+    djnz .clearState
+    IFDEF DEV_SYSTEM_DIRS
+    inc a
+    ld (allow_system_dirs), a
+    ENDIF
     ld a, h
     or l
     ret z
@@ -191,72 +230,74 @@ ConfigureServerPort:
     ret z
     cp 13
     ret z
-    IFDEF NEXT_UART
     cp '-'
-    jr nz, .notSpeedOption
-    push hl
-    inc hl
+    jr nz, .portOrPath
+    IFDEF NEXT_UART
+    ld de, .optSend
+    call .matchOption
+    jp z, .sendOption
     ld de, .optFast
     call .matchOption
-    jr z, .fastOption
-    pop hl
-    push hl
-    inc hl
+    jp z, .fastOption
     ld de, .optSafe
     call .matchOption
-    jr z, .safeOption
-    pop hl
-.notSpeedOption:
-    ld a, (hl)
+    jp z, .safeOption
     ENDIF
-    cp '1'
+    ld de, .optUnsafe
+    call .matchOption
+    jr nz, .portOrPath
+    ld a, 1
+    ld (allow_system_dirs), a
+    jr .skipSpaces
+.portOrPath:
+    ld a, (hl)
+    call .portChar
+    jr z, .path
     jr c, .path
-    cp '9' + 1
-    jr nc, .path
     ld (port_arg_start), hl
     push hl
     pop ix
     ld hl, 0
+    ld d, h                       ; D stays zero for ADD HL,DE
 .parseDigit:
     ld a, (ix + 0)
-    or a
+    call .portChar
     jr z, .valid
-    cp 13
-    jr z, .valid
-    cp ':'
-    jr z, .valid
-    cp ' '
-    jr z, .valid
-    cp '0'
-    ret c
-    cp '9' + 1
-    ret nc
+    jr c, .notPort
     sub '0'
     ld e, a
-    ld d, 0
     ld b, h
     ld c, l
     add hl, hl
-    ret c
+    jr c, .overflow
     add hl, hl
-    ret c
+    jr c, .overflow
     add hl, bc
-    ret c
+    jr c, .overflow
     add hl, hl
-    ret c
+    jr c, .overflow
     add hl, de
-    ret c
+    jr c, .overflow
     inc ix
     jr .parseDigit
 .valid:
+    ld a, h
+    or l
+    jr z, .overflow               ; port zero keeps the compiled default
     ld hl, (port_arg_start)
+.trimZeros:
+    ld a, (hl)
+    cp '0'
+    jr nz, .copyPort
+    inc hl
+    jr .trimZeros                ; fit the five significant digits + NUL
+.copyPort:
     ld de, Wifi.server_port_text
 .copy:
     ld a, (hl)
-    cp '0'
+    call .portChar
+    jr z, .terminate
     jr c, .terminate
-    cp '9' + 1
-    jr nc, .terminate
     ld (de), a
     inc hl
     inc de
@@ -264,8 +305,19 @@ ConfigureServerPort:
 .terminate:
     xor a
     ld (de), a
+.overflow:                        ; resume after the port token at IX
     push ix
     pop hl
+.skipPort:
+    ld a, (hl)
+    call .portChar
+    jr z, .findPath
+    jr c, .notPort
+    inc hl
+    jr .skipPort
+.notPort:
+    ld hl, (port_arg_start)       ; a nonnumeric first token is a directory
+    jr .path
 .findPath:
     ld a, (hl)
     cp ' '
@@ -283,7 +335,27 @@ ConfigureServerPort:
     inc hl
     jr .findPath
 
+; A = argument byte. Z=1: it ends the token (NUL, CR, ':' or space).
+; Otherwise C=1 when it is not a decimal digit.
+.portChar:
+    or a
+    ret z
+    cp 13
+    ret z
+    cp ':'
+    ret z
+    cp ' '
+    ret z
+    cp '0'
+    ret c
+    cp '9' + 1
+    ccf
+    ret
+
     IFDEF NEXT_UART
+.sendOption:
+    ld (send_arg_ptr), hl
+    ret
 .fastOption:
     ld a, BAUD_PREF_FAST
     jr .storeSpeedOption
@@ -291,12 +363,15 @@ ConfigureServerPort:
     ld a, BAUD_PREF_SAFE
 .storeSpeedOption:
     ld (baud_preference), a
-    pop de                       ; discard the saved option start
     jp .skipSpaces
+    ENDIF
 
-; DE=uppercase option tail, HL=argument text after '-'. Z=1 only for a complete
-; case-insensitive token followed by space, CR or terminator.
+; HL points to '-', DE to an uppercase option name. On a complete match
+; return Z with HL at the delimiter. On a mismatch restore the token start.
 .matchOption:
+    push hl
+    inc hl
+.matchChar:
     ld a, (de)
     or a
     jr z, .matchDelimiter
@@ -304,35 +379,54 @@ ConfigureServerPort:
     ld a, (hl)
     and #DF
     cp b
-    ret nz
+    jr nz, .mismatch
     inc de
     inc hl
-    jr .matchOption
+    jr .matchChar
 .matchDelimiter:
     ld a, (hl)
     or a
-    ret z
+    jr z, .matched
     cp 13
-    ret z
+    jr z, .matched
     cp ' '
+    jr nz, .mismatch
+.matched:
+    pop de
+    ret
+.mismatch:
+    pop hl
     ret
 
+.optUnsafe: db "UNSAFE", 0
+    IFDEF NEXT_UART
 .optFast: db "FAST", 0
 .optSafe: db "SAFE", 0
+.optSend: db "SEND", 0
     ENDIF
 
 port_arg_start:
     dw 0
 download_arg_ptr:
     dw 0
+allow_system_dirs: db 0
 warm_restart_mode: db 0
     IFDEF NEXT_UART
 baud_preference: db BAUD_PREF_AUTO
+send_arg_ptr: dw 0
 safe_mode_notice_pending: db 0
+    ENDIF
+BOOT_ARG_STATE_BYTES = $ - download_arg_ptr   ; all zero before parsing
+    ASSERT BAUD_PREF_AUTO == 0
+    IFDEF NEXT_UART
 msg_fast_unavailable: db "FAST unavailable", 0
     ENDIF
 msg_dir_error:
-    db "DIR ERR", 0
+    IFDEF NEXT_UART
+    db "DIR ERR - press key", 0
+    ELSE
+    db "DIR ERR - reset", 0
+    ENDIF
 
 ; ============================================
 ; Badge + separator (ported from NetManZX)
@@ -341,44 +435,38 @@ msg_dir_error:
 ; SpectalkZX-style badge: dithered triangle with color transitions
 ; Row 0 (top): 4 cells at bytes 28-31 (staggered)
 ; Row 1 (bot): 5 cells at bytes 27-31 (full)
-badge_pattern:
-    db #00, #01, #03, #07, #0F, #1F, #3F, #7F
+    IFNDEF NEXT_UART
+; Experiment B: four 4-px bands on pixel rows 3..12 (height of the "e"),
+; 1 px left every 2 scanlines; each cell holds only black and one colour.
+badge_top:
+    db #00, #00, #00, #0F, #0F, #1E, #1E, #3C
+badge_bot:
+    db #3C, #78, #78, #F0, #F0, #00, #00, #00
+    ASSERT badge_bot == badge_top + 8
 
 drawBadge:
-    ; Pixels: row 0, 4 cells at bytes 28-31
     ld hl, #401C            ; Row 0, scanline 0, byte 28
     ld c, 4
+    ld de, badge_top
+    call .drawCells         ; leaves C and DE = badge_bot
+    ld hl, #403C            ; Row 1, scanline 0, byte 28
     call .drawCells
-    ; Pixels: row 1, 5 cells at bytes 27-31
-    ld hl, #403B            ; Row 1, scanline 0, byte 27
-    ld c, 5
-    call .drawCells
-    ; Attributes row 0 (top): 4 cells BRIGHT
     ld hl, #581C            ; Row 0, cell 28
+    call .attrs
+    ld l, #3C               ; Row 1, cell 28
+.attrs:
     ld (hl), 01000010b      ; P=black I=red BRIGHT
-    inc hl
-    ld (hl), 01010110b      ; P=red I=yellow BRIGHT
-    inc hl
-    ld (hl), 01110100b      ; P=yellow I=green BRIGHT
-    inc hl
-    ld (hl), 01100001b      ; P=green I=blue BRIGHT
-    ; Attributes row 1 (bot): 5 cells BRIGHT
-    ld hl, #583B            ; Row 1, cell 27
-    ld (hl), 01000010b      ; P=black I=red BRIGHT
-    inc hl
-    ld (hl), 01010110b      ; P=red I=yellow BRIGHT
-    inc hl
-    ld (hl), 01110100b      ; P=yellow I=green BRIGHT
-    inc hl
-    ld (hl), 01100001b      ; P=green I=blue BRIGHT
-    inc hl
-    ld (hl), 01001000b      ; P=blue I=black BRIGHT
+    inc l
+    ld (hl), 01000110b      ; P=black I=yellow BRIGHT
+    inc l
+    ld (hl), 01000100b      ; P=black I=green BRIGHT
+    inc l
+    ld (hl), 01000001b      ; P=black I=blue BRIGHT
     ret
 
 ; Draw triangular dither pattern in C consecutive cells
 ; Input: HL = screen address (scanline 0), C = number of cells
 .drawCells:
-    ld de, badge_pattern
     ld b, 8
 .scanLoop:
     push bc
@@ -396,16 +484,149 @@ drawBadge:
     djnz .scanLoop
     ret
 
-; Stretch only the title cells so rows 0-1 stay independent in the gap.
-stretchBannerTitle:
-    ld a, BANNER_STRETCH_COLS
-    ld hl, #4700
-    ld de, #4720
-    call Display.stretchFourCols
-    ld a, BANNER_STRETCH_COLS
-    ld hl, #4300
-    ld de, #4700
-    jp Display.stretchFourCols
+; Unpack the wordmark into the idle receive buffer with the wire decoder,
+; copy its 16 scanlines to rows 0-1 and give "zx" its cyan cells.
+drawLogo:
+    ld hl, logo_lz_end
+    ld (Wifi.compressed_end), hl
+    ld hl, logo_lz
+    ld de, buffer
+    call Wifi.DecompressBlock
+    ld hl, buffer
+    ld de, #4000
+    ld a, LOGO_ROWS
+.row:
+    push af
+    push de
+    ld bc, LOGO_BYTES
+    ldir
+    pop de
+    ex de, hl
+    call UI.font64NextScan
+    ex de, hl
+    pop af
+    dec a
+    jr nz, .row
+    ld hl, #5800 + LOGO_CYAN_CELL
+    call .cyan
+    ld l, #20 + LOGO_CYAN_CELL
+    call .cyan
+    ld l, 0                     ; HL = #5800
+    ld b, LOGO_BYTES
+.shade:
+    res 6, (hl)                 ; upper logo cells only; metadata stays bright
+    inc l
+    djnz .shade
+    ret
+.cyan:
+    ld b, LOGO_CYAN_CELLS
+.cell:
+    ld (hl), 01000101b      ; P=black I=cyan BRIGHT
+    inc l
+    djnz .cell
+    ret
+    ENDIF
+
+    IFNDEF NEXT_UART
+; HL = arguments, preserved. start has stored the dot entry SP and IX. Keep
+; that caller only while BASIC leaves SEND_RAM_LOW..SEND_RAM_END free, as the
+; loader checks for -send; a warm reload ('!') takes the caller its
+; predecessor parked. caller_sp = 0 means idle BREAK cannot return.
+SaveCaller:
+    push hl
+    ld a, (hl)
+    cp '!'
+    jr nz, .cold
+    ld hl, CALLER_PARK
+    ld a, (hl)
+    ld (hl), 0                  ; a parked caller is taken once
+    cp CALLER_MAGIC
+    jr nz, .refuse              ; reloaded by a payload that parks none
+    inc hl
+    ld de, caller_ctx
+    ld bc, CALLER_CTX_SIZE
+    ldir
+    jr .check
+.cold:
+    call SaveCallerState
+.check:
+    ld hl, (23653)              ; STKEND: first byte above BASIC's data
+    ld de, SEND_RAM_LOW + 1
+    or a
+    sbc hl, de
+    jr nc, .refuse
+    ld hl, (caller_sp)
+    ld de, SEND_RAM_END
+    or a
+    sbc hl, de
+    jr nc, .keep
+.refuse:
+    ld hl, 0
+    ld (caller_sp), hl
+.keep:
+    pop hl
+    ret
+
+; Also used by ClassicSend after it stores SP and IX.
+SaveCallerState:
+    ld a, i
+    ld (caller_i), a
+    ld hl, 23693                ; ATTR_P, MASK_P, ATTR_T, MASK_T
+    ld de, caller_attrs
+    ld bc, 4
+    ldir
+    ld a, (23624)               ; BORDCR
+    ld (caller_bordcr), a
+    ret
+
+; A = 0 to return OK, else BASIC gets carry and esxDOS EIO (the reason is on
+; screen). Restores the caller saved by start or ClassicSend; ROM CLS leaves
+; BASIC's standard screen.
+ReturnToBasic:
+    or a
+    jr z, .status
+    ld a, 6                     ; esxDOS EIO
+.status:
+    ld (return_error), a
+    di
+    ld a, (caller_i)
+    ld i, a
+    im 1
+    ld sp, (caller_sp)
+    ld ix, (caller_ix)
+    ld iy, #5C3A
+    ld hl, caller_attrs
+    ld de, 23693
+    ld bc, 4
+    ldir
+    ld a, (caller_bordcr)
+    ld (23624), a
+    rrca
+    rrca
+    rrca
+    and 7
+    out (#FE), a
+    ld a, 2
+    ld (23659), a               ; ROM CLS requires the standard lower screen
+    ei
+    rst #18
+    dw #0D6B                    ; ROM CLS through esxDOS
+    ld a, (return_error)
+    or a
+    ret z
+    scf
+    ret
+
+; RestartInstalledPayload parks these bytes, in this order, at CALLER_PARK.
+caller_ctx:
+caller_sp: dw 0
+caller_ix: dw 0
+caller_i: db 0
+caller_bordcr: db 0
+caller_attrs: ds 4
+CALLER_CTX_SIZE = $ - caller_ctx
+return_error: db 0
+    ENDIF
 
     IFDEF NEXT_UART
 ; One-shot SAFE MODE notice: the first transfer clears it with the lower panel.
@@ -417,76 +638,31 @@ drawSafeModeIfPending:
     ld (safe_mode_notice_pending), a
 
     ld a, 1
-    ld (Wifi.font64_reduced), a
+    ld (UI.font64_reduced), a
     ld a, 5                     ; row 20 scanlines 6..7 + row 21 scanlines 0..2
-    ld (Wifi.font64_y_offset), a
+    ld (UI.font64_y_offset), a
     ld a, 20                    ; two pixels above the previous position
     ld e, SAFE_MODE_COL64
     ld hl, msg_safe_mode
-    call Wifi.drawStr64At
+    call UI.drawStr64At
     xor a
-    ld (Wifi.font64_reduced), a
-    ld (Wifi.font64_y_offset), a
+    ld (UI.font64_reduced), a
+    ld (UI.font64_y_offset), a
     ret
 msg_safe_mode: db "SAFE MODE", 0
     ENDIF
 
-; Platform and copyright occupy the title gap. Disk usage lives in the right
-; side of the information band and is refreshed after every free-space check.
+; Shared version/platform line; Next exposes it through transparent tiles.
 drawBannerMeta:
-    xor a
-    ld c, Display.ATTR_BANNER_META_TOP
-    call paintBannerMetaAttr
-    ld a, 1
-    ld c, Display.ATTR_BANNER_META_BOT
-    call paintBannerMetaAttr
-    xor a
-    ld (Wifi.font64_y_offset), a
-    ld (Wifi.font64_y), a
-    inc a
-    ld (Wifi.font64_reduced), a
-    ld a, BANNER_PATCH_COL64
-    ld (Wifi.font64_col), a
-    ld a, '.'
-    call Wifi.putChar64
-    ld a, '0' + BANNER_PATCH_LEVEL
-    call Wifi.drawChar64
-    ; Restore the one-pixel left margin used by the native superscript.
-    ld hl, #4100 + BANNER_PATCH_CELL
-    ld b, 5
-.shiftPatch:
-    srl (hl)                     ; font64 leaves bit 0 clear: no pixel is lost
-    inc h
-    djnz .shiftPatch
-    ; Move the patch one additional pixel right, preserving any edge pixel.
-    ld hl, #4100 + BANNER_PATCH_CELL
-    ld b, 5
-    call shiftBannerCellRight
+    ld hl, 1 << 8 | (BANNER_META_Y_OFFSET & #FF)
+    ld (UI.font64_y_offset), hl  ; and font64_reduced = 1
+    ASSERT UI.font64_reduced == UI.font64_y_offset + 1
     call EsxDOS.queryDiskUsage
     call drawBannerPlatform
-    ld hl, msg_credit
-    ld a, 1
-    ld e, BANNER_META_COL64
-    call Wifi.drawStr64At         ; ASCIIZ tail returns A=0
-    ld (Wifi.font64_reduced), a
-    jp drawDiskUsage
-
-; Shift one cell-width glyph right by one pixel without losing bit 0 or
-; disturbing the neighbouring cell used by banner metadata.
-shiftBannerCellRight:
-.row:
-    srl (hl)
-    inc l
-    jr nc, .clearEdge
-    set 7, (hl)
-    jr .nextRow
-.clearEdge:
-    res 7, (hl)
-.nextRow:
-    dec l
-    inc h
-    djnz .row
-    ret
+    xor a
+    ld (UI.font64_y_offset), a
+    ld (UI.font64_reduced), a
+    jr drawDiskUsage
 
 drawBannerPlatform:
     IFDEF NEXT_UART
@@ -494,9 +670,9 @@ drawBannerPlatform:
     ELSE
         ld hl, msg_platform_classic
     ENDIF
-    xor a
+    ld a, BANNER_META_ROW
     ld e, BANNER_META_COL64
-    call Wifi.drawStr64At
+    call UI.drawStr64At
     call EsxDOS.queryDosVersion
     jr c, .close
     IFDEF NEXT_UART
@@ -511,13 +687,13 @@ drawBannerPlatform:
         jr z, .close
         push de
         ld a, ' '
-        call Wifi.putChar64
+        call UI.putChar64
         pop de
         ld a, d
         push de
-        call Wifi.DrawByte_64
+        call UI.DrawByte_64
         ld a, '.'
-        call Wifi.putChar64
+        call UI.putChar64
         pop de
         ld a, e
         call putBcd2
@@ -525,22 +701,47 @@ drawBannerPlatform:
         ld a, h
         or l
         jr z, .close
+        ld a, h
+        cp #09                      ; long names start with esxDOS 0.9.0
+        jr c, .version
+        ld a, 'l'
+        ld (Wifi.probe_lfn), a
+        call EsxDOS.detectLfn
+        jr nc, .supported           ; existing long path
+        cp 5                        ; ENOENT: valid long path, file absent
+        jr nz, .version
+.supported:
+        call .version               ; finish the version before moving the text cursor
+        jp showSupportedLfnNotice
+.version:
         call maybePutEsxVersion
     ENDIF
 .close:
     ld a, ')'
-    jp Wifi.putChar64
+    jp UI.putChar64
+
+    IFNDEF NEXT_UART
+showSupportedLfnNotice:
+    ld a, 6                     ; first ink at y=167, above the rule at y=173
+    ld (UI.font64_y_offset), a
+    ld a, UI.QUEUE_PROGRESS_ROW
+    ld e, LFN_NOTICE_COL64
+    ld hl, msg_lfn_supported
+    call UI.drawStr64At
+    ld a, 3 * 50
+    ld (Wifi.LFN_NOTICE_TICKS), a
+    ret
+msg_lfn_supported: db "LFN SUPPORTED", 0
+LFN_NOTICE_COL64 = 64 - ($ - msg_lfn_supported - 1)
+    ENDIF
 
 drawDiskUsage:
     call clearDiskUsageField
     ld a, 2
-    ld (Wifi.font64_y_offset), a
-    ld hl, (EsxDOS.disk_total)
-    ld a, h
-    or l
-    ld hl, (EsxDOS.disk_total + 2)
-    or h
-    or l
+    ld (UI.font64_y_offset), a
+    ld hl, EsxDOS.disk_total
+    ld b, 4
+    call Wifi.OrBytes
     jr nz, .known
     ld a, (EsxDOS.disk_virtual)
     or a
@@ -548,16 +749,16 @@ drawDiskUsage:
     ld hl, msg_disk_virtual
     ld a, 2
     ld e, DISK_FIELD_COL64
-    call Wifi.drawStr64At
+    call UI.drawStr64At
     jr .done
 .known:
     ld hl, msg_disk_prefix
     ld a, 2
     ld e, DISK_FIELD_COL64
-    call Wifi.drawStr64At
+    call UI.drawStr64At
     call putDiskTotal
     ld a, DISK_BAR_COL64
-    ld (Wifi.font64_col), a
+    ld (UI.font64_col), a
     ld b, DISK_BAR_SEGMENTS
     ld a, DISK_BAR_MAX_QUARTERS
     ld (disk_bar_max_quarters), a
@@ -569,7 +770,7 @@ drawDiskUsage:
     call drawDiskUsageBar
 .done:
     xor a
-    ld (Wifi.font64_y_offset), a
+    ld (UI.font64_y_offset), a
     ret
 
 clearDiskUsageField:
@@ -584,7 +785,7 @@ clearDiskUsageField:
     inc l
     djnz .cell
     pop hl
-    call Wifi.font64NextScan
+    call UI.font64NextScan
     dec c
     jr nz, .scanline
     ret
@@ -594,24 +795,33 @@ queryAndRefreshDiskUsageBar:
     call EsxDOS.refreshDiskFree
     ret c
 
-; Repaint from the first changed five-state box. Changes are infrequent and
-; this compact tail redraw keeps the Next payload within its loader boundary.
+; Classic repaints from the first changed box; Next copies its tilemap rows.
 refreshDiskUsageBar:
     ld a, (disk_bar_max_quarters)
     or a
     ret z
+    IFNDEF NEXT_UART
     rrca
     rrca
     ld b, a
     ld a, (disk_bar_max_quarters)
     push bc
+    ENDIF
     call EsxDOS.usedDiskQuarters
+    IFNDEF NEXT_UART
     pop bc
+    ENDIF
     ret c
     ld c, a                     ; new occupied quarter-segments
     ld a, (disk_bar_quarters)
     cp c
     ret z                       ; no screen writes when the glyphs are unchanged
+    IFDEF NEXT_UART
+    ld a, c
+    ld (disk_bar_quarters), a
+    or a                        ; preserve the successful disk-query result
+    jp NEXT_BANNER_BAR_ADDR
+    ELSE
     cp #FF
     jr z, .all
     cp c
@@ -634,17 +844,18 @@ refreshDiskUsageBar:
     ld (disk_bar_quarters), a
     ld a, DISK_BAR_COL64
     add a, d
-    ld (Wifi.font64_col), a
+    ld (UI.font64_col), a
     ld a, c
     sub e
     ld c, a                     ; new state at the first changed box
     ld a, 2
-    ld (Wifi.font64_y), a
-    ld (Wifi.font64_y_offset), a
+    ld (UI.font64_y), a
+    ld (UI.font64_y_offset), a
     call drawDiskUsageBarSegments
     xor a
-    ld (Wifi.font64_y_offset), a
+    ld (UI.font64_y_offset), a
     ret
+    ENDIF
 
 ; Called after a complete non-final manifest while the client still waits for
 ; ACK/ER. Project this manifest onto cached free sectors; the comparatively
@@ -693,6 +904,10 @@ maybeQueryAndRefreshDiskUsageBar:
 drawDiskUsageBar:
     ld c, a
 drawDiskUsageBarSegments:
+    IFDEF NEXT_UART
+    ld a, (disk_bar_quarters)
+    jp NEXT_BANNER_BAR_ADDR
+    ELSE
 .segment:
     ld a, c
     sub 4
@@ -705,28 +920,19 @@ drawDiskUsageBarSegments:
     ld c, a
     ld a, DISK_GLYPH_FULL
 .draw:
-    call Wifi.putChar64
+    call UI.putChar64
     djnz .segment
     ret
 
-; A=row, C=attribute. Paint the title/badge gap (ULA cells 10-26).
-paintBannerMetaAttr:
-    call Display.attrRowBase
-    add a, BANNER_META_CELL
-    ld l, a
-    ld b, BANNER_META_CELLS
-    ld a, c
-.loop:
-    ld (hl), a
-    inc l
-    djnz .loop
-    ret
+    ENDIF
 
 ; disk_total contains 512-byte sectors. Keep the label within SD:999GB;
 ; capacities from 1000GB are compacted to 1TB.
 putDiskTotal:
+    ld hl, (EsxDOS.disk_total)
+    ld de, (EsxDOS.disk_total + 2)
     ld b, 21
-    call .shift
+    call Wifi.ShiftRightN_32
     ld bc, 1000
     or a
     sbc hl, bc
@@ -746,41 +952,32 @@ putDiskTotal:
     cp 10
     jr nc, .number
     ld a, DISK_FIELD_COL64 + 4  ; skip the transparent pad without clobbering HL
-    ld (Wifi.font64_col), a
+    ld (UI.font64_col), a
 .number:
     call putU16
     pop hl
-    jp Wifi.putStr64
-.shift:
-    ld hl, (EsxDOS.disk_total)
-    ld de, (EsxDOS.disk_total + 2)
-    jp Wifi.ShiftRightN_32
+    jp UI.putStr64
 
 ; A = BCD byte, always two digits.
+    IFDEF NEXT_UART
 putBcd2:
     push af
     highNibbleA
-    and 15
-    add a, '0'
-    call Wifi.putChar64
+    call putLowDigit
     pop af
+putLowDigit:
     and 15
-    add a, '0'
-    jp Wifi.putChar64
+    jp UI.putDigit64
 
+    ELSE
 ; A = BCD byte $89 -> "8.9" (esxDOS 0.8.9 packing).
 putBcdDotted:
     push af
-    highNibbleA
-    and 15
-    add a, '0'
-    call Wifi.putChar64
+    call putHighDigit
     ld a, '.'
-    call Wifi.putChar64
+    call UI.putChar64
     pop af
-    and 15
-    add a, '0'
-    jp Wifi.putChar64
+    jr putLowDigit
 
 ; HL = esxDOS BCD nibbles ($0890 -> " 0.8.9"); ignore revision nibble.
 maybePutEsxVersion:
@@ -789,20 +986,22 @@ maybePutEsxVersion:
     ret z
     push hl
     ld a, ' '
-    call Wifi.putChar64
+    call UI.putChar64
     pop hl
     ld a, h
     push hl
     call putBcdDotted
     ld a, '.'
-    call Wifi.putChar64
+    call UI.putChar64
     pop hl
     ld a, l
+putHighDigit:
     highNibbleA
+putLowDigit:
     and 15
-    add a, '0'
-    jp Wifi.putChar64
+    jp UI.putDigit64
 
+    ENDIF
 ; HL = 0..2048, no leading zeros.
 putU16:
     xor a
@@ -814,25 +1013,16 @@ putU16:
     ld bc, 10
     call .place
     ld a, l
-    add a, '0'
-    jp Wifi.putChar64
+    jp UI.putDigit64
 .place:
     call Wifi.Div16
-    ld a, l
     push de
-    or a
-    jr nz, .emit
     ld a, (put_started)
-    or a
-    jr z, .skip
-    xor a
-.emit:
-    push af
-    ld a, 1
-    ld (put_started), a
-    pop af
-    add a, '0'
-    call Wifi.putChar64
+    or l                        ; L = digit 0..9
+    jr z, .skip                 ; leading zero
+    ld (put_started), a         ; any nonzero value marks the first digit
+    ld a, l
+    call UI.putDigit64
 .skip:
     pop hl
     ret
@@ -840,12 +1030,14 @@ putU16:
 put_started: db 0
 disk_bar_quarters: db #FF
 disk_bar_max_quarters: db 0
+msg_platform_next:
+msg_platform_classic:
+    include "probe_version.inc"
     IFDEF NEXT_UART
-msg_platform_next: db "for Spectrum Next (NextZXOS", 0
+    db " (NextZXOS", 0
     ELSE
-msg_platform_classic: db "for divMMC (esxDOS", 0
+    db " (esxDOS", 0
     ENDIF
-msg_credit: db "M.I. MONGE GARCIA (2026)", 0
 msg_disk_prefix: db "SD:", 0
 msg_disk_virtual: db "SD:virtual", 0
 msg_unit_gb: db "GB", 0
@@ -855,4 +1047,92 @@ msg_unit_tb: db "TB", 0
 ; String follows the CALL inline (null-terminated)
 showInitMsg:
     pop hl                      ; HL = return address = start of string
-    jp Wifi.QueueShowTopStatusInline
+    push hl
+.scan:
+    ld a, (hl)
+    inc hl
+    and a
+    jr nz, .scan
+    ex (sp), hl                 ; resume after the NUL; HL = string
+    jp UI.QueueDrawTopStatus
+
+    IFDEF NEXT_UART
+; The restart code of the previous image entered here with "!" and its options.
+; That image's resident loader may not match this payload, so nothing of it is
+; used: install a staged loader, leave dot mode and start BRZXN again from main
+; RAM. M_EXECCMD is not allowed inside a dot command; RST #20 ends this one.
+M_EXECCMD = #8F
+RelaunchLoader:
+    inc hl
+    ld de, relaunch_code.options
+    ld b, 12
+.copy:
+    ld a, (hl)
+    ld (de), a
+    or a
+    jr z, .copy_done
+    inc hl
+    inc de
+    djnz .copy
+    xor a
+    ld (de), a
+.copy_done:
+    call EsxDOS.promoteLoader
+    ld a, (L2.PAGE_PARK)         ; return the previous image's driver page
+    ld (L2.page), a
+    call L2.Check
+    call nc, L2.Free
+    di
+    call Uart.capDisarm          ; NextZXOS gets the pulse interrupt mode back
+    im 1
+    nextreg #69, 0               ; the new loader saves this as the caller's video
+    nextreg #15, 0
+    nextreg #68, 0
+    nextreg #43, 0
+    nextreg #6B, 0
+    ld hl, relaunch_code
+    ld de, queue_buf
+    ld bc, relaunch_code.end - relaunch_code
+    ldir
+    ld sp, queue_buf
+    ld hl, queue_buf
+.leave:
+    rst #20                      ; NextZXOS: unpage dot memory, then jump to HL
+relaunch_code:                   ; runs at queue_buf
+    ld ix, queue_buf + .command - relaunch_code
+    rst #8 : db M_EXECCMD        ; returns only if BRZXN did not start or failed
+    nextreg #02, #01             ; soft reset: the NextZXOS menu, never a dead screen
+.command: db "BRZXN "
+.options: ds 13                  ; "-fast " or "-safe ", port digits, NUL
+.end:
+
+missingBannerLoader:
+    ld hl, msg_banner_loader_required
+    call Display.putStr
+waitKeyReturnToLoader:
+    ld de, 4000                  ; bounded release wait without relying on HALT/EI
+.release:
+    ld bc, #00FE
+    in a, (c)
+    cpl
+    and #1F
+    jr z, .wait
+    ld b, 0
+.delay:
+    djnz .delay
+    dec de
+    ld a, d
+    or e
+    jr nz, .release
+.wait:
+    ld bc, #00FE
+    in a, (c)
+    cpl
+    and #1F
+    jr z, .wait
+    call L2.Free
+    jp NEXTZXOS_RETURN_ADDR
+msg_banner_loader_required:
+    db "Reinstall /DOT/BRZXN and BRZXN.BIN.", 13
+    db "Press a key to return to NextZXOS.", 0
+    ENDIF

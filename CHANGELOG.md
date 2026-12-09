@@ -5,6 +5,164 @@ All notable BridgeZX changes are documented here. The format follows
 client, Spectrum server, and wire capability versions are explicit and may
 advance independently.
 
+## [1.3.0] - 2026-12-09
+
+**Round Trip** (1.3.0) lets a Classic ZX Spectrum and a Spectrum Next send
+files and whole folders back to the computer, with the same BridgeZX screen
+on the Spectrum and the same desktop window on the computer. Replace both
+Spectrum files when you update (see **Changed**). The base wire capability
+remains `q3`.
+
+### Added
+
+- **Send from the Spectrum.** `.brzx -send [HOST [PORT]] "PATH|MASK"` on
+  Classic and `.brzxn -send [HOST [PORT]] "PATH|MASK"` on Next send a file, a
+  folder with its subfolders, or the files that match a mask (`*`, `?` and
+  `**/`, ignoring ASCII case), up to 999 files at once. PORT defaults to
+  6144. The Spectrum announces the whole selection first, then shows the file
+  table, per-file and overall progress and a final summary. Empty, hidden,
+  system and dot folders are skipped. If the computer is not listening yet,
+  the Spectrum keeps trying for about a minute, then offers another round.
+- **Remembered computer address.** Each send saves its HOST [PORT]
+  (`/BIN/BRZX.CFG` on Classic, `/DOT/BRZXN.CFG` on Next), so later sends need
+  only the file or folder. `-send -to HOST [PORT]` saves the address without
+  sending. On a first send, Next asks for the computer and port.
+- **NextZXOS browser actions.** On NextZXOS 2.07 or later, open
+  `BRZXMENU.DOT` once: the browser gains **seNd to PC** for files and folders
+  and **Filter...** for a filename mask, with or without subfolders. Other
+  browser entries are kept and the original menu is backed up.
+- **Reception on the computer.** In the Qt window choose **Receive from
+  Spectrum**, then **Enable reception**; the indicator shows **STOPPED**,
+  **LISTENING** or **SPECTRUM CONNECTED**. Files go to Downloads/BridgeZX or a
+  remembered folder, **Open folder** shows them, and the window shows the
+  Spectrum command that saves this computer's address. The outgoing queue is
+  kept when you switch direction. `bridgezx listen` does the same from the
+  command line, writes to Downloads/BridgeZX by default and prints this
+  computer's addresses.
+- **Confirmed reception.** A CRC-16 check and a receipt from the computer
+  tell confirmed, rejected and uncertain files apart. The computer recreates
+  subfolders, refuses hidden, reserved or escaping paths, and replaces an
+  existing copy only after the new file's CRC passes (`Replaced`), so sending
+  again after a lost confirmation is safe. The per-file limit stays at 2 MiB.
+- **Long names on Classic.** With esxDOS 0.9.0 or later and long names
+  enabled (`LFN=1`), Classic keeps long names in both directions and shows
+  `LFN SUPPORTED` at startup. Names keep up to 65 characters per folder or
+  file and 126 per path; longer ones, and older esxDOS versions, use 8.3
+  aliases.
+- **Compressed transfers to Classic.** A file that compresses to half its
+  size or less travels compressed and is expanded on the Spectrum. The file
+  on the SD card, its name and its CRC are unchanged; other files are sent as
+  before.
+- BREAK returns Classic to BASIC while the server waits for files or a key,
+  as Next returns to NextZXOS. The BASIC program, variables, UDGs and colours
+  stay intact.
+- `-unsafe` lets `.brzx` and `.brzxn` write inside `/SYS` and `/TMP` for one
+  run.
+- **F1** opens **About BridgeZX** and its update controls.
+- README translations in French, German, Simplified Chinese, Japanese and
+  Polish; the Spanish README is rewritten to match.
+
+### Changed
+
+- **Update both Spectrum files.** The release ZIPs carry matching pairs:
+  `/BIN/BRZX` with `/BIN/BRZX.BIN` for Classic, and `/DOT/BRZXN` with
+  `/DOT/BRZXN.BIN` for Next. When upgrading from 1.2.x, copy both files to
+  the SD card: an older Classic receiver rejects the larger payload, and the
+  Next payload needs the loader from the same build. From then on, Qt
+  **Check Updates** and `bridgezx update` install the loader and the payload
+  together over the network, with no SD card access and no manual reset, and
+  check that the Spectrum is ready again. The previous loader is kept until
+  its replacement is in place.
+- **Classic `-send` runs inside `BRZX.BIN`** and borrows memory 32128-65280.
+  If a BASIC program, `CLEAR` or the stack uses that range, it stops with
+  `-send needs RAM 32128-65280 free` and changes nothing; an older payload
+  shows `Update BRZX.BIN for -send`. Classic returns to BASIC after a key
+  press, with the program intact.
+- **Shared UART driver.** Both models drive the ESP through
+  [UartZX](https://github.com/IgnacioMonge/UartZX) 1.0.0. Next requests the
+  next 2 KiB block while it writes the current one to the SD card and catches
+  the reply with the UART interrupt; a UART error fails only that file, and a
+  damaged stream is recovered by resetting the ESP. On a real Next a 2 MiB
+  file arrives in 33.5 s instead of 36.4 s.
+- **Faster sending from the Spectrum.** Next sends at 2 Mbaud; if the ESP
+  refuses the switch, it is reset once and that send stays at 115200 baud.
+  Both models send each file in a single pass, computing the CRC as the data
+  goes out. A real Next sent a 2 MiB file to the computer at about 96 KiB/s.
+  Classic sends with far fewer CPU cycles per block (not yet measured on
+  hardware).
+- **New Spectrum screens.** Classic shows the bridgezx wordmark, the BOWL
+  typeface and green progress bars while receiving (magenta while sending).
+  Next draws its banner with a tilemap and its transfer list in Layer 2, with
+  a shaded active row, a progress bar with its percentage, status icons and a
+  speed chart, in violet and magenta while sending. Classic indents nested
+  folders.
+- Speed and remaining time are calculated from the original file bytes, so
+  compressed transfers show real progress. Averages below 1 KiB/s show as
+  `<1`.
+- Faster CRC, decompression, mask matching and progress drawing on both
+  Spectrum models, and less compression work on the computer, with the same
+  wire protocol.
+- The README is redesigned, with animated captures of both directions.
+- For maintainers: server builds need the UartZX submodule
+  (`git submodule update --init vendor/UartZX`), and
+  `make -C server dev-payloads` builds payloads that allow `/SYS` and `/TMP`.
+  Release CI runs the client tests on Windows, macOS and Linux and the
+  binary tests on both Spectrum targets, and publishes only from
+  `IgnacioMonge/BridgeZX`.
+
+### Removed
+
+- The standalone Classic sender; sending is built into `BRZX.BIN`.
+- The "File transfers for Spectrum ZX / Next" tagline in the Qt window
+  header.
+
+### Fixed
+
+- Next no longer waits 3.6 seconds on every empty ESP pull with firmware
+  that answers it with a bare `OK`: a 410,112-byte file sent from macOS over
+  Wi-Fi fell from 300-365 s to under 8 s.
+- Next FAST reception is reliable again, and startup recovers from UART
+  errors after a soft reset.
+- Both models read ESP replies line by line and stop cleanly on malformed or
+  truncated data, instead of failing a good transfer or stalling.
+- BridgeZX receives files after NetChessZX DIRECT leaves the ESP in passive
+  mode.
+- Classic `-send` restarts the ESP once when it cannot configure it, for
+  example after a Spectrum reset while receiving (not yet confirmed on
+  hardware). Next `-send` resets a silent ESP before giving up.
+- BREAK: cancelling a Classic send just before its file header no longer
+  leaves an empty file on the computer; a cancelled `-send` closes the
+  connection at once; and BREAK also works when CAPS SHIFT goes down a moment
+  before SPACE.
+- The receive destination is checked before listening (`DIR ERR`), a
+  drive-qualified destination such as `D:/GAMES` is refused, folder names
+  starting with digits are kept, and a long Next path keeps its folder name
+  visible.
+- A rejected update image returns to the listening screen and shows as a
+  failed row; an image for the other Spectrum model is refused before
+  connecting, and Next keeps its `-fast` or `-safe` mode across an update.
+- A failed Classic `.brzx -send` returns an esxDOS error to BASIC. Both
+  models check the host and port before saving them.
+- Folder names with non-ASCII characters no longer stop a send. On Classic
+  with `LFN=1`, accented Latin-1 letters are sent as plain ASCII (`Ñandú.txt`
+  becomes `Nandu.txt`) and other characters as `_`. Two names that differ
+  only outside Latin-1, with the same length and extension, arrive under the
+  same name: the computer refuses the second and the folder send stops.
+- A second receiver on the same computer port is refused on Windows instead
+  of silently taking the transfer. Stopping or closing reception takes effect
+  at once, even while a file is arriving.
+- The packaged Windows client starts even when another program on `PATH`
+  provides its own ICU DLLs.
+- Automatic client updates are safer: they check the install folder first,
+  retry a locked Windows bundle longer, report where the previous client was
+  kept, refuse non-HTTPS redirects and check archive contents.
+- The desktop client recovers from unreadable preferences, no longer waits for
+  a slow network drive at startup, keeps the order shown in **On Spectrum**
+  when sending, queues files added during a probe and marks unfinished files
+  `Cancelled` after a cancelled send.
+- The `bridgezx` command line works on consoles that cannot show every
+  character.
+
 ## [1.2.0] - 2026-09-05
 
 **Blazing Star** makes Spectrum Next transfers much faster, adds stock KS2
@@ -630,8 +788,10 @@ explain the accepted result.
 - Initial public BridgeZX release with an esxDOS server, Windows client,
   CRC-16 verification, direct SD writes and visual transfer feedback.
 
+[1.3.0]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.1.1...v1.1.2
+[1.1.1]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.1...v1.1.1
 [1.1]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.0...v1.1
 [1.0]: https://github.com/IgnacioMonge/BridgeZX/compare/v0.5.3...v1.0
 [0.5.3]: https://github.com/IgnacioMonge/BridgeZX/releases/tag/v0.5.3

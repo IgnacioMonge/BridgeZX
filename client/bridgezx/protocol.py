@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence, Tuple
 
@@ -15,11 +16,18 @@ QUEUE_MANIFEST_SIZE_BYTES = 6
 MAX_BRXQ_NAME_LEN = C.MAX_REL_PATH_LEN
 QUEUE_MANIFEST_FIXED_BYTES = 40
 QUEUE_MANIFEST_ENTRY_FIXED_BYTES = 1 + QUEUE_MANIFEST_SIZE_BYTES + 1
-_QUEUE_MANIFEST_FIXED_BYTES = QUEUE_MANIFEST_FIXED_BYTES
-_QUEUE_MANIFEST_ENTRY_FIXED_BYTES = QUEUE_MANIFEST_ENTRY_FIXED_BYTES
 _UINT32_MAX = 0xFFFFFFFF
 _UINT64_MAX = 0xFFFFFFFFFFFFFFFF
 _UINT16_MAX = 0xFFFF
+COMPRESSED_SIZE_FLAG = 1 << 31
+LAIN_HEADER = struct.Struct("<4sIH2sBBB")
+LAIN_HEADER_SIZE = LAIN_HEADER.size
+
+
+def compressed_file_header(header: bytes) -> bytes:
+    """Set z1's size flag on a locally constructed file header; preserve CRC."""
+    size = int.from_bytes(header[4:8], 'little') | COMPRESSED_SIZE_FLAG
+    return header[:4] + size.to_bytes(4, 'little') + header[8:]
 
 
 def lain_handshake_packet() -> bytes:
@@ -34,18 +42,82 @@ def lain_data_header(
     name: str,
 ) -> bytes:
     name_b = _encode_lain_name(name)
-    nlen = len(name_b)
-    hdr = bytearray(15 + nlen)
-    hdr[0:4] = b"LAIN"
-    struct.pack_into("<I", hdr, 4, payload_length & 0xFFFFFFFF)
-    struct.pack_into("<H", hdr, 8, payload_crc & 0xFFFF)
-    hdr[10:12] = b"FN"
-    hdr[12] = index & 0xFF
-    hdr[13] = total & 0xFF
-    hdr[14] = nlen
-    if nlen:
-        hdr[15 : 15 + nlen] = name_b
-    return bytes(hdr)
+    return LAIN_HEADER.pack(
+        b"LAIN", payload_length & 0xFFFFFFFF,
+        payload_crc & 0xFFFF, b"FN", index & 0xFF, total & 0xFF, len(name_b),
+    ) + name_b
+
+
+def parse_received_file_header(header: bytes) -> tuple[int, int | None, int]:
+    """Parse the fixed LAIN v2 prefix for a single uncompressed file."""
+    size, crc, index, total, name_len = parse_received_envelope(header)
+    if index != 1 or total != 1:
+        raise ValueError("Receiver accepts one file per connection")
+    return size, crc, name_len
+
+
+def parse_received_envelope(header: bytes) -> tuple[int, int | None, int, int, int]:
+    """Validate a reverse LAIN envelope before reading its bounded body/name.
+
+    A file marked ``FT`` was sent in one pass: its CRC follows its data and
+    is None here. Manifests and older senders' files (``FN``) carry it.
+    """
+    if len(header) != LAIN_HEADER_SIZE:
+        raise ValueError("LAIN header has the wrong size")
+    magic, size, crc, marker, index, total, name_len = LAIN_HEADER.unpack(header)
+    if magic != b"LAIN" or marker not in (b"FN", b"FT") or (index == 0 and marker != b"FN"):
+        raise ValueError("Invalid LAIN file header")
+    if not 1 <= total <= C.MAX_BATCH_FILES or not 0 <= index <= total:
+        raise ValueError("Invalid LAIN file index/count")
+    if not 1 <= name_len <= C.MAX_REL_PATH_LEN:
+        raise ValueError("LAIN name length must be 1..127 bytes")
+    if size > C.MAX_SINGLE_FILE_BYTES:
+        raise ValueError("File exceeds the 2 MiB limit")
+    if index == 0 and not QUEUE_MANIFEST_FIXED_BYTES <= size <= C.QUEUE_BUF_BYTES:
+        raise ValueError("Manifest exceeds its 40..4096 byte bounds")
+    return size, crc if marker == b"FN" else None, index, total, name_len
+
+
+def decode_received_name(data: bytes, expected_len: int) -> str:
+    """Decode an exact printable-ASCII LAIN name."""
+    if len(data) != expected_len:
+        raise ValueError("LAIN name is truncated")
+    if any(byte < 0x20 or byte > 0x7E for byte in data):
+        raise ValueError("LAIN name must be printable ASCII")
+    return data.decode("ascii")
+
+
+# A ZX->PC manifest names its sender in op_id; 1 (older builds) names none.
+RECEIVED_SENDERS = {2: "classic", 3: "next"}
+
+
+@dataclass(frozen=True)
+class ReceivedManifest:
+    op_id: int
+    global_files: int
+    offset: int
+    ordinal: int
+    total_manifests: int
+    global_bytes: int
+    global_dirs: int
+    local_bytes: int
+    entries: tuple[tuple[str, str], ...]
+
+
+def parse_received_manifest(body: bytes) -> ReceivedManifest:
+    """Decode validated BRXQ v3 fields; size strings remain display-only."""
+    validate_queue_manifest_payload(body)
+    metadata = struct.unpack_from("<QHHHHIH", body, 18)
+    entries = []
+    cursor = QUEUE_MANIFEST_FIXED_BYTES
+    for _ in range(body[5]):
+        size_text = body[cursor + 1:cursor + 7].decode("ascii").strip()
+        length = body[cursor + 7]
+        cursor += QUEUE_MANIFEST_ENTRY_FIXED_BYTES
+        leaf = body[cursor:cursor + length].decode("ascii")
+        cursor += length
+        entries.append((leaf, size_text))
+    return ReceivedManifest(*metadata, int.from_bytes(body[6:10], "little"), tuple(entries))
 
 
 def build_cancel_frame(op_id: int) -> bytes:
@@ -137,8 +209,8 @@ def queue_manifest_payload_size(paths: Sequence[str | Path]) -> int:
     if len(paths) > C.MAX_BATCH_FILES:
         raise ValueError(f"Manifest requires 1..{C.MAX_BATCH_FILES} files")
     encoded_names = [encode_brxq_name(_spectrum_entry_name(path)) for path in paths]
-    return _QUEUE_MANIFEST_FIXED_BYTES + sum(
-        _QUEUE_MANIFEST_ENTRY_FIXED_BYTES + len(name) for name in encoded_names
+    return QUEUE_MANIFEST_FIXED_BYTES + sum(
+        QUEUE_MANIFEST_ENTRY_FIXED_BYTES + len(name) for name in encoded_names
     )
 
 
@@ -217,8 +289,8 @@ def build_queue_manifest_payload(
         global_unique_dirs = count_remote_directories(entry_names)
     if not isinstance(global_unique_dirs, int) or not 0 <= global_unique_dirs <= _UINT16_MAX:
         raise ValueError("Manifest global directory count must be a u16 value")
-    manifest_size = _QUEUE_MANIFEST_FIXED_BYTES + sum(
-        _QUEUE_MANIFEST_ENTRY_FIXED_BYTES + len(name) for name in encoded_names
+    manifest_size = QUEUE_MANIFEST_FIXED_BYTES + sum(
+        QUEUE_MANIFEST_ENTRY_FIXED_BYTES + len(name) for name in encoded_names
     )
     if manifest_size > C.QUEUE_BUF_BYTES:
         raise ValueError(
@@ -267,7 +339,7 @@ def validate_queue_manifest_payload(
     expected_total_manifests: int | None = None,
 ) -> None:
     """Validate a complete BRXQ v3 body before CRC or network activity."""
-    if not isinstance(payload, bytes) or len(payload) < _QUEUE_MANIFEST_FIXED_BYTES:
+    if not isinstance(payload, bytes) or len(payload) < QUEUE_MANIFEST_FIXED_BYTES:
         raise ValueError("Manifest body is shorter than its 40-byte header")
     if payload[:4] != b"BRXQ" or payload[4] != QUEUE_MANIFEST_VERSION:
         raise ValueError("Manifest body is not BRXQ v3")
@@ -306,14 +378,14 @@ def validate_queue_manifest_payload(
         raise ValueError("Intermediate manifest leaves no global files pending")
     if display != format_fixed_ascii(format_spectrum_size(global_bytes), 8).encode("ascii"):
         raise ValueError("Manifest global size display is invalid")
-    cursor = _QUEUE_MANIFEST_FIXED_BYTES
+    cursor = QUEUE_MANIFEST_FIXED_BYTES
     for expected_index in range(1, local_files + 1):
-        if cursor + _QUEUE_MANIFEST_ENTRY_FIXED_BYTES > len(payload):
+        if cursor + QUEUE_MANIFEST_ENTRY_FIXED_BYTES > len(payload):
             raise ValueError("Manifest entry is truncated")
         index = payload[cursor]
         size_text = payload[cursor + 1 : cursor + 1 + QUEUE_MANIFEST_SIZE_BYTES]
         name_len = payload[cursor + 1 + QUEUE_MANIFEST_SIZE_BYTES]
-        cursor += _QUEUE_MANIFEST_ENTRY_FIXED_BYTES
+        cursor += QUEUE_MANIFEST_ENTRY_FIXED_BYTES
         if index != expected_index:
             raise ValueError("Manifest entry indices are not contiguous")
         if not 1 <= name_len <= MAX_BRXQ_NAME_LEN:

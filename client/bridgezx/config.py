@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List
 
 
+_LOG = logging.getLogger(__name__)
+
+
 def _default_config() -> Dict[str, Any]:
-    return {"ip_history": [], "last_ip": "", "last_browse_dir": ""}
+    return {
+        "ip_history": [],
+        "last_ip": "",
+        "last_browse_dir": "",
+        "last_receive_dir": "",
+    }
 
 
 def config_dir() -> Path:
@@ -19,9 +28,7 @@ def config_dir() -> Path:
         base = Path(xdg)
     else:
         base = Path.home() / ".config"
-    d = base / "bridgezx"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    return base / "bridgezx"
 
 
 def config_path() -> Path:
@@ -29,24 +36,28 @@ def config_path() -> Path:
 
 
 def load_config() -> Dict[str, Any]:
-    path = config_path()
-    if not path.is_file():
-        return _default_config()
     try:
+        path = config_path()
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return _default_config()
-        data.setdefault("ip_history", [])
-        data.setdefault("last_ip", "")
-        data.setdefault("last_browse_dir", "")
-        return data
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         return _default_config()
+    except (OSError, UnicodeError, json.JSONDecodeError, RuntimeError) as exc:
+        _LOG.warning("Cannot read BridgeZX preferences: %s", exc)
+        return _default_config()
+    if not isinstance(data, dict):
+        return _default_config()
+    for key, default in _default_config().items():
+        if not isinstance(data.get(key), type(default)):
+            data[key] = default
+    if not all(isinstance(ip, str) for ip in data["ip_history"]):
+        data["ip_history"] = []
+    return data
 
 
 def save_config(data: Dict[str, Any]) -> None:
     path = config_path()
-    payload = json.dumps(data, indent=2) + chr(10)
+    payload = json.dumps(data, indent=2) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -65,6 +76,13 @@ def save_config(data: Dict[str, Any]) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _save_preferences(data: Dict[str, Any]) -> None:
+    try:
+        save_config(data)
+    except (OSError, RuntimeError) as exc:
+        _LOG.warning("Cannot save BridgeZX preferences: %s", exc)
+
+
 def remember_ip(ip: str, max_history: int = 5) -> None:
     ip = ip.strip()
     if not ip:
@@ -76,14 +94,32 @@ def remember_ip(ip: str, max_history: int = 5) -> None:
     hist.insert(0, ip)
     cfg["ip_history"] = hist[:max_history]
     cfg["last_ip"] = ip
-    save_config(cfg)
+    _save_preferences(cfg)
+
+
+def _remember_dir(key: str, path: str | Path) -> None:
+    if isinstance(path, str):
+        if not path.strip():
+            return
+    elif not str(path).strip():
+        return
+    try:
+        directory = str(Path(path).expanduser())
+    except RuntimeError as exc:
+        _LOG.warning("Cannot resolve BridgeZX directory %r: %s", path, exc)
+        return
+    if not directory:
+        return
+    cfg = load_config()
+    cfg[key] = directory
+    _save_preferences(cfg)
 
 
 def remember_browse_dir(path: str | Path) -> None:
     """Persist the last directory used by either Qt add dialog."""
-    directory = str(Path(path).expanduser())
-    if not directory:
-        return
-    cfg = load_config()
-    cfg["last_browse_dir"] = directory
-    save_config(cfg)
+    _remember_dir("last_browse_dir", path)
+
+
+def remember_receive_dir(path: str | Path) -> None:
+    """Persist the destination used for files received from the ZX."""
+    _remember_dir("last_receive_dir", path)

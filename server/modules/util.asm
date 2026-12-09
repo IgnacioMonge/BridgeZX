@@ -10,10 +10,8 @@ Div16:
 .div_loop:
     add hl, hl
     ex de, hl
+    ; At most 15 dividend bits precede this step, so the shifted remainder fits.
     adc hl, hl
-    jr c, .div_overflow
-
-    or a
     sbc hl, bc
     jr nc, .div_sub_ok
 
@@ -21,11 +19,6 @@ Div16:
     ex de, hl
     jr .div_next
 
-.div_overflow:
-    ; The true remainder has a 17th bit, so subtraction always succeeds.
-    ; Clear ADC's carry before the 16-bit modulo subtraction.
-    or a
-    sbc hl, bc
 .div_sub_ok:
     ex de, hl
     inc l
@@ -60,16 +53,18 @@ ShiftRightOnce32:
 ; ACUMULADOR DE BYTES DE SESIÓN (32 bits)
 ; =============================================================================
 AddSessionBytes:
-    ; Suma HL:DE a session_bytes (32 bits)
-    ld bc, (session_bytes_lo)
-    add hl, bc
-    ld (session_bytes_lo), hl
-    ex de, hl
-    ld bc, (session_bytes_hi)
-    adc hl, bc
-    ld (session_bytes_hi), hl
+    ; Add the logical file size to session progress.
+    ld de, total_size_lo
+    ld hl, session_bytes_lo
+    call .add_u32
+    IFNDEF NEXT_UART
+    ; done is physical payload bytes on Classic: raw size or z1/z2 frames.
+    ld de, done_lo
+    ld hl, operation_state_wire_bytes
+    call .add_u32
+    ENDIF
 ; Add the current file's 24-bit elapsed ticks to the session time in seconds.
-; Div32By8 returns the 32-bit quotient in DEHL and the tick remainder in A.
+; UI.Div32By8 returns the 32-bit quotient in DEHL and the tick remainder in A.
     call ReadXferElapsedTicks24
     ld e, a
     ld d, 0
@@ -79,7 +74,7 @@ AddSessionBytes:
     ELSE
     ld c, 50
     ENDIF
-    call Div32By8
+    call UI.Div32By8
     push af
     ld bc, (session_elapsed_sec)
     add hl, bc
@@ -93,29 +88,36 @@ AddSessionBytes:
     ld a, (session_elapsed_ticks)
     add a, e
     IFDEF NEXT_UART
-    ld c, a
-    ld a, (stats_tick_hz)
-    ld b, a
-    ld a, c
-    cp b
-    jr c, .store_ticks
-    sub b
+    ld hl, stats_tick_hz        ; HL/BC are not results: both exits reload or scratch them
+    cp (hl)
+    jr c, .ticks_ready
+    sub (hl)
     ELSE
     cp 50
-    jr c, .store_ticks
+    jr c, .ticks_ready
     sub 50
     ENDIF
+.ticks_ready:
     ld (session_elapsed_ticks), a
-    ld hl, (session_elapsed_sec)
+    ret c
+    ld hl, session_elapsed_sec
+    ld b, 4
+.inc_second:
+    inc (hl)
+    ret nz
     inc hl
-    ld (session_elapsed_sec), hl
-    ld a, h : or l : ret nz
-    ld hl, (session_elapsed_sec_hi)
-    inc hl
-    ld (session_elapsed_sec_hi), hl
+    djnz .inc_second
     ret
-.store_ticks:
-    ld (session_elapsed_ticks), a
+.add_u32:
+    ld b, 4
+    or a
+.add_byte:
+    ld a, (de)
+    adc a, (hl)
+    ld (hl), a
+    inc de
+    inc hl
+    djnz .add_byte
     ret
 
 session_bytes_lo: dw 0
@@ -135,7 +137,7 @@ BeepSuccess:
     ld hl, #0020
 .pause1:
     dec hl : ld a, h : or l : jr nz, .pause1
-    ld hl, #0040 : ld de, #0010 : jr BeepTone
+    ld hl, #0040 : ld de, #0010
 
 BeepTone:
     push bc : di

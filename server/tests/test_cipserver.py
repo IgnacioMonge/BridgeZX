@@ -23,7 +23,8 @@ def parse_cipserver(response: bytes, expected_port: bytes = b"6144") -> bytes | 
         raise ValueError("invalid configured port")
     start = response.find(STATUS_PREFIX)
     if start < 0:
-        if b"ERROR" in response or b"FAIL" in response:
+        if any(line.removesuffix(b"\r") in (b"ERROR", b"FAIL")
+               for line in response.split(b"\n")[:-1]):
             return None
         raise ValueError("missing exact listener status")
     start += len(STATUS_PREFIX)
@@ -62,6 +63,8 @@ class TestCipserverParser(unittest.TestCase):
 
     def test_rejects_timeout_mode_port_and_prefix_mismatch(self):
         responses = (
+            b"ERROR", b"FAIL\r", b"ERRORjunk\r\n", b"noiseFAIL\r\n",
+            b"SEND FAIL\r\n",
             b"+CIPSERVER:1,6144\r\nERROR\r\n",
             b"+CIPSERVER:1,6144\r\n",
             b"OK\r\n",

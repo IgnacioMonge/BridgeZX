@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+import tempfile
+from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 from . import __version__
@@ -11,19 +13,23 @@ from . import constants as C
 from .config import load_config, remember_ip
 from .transfer import (
     ProbeStatus,
+    TransferResult,
     default_progress_printer,
     finish_progress_line,
+    listen_for_files,
     probe,
     send_queue,
+    send_server_update,
     validate_ip,
-    validate_server_payload,
+    validate_port,
 )
+from .transport import local_ipv4_addresses
 
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="bridgezx",
-        description="BridgeZX CLI — send files to ZX Spectrum via LAIN v2 (WiFi/ESP).",
+        description="BridgeZX CLI -- send and receive ZX Spectrum files via WiFi/ESP.",
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument(
@@ -34,7 +40,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     sub = p.add_subparsers(
-        dest="cmd", required=True, metavar="{probe,send,update,history,gui}"
+        dest="cmd", required=True, metavar="{probe,send,listen,update,history,gui}"
     )
 
     sp = sub.add_parser("probe", help="Check if BridgeZX server is Ready")
@@ -67,6 +73,26 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Less progress output",
     )
+    sl = sub.add_parser("listen", help="Receive files from a ZX Spectrum")
+    sl.add_argument(
+        "--out",
+        default=None,
+        metavar="DIR",
+        help="Destination directory, created if missing (default: ~/Downloads/BridgeZX)",
+    )
+    sl.add_argument(
+        "--bind",
+        default="0.0.0.0",
+        metavar="HOST",
+        help="Listen address (default: all IPv4 interfaces)",
+    )
+    sl.add_argument(
+        "--port",
+        type=int,
+        default=argparse.SUPPRESS,
+        help=f"LAIN TCP port (default {C.LAIN_PORT})",
+    )
+    sl.add_argument("--once", action="store_true", help="Stop after one connection")
     su = sub.add_parser("update", help="Update server payload")
     su.add_argument("ip", nargs="?", default=None, help="Spectrum IP")
     su.add_argument(
@@ -86,6 +112,19 @@ def _build_parser() -> argparse.ArgumentParser:
             "Payload target (default: classic); selects the default image "
             "path when IMAGE is omitted"
         ),
+    )
+    su.add_argument(
+        "--loader",
+        default=None,
+        help=(
+            "Loader to install with the payload (default with the default "
+            "IMAGE: the loader built beside it)"
+        ),
+    )
+    su.add_argument(
+        "--payload-only",
+        action="store_true",
+        help="Do not send the loader",
     )
     sub.add_parser("history", help="Show recent IPs")
     sub.add_parser("gui", help="Open multiplatform desktop UI (macOS/Windows/Linux)")
@@ -149,6 +188,29 @@ def cmd_probe(ip: Optional[str], port: int) -> int:
     return 1
 
 
+class _ProgressPrinter:
+    """Track inline TTY progress lines and suppress duplicate final summaries."""
+
+    def __init__(self, *, quiet: bool = False) -> None:
+        self.quiet = quiet
+        self.active = False
+        self.printed: set[str] = set()
+
+    def end(self) -> None:
+        if self.active:
+            finish_progress_line()
+            self.active = False
+
+    def __call__(self, message: str) -> None:
+        if self.quiet:
+            return
+        if not message.startswith("["):
+            self.end()
+            self.printed.add(message)
+        default_progress_printer(message)
+        self.active = message.startswith("[")
+
+
 def cmd_send(
     ip: str,
     paths: List[str],
@@ -159,7 +221,8 @@ def cmd_send(
     target: str | None = None,
     expected_target: str | None = None,
 ) -> int:
-    progress = None if quiet else default_progress_printer
+    tracker = _ProgressPrinter(quiet=quiet)
+    progress = None if quiet else tracker
     try:
         result = send_queue(
             ip,
@@ -171,22 +234,34 @@ def cmd_send(
             expected_target=expected_target,
         )
     except InterruptedError as exc:
-        if not quiet:
-            finish_progress_line()
+        tracker.end()
         print(str(exc) or "Transfer cancelled", file=sys.stderr)
         return 130
     except KeyboardInterrupt as exc:
-        if not quiet:
-            finish_progress_line()
+        tracker.end()
         if str(exc):
             print(f"uncertain: {exc}", file=sys.stderr)
         else:
             print("interrupted: transfer cancelled", file=sys.stderr)
         return 130
+    return _send_result(ip, result, quiet, progress=tracker)
+
+
+def _send_result(
+    ip: str,
+    result: TransferResult,
+    quiet: bool,
+    *,
+    progress: _ProgressPrinter | None = None,
+) -> int:
     if not quiet:
-        finish_progress_line()
+        if progress is not None:
+            progress.end()
+        else:
+            finish_progress_line()
     if result.ok:
-        print(result.message)
+        if progress is None or result.message not in progress.printed:
+            print(result.message)
         remember_ip(ip)
         return 0
     if result.outcome_unknown:
@@ -194,6 +269,79 @@ def cmd_send(
         return 1
     print(f"error: {result.message}", file=sys.stderr)
     return 1
+
+
+def cmd_listen(output_dir: str | None, bind: str, port: int, once: bool) -> int:
+    if not validate_port(port):
+        print("error: invalid TCP port", file=sys.stderr)
+        return 2
+    destination = Path(output_dir).expanduser() if output_dir else Path.home() / "Downloads" / "BridgeZX"
+    try:
+        destination.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"error: cannot create {destination}: {exc}", file=sys.stderr)
+        return 2
+    output_dir = str(destination)
+
+    tracker = _ProgressPrinter()
+
+    def ready(host: str, actual_port: int) -> None:
+        default_progress_printer(
+            f"Listening on {host}:{actual_port} -> {Path(output_dir).resolve()}"
+        )
+        default_progress_printer("Ctrl-C stops the listener. Verified files replace existing copies.")
+        addresses = (
+            local_ipv4_addresses(str(load_config().get("last_ip") or ""))
+            if host in {"0.0.0.0", "::", ""} else [host]
+        )
+        if addresses:
+            default_progress_printer(
+                "This computer: " + ", ".join(f"{address}:{actual_port}" for address in addresses)
+            )
+        else:
+            default_progress_printer(
+                "Could not determine this computer's LAN IP; use it on the ZX "
+                "(not the ESP IP or 0.0.0.0):"
+            )
+        example = addresses[0] if addresses else "<HOST-IP>"
+        default_progress_printer(f'  Classic: .brzx -send {example} {actual_port} "FILE.TAP"')
+        default_progress_printer(f'  Next:    .brzxn -send {example} {actual_port} "File name.tap"')
+        default_progress_printer(f"  Save this computer: .brzx -send -to {example} {actual_port} "
+                                 f"(Next: .brzxn -send -to {example} {actual_port})")
+        default_progress_printer('  With the saved host: -send "*.tap" here, -send "**/*.tap" including subfolders.')
+        default_progress_printer("Waiting for ZX...")
+
+    def report(result) -> None:
+        tracker.end()
+        if result.ok:
+            print(result.message, flush=True)
+        elif result.outcome_unknown:
+            print(f"uncertain: {result.message}", file=sys.stderr)
+        else:
+            print(f"error: {result.message}", file=sys.stderr)
+        if not once:
+            default_progress_printer("Waiting for ZX...")
+
+    try:
+        result = listen_for_files(
+            output_dir,
+            bind=bind,
+            port=port,
+            once=once,
+            on_result=report,
+            on_ready=ready,
+            progress=tracker,
+        )
+    except KeyboardInterrupt as exc:
+        tracker.end()
+        message = f"uncertain: {exc}" if str(exc) else "interrupted: listener stopped"
+        print(message, file=sys.stderr)
+        return 130
+    except (OSError, ValueError) as exc:
+        tracker.end()
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0 if result is None or result.ok else 1
 
 
 def cmd_gui() -> int:
@@ -223,14 +371,31 @@ def cmd_history() -> int:
 
 
 
-def cmd_update(
-    ip: Optional[str], image: Optional[str], port: int, *, target: str = "classic"
-) -> int:
-    """Send server payload as LAIN name BRZX (triggers Spectrum autoupdate)."""
-    from pathlib import Path
-    import tempfile
-    import shutil
+def _snapshot_update_file(source: str, dest: Path, limit: int) -> None:
+    path = Path(source).expanduser()
+    if not path.is_file():
+        raise ValueError(f"Update file not found: {path}")
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{path.name} exceeds {limit} bytes")
+    dest.write_bytes(data)
 
+
+def cmd_update(
+    ip: Optional[str],
+    image: Optional[str],
+    port: int,
+    *,
+    target: str = "classic",
+    loader: Optional[str] = None,
+    payload_only: bool = False,
+) -> int:
+    """Install the loader and payload pair; the server restarts by itself.
+
+    The loader goes first as a staged file, then the payload as LAIN name BRZX
+    (the Spectrum autoupdate). An explicit IMAGE alone updates only the payload.
+    """
     if not ip:
         ip = _ip_from_history()
     default_images = {
@@ -241,56 +406,52 @@ def cmd_update(
         print(f"error: unsupported target: {target}", file=sys.stderr)
         return 2
     if image is None:
-        image = str(Path(__file__).resolve().parents[2] / default_images[target])
-    src = Path(image).expanduser().resolve()
-    if not src.is_file():
-        print(f"error: image not found: {src}", file=sys.stderr)
-        return 2
+        default = Path(__file__).resolve().parents[2] / default_images[target]
+        image = str(default)
+        if loader is None and not payload_only:
+            loader = str(default.with_suffix(""))
+    if payload_only:
+        loader = None
+    tracker = _ProgressPrinter()
     try:
-        validate_server_payload(src)
+        # Keep a snapshot of both local files throughout the two transfers.
+        with tempfile.TemporaryDirectory(prefix="bridgezx-upd-") as directory:
+            payload = Path(directory) / "BRZX"
+            _snapshot_update_file(
+                image, payload, max(C.BRZX_PAYLOAD_MAX_BYTES, C.BRZXN_PAYLOAD_MAX_BYTES)
+            )
+            staged = None
+            if loader is not None:
+                staged = Path(directory) / "loader"
+                _snapshot_update_file(loader, staged, C.MAX_SINGLE_FILE_BYTES)
+            result = send_server_update(
+                ip,
+                payload,
+                loader=staged,
+                target=target,
+                port=port,
+                progress=tracker,
+                sender=send_queue,
+            )
+    except (InterruptedError, KeyboardInterrupt) as exc:
+        tracker.end()
+        print(str(exc) or "Update interrupted", file=sys.stderr)
+        return 130
     except (OSError, ValueError) as exc:
+        tracker.end()
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    expected_signature = {"classic": b"BRX1", "next": b"BRN1"}[target]
-    try:
-        with src.open("rb") as stream:
-            signature = stream.read(7)[3:7]
-    except OSError as exc:
-        print(f"error: cannot read image: {exc}", file=sys.stderr)
-        return 2
-    # ``validate_server_payload`` owns general image validation.  Only a
-    # recognized BridgeZX signature needs the target-specific mismatch check;
-    # this keeps callers that provide a custom validator compatible.
-    if signature in {b"BRX1", b"BRN1"} and signature != expected_signature:
-        print(
-            f"error: {src.name} is a {signature.decode('ascii', 'replace')} image; "
-            f"--target {target} requires {expected_signature.decode('ascii')}",
-            file=sys.stderr,
-        )
-        return 2
-    # Copy to temp named BRZX so the reserved server autoupdate name matches.
-    tmpdir = Path(tempfile.mkdtemp(prefix="bridgezx-upd-"))
-    dest = tmpdir / "BRZX"
-    try:
-        shutil.copy2(src, dest)
-        print(f"Autoupdate: {src.name} ({src.stat().st_size} bytes) -> {ip} as BRZX")
-        return cmd_send(
-            ip,
-            [str(dest)],
-            port,
-            quiet=False,
-            target=target,
-            expected_target=target,
-        )
-    finally:
-        try:
-            dest.unlink(missing_ok=True)
-            tmpdir.rmdir()
-        except OSError:
-            pass
+    return _send_result(ip, result, quiet=False, progress=tracker)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
     parser = _build_parser()
     args = parser.parse_args(argv)
 
@@ -306,7 +467,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             getattr(args, "image", None),
             args.port,
             target=args.target,
+            loader=args.loader,
+            payload_only=args.payload_only,
         )
+
+    if args.cmd == "listen":
+        return cmd_listen(args.out, args.bind, args.port, args.once)
 
     if args.cmd == "probe":
         return cmd_probe(args.ip, args.port)

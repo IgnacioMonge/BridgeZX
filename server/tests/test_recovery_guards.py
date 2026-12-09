@@ -33,7 +33,7 @@ def constant_value(text: str, name: str) -> int:
 
 
 class TestRecoveryGuards(unittest.TestCase):
-    def test_next_break_exit_preserves_dot_command_return_contract(self) -> None:
+    def test_next_break_exit_leaves_dot_mode_for_nextzxos_menu(self) -> None:
         layout = source("payload_layout.inc")
         loader = source("brzx_loader.asm")
         net = source("modules/net.asm")
@@ -54,6 +54,9 @@ class TestRecoveryGuards(unittest.TestCase):
         ):
             self.assertIn(f"ld ({state}),", loader)
         self.assertIn("ld ix, (nextzxos_ix)\n    ld iy, (nextzxos_iy)", loader)
+        exit_loader = section("brzx_loader.asm", "nextzxos_return:", "start:")
+        self.assertIn("ld hl, 0\n    ei\n    rst #20", exit_loader)
+        self.assertNotRegex(exit_loader, r"(?m)^\s*(?:ret|rst\s+(?:0|#0))\s*(?:;.*)?$")
         self.assertIn("ld a, (23693)\n    ld (nextzxos_attr_p), a", loader)
         self.assertIn("ld a, (23695)\n    ld (nextzxos_attr_t), a", loader)
         self.assertIn("ld a, (23624)\n    ld (nextzxos_bordcr), a", loader)
@@ -75,11 +78,11 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("jp Wifi_UserCancel", cancel)
         user_cancel = section("modules/net.asm", "Wifi_UserCancel:", "Wifi_ManifestIdleAbort:")
         self.assertLess(
-            user_cancel.index("call flushUartQuick"),
+            user_cancel.index("call Wifi_FlushSilence"),
             user_cancel.index("call sendCancel"),
         )
         self.assertIn("call sendCancel", user_cancel)
-        self.assertIn("call checkOkErr", user_cancel)
+        self.assertIn("call checkSendOkErr", user_cancel)
         self.assertIn("call WaitUpdateClientClose", user_cancel)
         replies = section("modules/net.asm", "sendAck:", "probe_cipsend:")
         self.assertIn('cancel_payload: db "CA", 13, 10, 0', replies)
@@ -90,6 +93,7 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertNotIn("(23693)", exit_path)
         self.assertNotIn("(23624)", exit_path)
         self.assertIn("jp NEXTZXOS_RETURN_ADDR", exit_path)
+        self.assertIn('msg_status_exit: db "Returning to NextZXOS...", 0', net)
         self.assertNotIn("BREAK:", ui)
 
     def test_peer_close_is_cancelled_but_transport_failures_stay_aborted(self) -> None:
@@ -112,7 +116,7 @@ class TestRecoveryGuards(unittest.TestCase):
             "CheckDiscardLease:", 1
         )[0]
         self.assertIn("cp 4\n    jp z, DropUnrelatedSocket", timeout)
-        self.assertIn("jr generic_abort", timeout)
+        self.assertIn("jp generic_abort", timeout)
 
     def test_next_install_paths_use_dot_and_classic_stays_in_bin(self) -> None:
         loader = source("brzx_loader.asm")
@@ -152,12 +156,12 @@ class TestRecoveryGuards(unittest.TestCase):
     def test_assembler_owns_memory_layout_bounds(self) -> None:
         dot = source("dot.asm")
         for assertion in (
-            "ASSERT PAYLOAD_ADDR + PAYLOAD_MAX + CODE_RX_MIN_GAP <= buffer",
+            "ASSERT PAYLOAD_ADDR + PAYLOAD_MAX + CODE_RX_MIN_GAP <= send_tx_buffer",
             "ASSERT $ <= PAYLOAD_ADDR + PAYLOAD_MAX",
             "ASSERT $ + CODE_RX_MIN_GAP <= buffer",
             "ASSERT buffer + MAX_CHUNK <= Wifi.crc16_table",
-            "ASSERT Wifi.crc16_table + Wifi.CRC16_TABLE_SIZE <= Wifi.file_line",
-            "ASSERT Wifi.file_line + Wifi.QUEUE_MAX_FILES + 1 <= queue_buf",
+            "ASSERT Wifi.crc16_table + Wifi.CRC16_TABLE_SIZE <= UI.file_line",
+            "ASSERT UI.file_line + UI.QUEUE_MAX_FILES + 1 <= queue_buf",
             "ASSERT queue_buf + QUEUE_BUF_SIZE + STACK_MIN_GAP <= stack_top",
             "ASSERT stack_top < #FC00",
         ):
@@ -186,7 +190,7 @@ class TestRecoveryGuards(unittest.TestCase):
         ordered = (
             "call EsxDOS.installUpdate",
             "call sendAck",
-            "call checkOkErr",
+            "call checkSendOkErr",
             "call WaitUpdateClientClose",
             "jr .update_success",
         )
@@ -216,7 +220,13 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("rst #8 : db #9B", fatal)
         self.assertNotRegex(terminal, r"(?m)^\s*ret\b")
         self.assertIn("di", terminal)
-        self.assertIn(".stop:\n    halt\n    jr .stop", terminal)
+        # Next shows the message for a bounded delay and soft-resets; Classic stops.
+        nxt, classic = terminal.split("IFDEF NEXT_UART", 1)[1].split("ELSE", 1)
+        self.assertNotIn("halt", nxt)
+        self.assertIn("jr nz, .stop", nxt)
+        self.assertIn("nextreg #02, #01", nxt)
+        self.assertIn(".stop:\n    halt", classic)
+        self.assertIn("jr .stop", classic)
         # Every software call/jump in the failure renderer stays in the blob.
         for target in re.findall(r"(?m)^\s*(?:call|jp|jr)\s+(?:\w+,\s*)?(\.\w+|\w[\w.]*)", fatal):
             self.assertTrue(target.startswith("."), target)
@@ -224,15 +234,33 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertNotIn("rst #10", fatal)
         self.assertIn("ld hl, #50C0", fatal)
         self.assertIn("ld hl, #5AC0", fatal)
-        self.assertIn("ld a, ATTR_STATUS_FAIL", fatal)
+        self.assertIn("ld a, UI.ATTR_STATUS_FAIL", fatal)
         cache = section("modules/net.asm", "RestartInstalledPayload:", "restart_blob_src:")
         self.assertLess(cache.index("ldir"), cache.index("call Display.decompressChar"))
         self.assertLess(cache.index("call Display.decompressChar"), cache.index("jp queue_buf"))
         self.assertIn("ld de, restart_blob_src.error_glyphs", cache)
-        self.assertIn(".error_glyphs:", restart)
-        stop = net.split("UpdateRollbackStop:", 1)[1].split("sendAck:", 1)[0]
-        self.assertIn("ld c, ATTR_STATUS_FAIL", stop)
-        self.assertIn("call Display.showStatus", stop)
+        self.assertIn(".error_glyphs = .args + 13", restart)
+        # A committed update always reaches the reload: no stop screen is left.
+        self.assertNotIn("UpdateRollbackStop", net)
+        self.assertIn(".update_success:\n    jp RestartInstalledPayload", net)
+        normalize = cache.split("call Normalize115200", 1)[1].split("ENDIF", 1)[0]
+        self.assertNotRegex(normalize, r"(?m)^\s*ret\b")
+        self.assertIn("call @L2.Free", normalize)
+        self.assertIn("ld (@L2.PAGE_PARK), a", normalize)
+        entry = restart.split(".entry:", 1)[1].split(".opened:", 1)[0]
+        self.assertIn("di", entry)
+        self.assertIn("call @Uart.capDisarm", entry)
+        self.assertIn("ld hl, #EDFB", entry)
+        self.assertIn("ld (IM2_ISR), hl", entry)
+        self.assertIn("ld a, #4D", entry)
+        self.assertIn("ld (IM2_ISR + 2), a", entry)
+        self.assertNotIn("UI.printMsgCR", net)
+        exit_path = section("modules/net.asm", "ExitToNextZXOS:", "TransferSocketStateActive:")
+        exit_guard = exit_path.split("call Display.showStatus", 1)[1]
+        self.assertIn("ld a, (@Uart.initialized)", exit_guard)
+        self.assertIn("jr z, .release_wait_start", exit_guard)
+        pull = section("modules/net.asm", "PullAhead:", "FinishPassivePull:")
+        self.assertIn("ld a, (@Uart.cap_on)", pull)
 
     def test_all_foreign_discard_entries_share_size_and_socket_guards(self) -> None:
         gate = section("modules/net.asm", "StartDiscardUnrelated:", "DropUnrelatedSocket:")
@@ -250,7 +278,7 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("ld (msg_at_close_id + 12), a", drop)
         self.assertIn("call espSendCmdZ", drop)
         self.assertIn("jp recv_keep_ui_preserve_lease", drop)
-        for forbidden in ("closeAllConnections", "Wifi_RestoreListen", "OperationStateInit", "ld (xfer_start_frames)"):
+        for forbidden in ("closeAllConnections", "Wifi_RestoreListen", "OperationStateInit", "ld (UI.xfer_start_frames)"):
             self.assertNotIn(forbidden, drop)
 
     def test_update_install_has_recoverable_rename_order(self) -> None:
@@ -271,7 +299,7 @@ class TestRecoveryGuards(unittest.TestCase):
         passive = section("modules/net.asm", ".passiveRequest:", "; TIGHT RECV LOOP")
         self.assertIn("ld d, 6", active)
         self.assertIn("dec d\n    jr z, .lenParseInvalid", active)
-        self.assertIn(".lenParseInvalid:\n    jp Wifi_ProtoAbort", active)
+        self.assertIn(".lenParseInvalid:\n    jp .inter_manifest_local_drop", active)
         self.assertGreaterEqual(active.count("call readByteDeadline"), 2)
         self.assertIn("ld d, 5", passive)
         self.assertIn("dec d\n    jr z, .passiveLenAbort", passive)
@@ -441,7 +469,7 @@ class TestRecoveryGuards(unittest.TestCase):
             "modules/net.asm", "Wifi_RearmServerVerified:", "Wifi_VerifyServer:"
         )
         self.assertIn(
-            "call Wifi_RearmServer\n    ret c\n    jp Wifi_VerifyServer",
+            "call Wifi_RearmServer\n    ret c",
             verified,
         )
 
@@ -553,7 +581,7 @@ class TestRecoveryGuards(unittest.TestCase):
         normalize_positions = [normalize.index(token) for token in normalize_order]
         self.assertEqual(normalize_positions, sorted(normalize_positions))
         self.assertEqual(normalize.count("call VerifyAt115200"), 1)
-        self.assertNotIn("jr c, .hardReset115200", normalize)
+        self.assertIn("call espSendAtCmdZ\n    jr c, .hardReset115200", normalize)
 
         ready = section("boot.asm", ".ready:", ".recv:")
         self.assertIn("call Wifi.Enable2000000", ready)
@@ -564,7 +592,7 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("cp BAUD_PREF_FAST\n    jr z, .fastBaudUnavailable", ready)
         unavailable = ready.split(".fastBaudUnavailable:", 1)[1]
         self.assertIn("call Display.showStatus", unavailable)
-        self.assertIn("call Wifi.WaitKey", unavailable)
+        self.assertIn("call UI.WaitKey", unavailable)
         self.assertIn("jp Wifi.ExitToNextZXOS", unavailable)
         self.assertNotIn("call Wifi.init\n    jr .ready", ready)
 
@@ -581,6 +609,9 @@ class TestRecoveryGuards(unittest.TestCase):
         restore = section(
             "modules/net.asm", "Wifi_RestoreListen:", "Wifi_RearmServer:"
         )
+        fault, restore = restore.split("ENDIF", 1)
+        self.assertIn("ld a, (@Uart._rx_errors)", fault)
+        self.assertIn("jp nz, Wifi_ResetInheritedEsp", fault)
         next_path = restore.split("IFDEF NEXT_UART", 1)[1].split("ENDIF", 1)[0]
         ordered = (
             "ld a, (fast_baud_active)",
@@ -642,7 +673,7 @@ class TestRecoveryGuards(unittest.TestCase):
         gate = section("modules/net.asm", ".p3_file:", "; --- MANEJADORES")
         self.assertLess(
             gate.index("call ValidateManifestBudget"),
-            gate.index("call QueueDrawCurrentFile"),
+            gate.index("call UI.QueueDrawCurrentFile"),
         )
         requirement = gate.split(".p3_file_owned:", 1)[1].split(
             "ld a, (queue_manifest_loaded)", 1
@@ -654,7 +685,7 @@ class TestRecoveryGuards(unittest.TestCase):
         expected_close = section("modules/net.asm", ".closedConfirmed:", ".closedActive:")
         self.assertIn("ld hl, operation_state_expected_socket", expected_close)
         self.assertIn("jp .waitIPD", expected_close)
-        self.assertNotIn("call QueueResetLocalManifest", expected_close)
+        self.assertNotIn("call UI.QueueResetLocalManifest", expected_close)
         self.assertNotIn("call Wifi_RearmServer", expected_close)
 
         local_complete = section(
@@ -685,8 +716,9 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("ld (probe_flow_suffix + 2), a", rearm)
         self.assertNotIn("drawLegacyBannerMark", rearm)
         checker = section("modules/net.asm", "checkOkErr:", "Wifi_FlushSilence:")
-        self.assertIn(".timeout_err:\n    IFDEF NEXT_DUAL_RECV\n    xor a", checker)
-        self.assertIn("ld a, 1", checker)
+        self.assertIn(".timeout_err:\n    xor a", checker)
+        self.assertIn("ld b, 1", checker)
+        self.assertIn("ld a, b\n    or a\n    ret z", checker)
         self.assertIn("probe_flow_suffix: db ','", net)
         dual_receive = section("modules/net.asm", ".haveData:", ".passiveRequest:")
         self.assertIn("ld (data_avail), de\n        jp .readChunk", dual_receive)
@@ -702,7 +734,7 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("call MaybeLegacyFlowAck", payload)
         self.assertIn("call MaybeLegacyFlowAck", manifest)
         self.assertLess(
-            payload.index("call MaybeUpdateTransferInfo"),
+            payload.index("call UI.MaybeUpdateTransferInfo"),
             payload.index("call MaybeLegacyFlowAck"),
         )
         self.assertLess(
@@ -712,7 +744,8 @@ class TestRecoveryGuards(unittest.TestCase):
         flow_ack = section("modules/net.asm", "MaybeLegacyFlowAck:", "UpdateCountersBC:")
         self.assertIn("ld hl, (done_lo)", flow_ack)
         self.assertIn("and ((LEGACY_FLOW_1K_BLOCK_BYTES >> 8) - 1)", flow_ack)
-        self.assertIn("jp SendLegacyFlowCredit", flow_ack)
+        self.assertIn("SendLegacyFlowCredit:", flow_ack)
+        self.assertNotIn("jp SendLegacyFlowCredit", flow_ack)
         credit = section("modules/net.asm", "SendLegacyFlowCredit:", "UpdateCountersBC:")
         self.assertIn("ld a, (legacy_flow_mode)", credit)
         self.assertIn("call flushUartQuick", credit)
@@ -740,9 +773,9 @@ class TestRecoveryGuards(unittest.TestCase):
             "    xor a\n    ld (safe_mode_notice_pending), a",
             safe_mode,
         )
-        self.assertIn("ld (Wifi.font64_reduced), a", safe_mode)
+        self.assertIn("ld (UI.font64_reduced), a", safe_mode)
         self.assertIn("ld a, 5", safe_mode)
-        self.assertIn("ld (Wifi.font64_y_offset), a", safe_mode)
+        self.assertIn("ld (UI.font64_y_offset), a", safe_mode)
         self.assertIn("ld a, 20", safe_mode)
         self.assertIn("ld e, SAFE_MODE_COL64", safe_mode)
         self.assertIn('msg_safe_mode: db "SAFE MODE", 0', safe_mode)
@@ -794,7 +827,6 @@ class TestRecoveryGuards(unittest.TestCase):
         )
 
     def test_inter_manifest_foreign_header_timeout_is_local_only(self) -> None:
-        net = source("modules/net.asm")
         parser = section("modules/net.asm", ".waitIPD_gotPlus:", ".chunkLoop:")
         self.assertIn("jp .inter_manifest_local_drop", parser)
         drop = section(
@@ -802,24 +834,19 @@ class TestRecoveryGuards(unittest.TestCase):
             "; =============================================================================\n; RUTINAS DE ABORTO",
         )
         self.assertIn("ld a, (operation_state_active)", drop)
-        self.assertIn("ld a, (queue_manifest_loaded)", drop)
-        self.assertIn("jp nz, Wifi_ProtoAbort", drop)
+        self.assertIn("call PendingSocketUnrelated", drop)
+        self.assertIn("jp nc, Wifi_ProtoAbort", drop)
         self.assertIn("call QueueResetLocalManifest", drop)
         self.assertIn("call ResetActiveSocket", drop)
         self.assertIn("jp recv_keep_ui_preserve_lease", drop)
         closed = section("modules/net.asm", ".closed_continue:", ".closed_continue_local:")
-        self.assertIn("ld a, (operation_state_active)", closed)
-        self.assertIn("ld a, (queue_manifest_loaded)", closed)
-        self.assertIn("ld a, (manifest_mode)", closed)
-        self.assertIn("jp nz, Wifi_ClosedAbort", closed)
-        self.assertIn("jr .inter_manifest_local_drop", closed)
-
-        drop = section(
-            "modules/net.asm", ".inter_manifest_local_drop:",
-            "; =============================================================================\n; RUTINAS DE ABORTO",
-        )
-        self.assertIn("ld a, (manifest_mode)", drop)
-        self.assertIn("ld a, (update_mode)", drop)
+        self.assertIn("call PendingSocketUnrelated", closed)
+        self.assertIn("jr c, .inter_manifest_local_drop", closed)
+        ownership = section("modules/net.asm", "PendingSocketUnrelated:", "CheckDiscardLease:")
+        for flag in ("operation_state_active", "queue_manifest_loaded", "update_mode",
+                     "manifest_mode", "cancel_mode"):
+            self.assertIn(f"ld a, ({flag})", ownership)
+        self.assertIn("jp ManifestMatchesActiveOperation", ownership)
 
     def test_active_manifest_index_mismatch_drains_without_lease_reset(self) -> None:
         gate = section("modules/net.asm", ".p3_not_cancel:", ".p3_file:")
@@ -857,7 +884,10 @@ class TestRecoveryGuards(unittest.TestCase):
         update = status.split(".crc_fail_operation_status:", 1)[0]
         self.assertIn("ld a, (update_mode)", update)
         self.assertIn("ld hl, msg_err_update", update)
-        self.assertIn("ld (update_mode), a", update)
+        batch_end = section("modules/net.asm", ".crc_fail_batch_end:", ".local_manifest_complete:")
+        self.assertIn("jp nz, CleanupRejectedUpdate", batch_end)
+        cleanup = section("modules/net.asm", "CleanupRejectedUpdate:", "SelectLainNameBuffer:")
+        self.assertIn("ld (update_mode), a", cleanup)
         self.assertNotIn("msg_status_wait_next", update)
 
     def test_internal_esxdos_classifications_are_named_and_out_of_band(self) -> None:
@@ -914,9 +944,9 @@ class TestRecoveryGuards(unittest.TestCase):
     def test_first_receiving_status_is_painted_before_manifest_ack(self) -> None:
         ready = section("modules/net.asm", ".manifest_space_ok:", ".manifest_disk_full:")
         ordered = (
-            "call QueueCommitManifestView",
+            "call UI.QueueCommitManifestView",
             "ld a, 1\n    ld (batch_curr), a",
-            "call showStatusReceivingFile",
+            "call UI.showStatusReceivingFile",
             "xor a\n    ld (batch_curr), a",
             "call sendAck",
         )
@@ -926,13 +956,12 @@ class TestRecoveryGuards(unittest.TestCase):
         receiving = section(
             "modules/ui.asm", "showStatusReceivingFile:", "last_status_global_current:"
         )
-        self.assertIn("STATUS_COUNT_BYTES = 6", source("modules/ui.asm"))
-        self.assertIn("ld hl, (Display.last_status_ptr)", receiving)
-        self.assertIn("jp nz, Display.showStatus", receiving)
+        self.assertIn("call Display.RefreshStatus  ; shown already: no frame wait mid-stream\n    ret z", receiving)
+        self.assertIn("jp Display.showStatus", receiving)
 
     def test_delete_cleanup_reports_unlink_and_never_retries_close(self) -> None:
         esxdos = source("modules/esxdos.asm")
-        delete_file = section("modules/esxdos.asm", "deleteFile:", "prepareFile:")
+        delete_file = section("modules/esxdos.asm", "deleteFile:", "prepareFileProtectedResult:")
         delete_update = section(
             "modules/esxdos.asm", "deleteUpdateTemp:", "msg_upd_ren:"
         )
@@ -940,7 +969,7 @@ class TestRecoveryGuards(unittest.TestCase):
             self.assertEqual(cleanup.count("call closeOnly"), 1)
             self.assertNotIn("push af", cleanup)
         self.assertIn("ESX ESX_UNLINK", delete_file)
-        self.assertIn("call unlink_path", delete_update)
+        self.assertRegex(delete_update, r"\b(?:call|jp)\s+unlink_path\b")
 
         close = section(
             "modules/esxdos.asm", "closeOnly:", ";; ===================================================================="

@@ -1,4 +1,4 @@
-"""TCP transfer engine: probe, handshake, manifest, multi-file send."""
+"""Transfer engine: probe, handshake, manifest, and multi-file send."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import secrets
 import select
 import socket
 import stat
-import struct
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -20,26 +20,49 @@ from pathlib import Path
 from typing import Callable, Collection, Iterator, List, Optional, Sequence, Tuple, TypeVar
 
 from . import constants as C
+from .compression import compressed_blocks
+from .crc import crc16_ccitt_update
 from .names import (
+    RequestedRemoteNames,
     adapt_remote_component,
     adapt_remote_path,
+    format_spectrum_size,
     is_brzx_autoupdate_name,
     leaf_of,
     materialize_remote_paths,
     resolve_remote_path_collisions,
+    suffix_remote_component,
+    unique_requested_remote,
+    validate_received_leaf,
+    validate_received_path,
     validate_remote_path,
 )
 from .protocol import (
+    LAIN_HEADER_SIZE,
+    RECEIVED_SENDERS,
+    compressed_file_header,
     build_file_frame,
     build_cancel_frame,
     build_queue_manifest_payload,
     build_queue_manifest_header,
     count_remote_directories,
+    decode_received_name,
     lain_data_header,
     lain_handshake_packet,
+    parse_received_file_header,
+    parse_received_envelope,
+    parse_received_manifest,
     queue_manifest_payload_size,
     validate_queue_manifest_payload,
 )
+from .transport import (
+    _abort_socket,
+    _connect,
+    _listen,
+    _request_socket_shutdown,
+    _set_sock_opts,
+)
+from .versions import version_key
 
 
 class ProbeStatus(str, Enum):
@@ -98,6 +121,21 @@ class TransferResult:
     outcome_unknown: bool = False
     queue_invalid: bool = False
     completed_with_errors: bool = False
+    wire_bytes_sent: int | None = None
+
+
+@dataclass(frozen=True)
+class ReceiveResult:
+    ok: bool
+    message: str
+    path: Path | None = None
+    stored: bool = False
+    confirmed: bool = False
+    file_size: int = 0
+
+    @property
+    def outcome_unknown(self) -> bool:
+        return self.stored and not self.confirmed
 
 
 @dataclass
@@ -118,6 +156,7 @@ class _TransferProgress:
     started_at: float
     bytes_prepared: int = 0
     bytes_sent: int = 0
+    wire_bytes_sent: int = 0
 
 
 @dataclass
@@ -182,12 +221,15 @@ class ProgressSnapshot:
     file_index: int = 0
     file_total: int = 0
     file_name: str = ""
-    file_status: str = ""  # pending|sending|ok|error|unknown (per-file)
+    file_status: str = ""  # pending|sending|receiving|ok|error|unknown (per-file)
     bytes_prepared: int = 0
-    bytes_sent: int = 0
+    bytes_sent: int = 0  # file bytes advanced in the current direction
     bytes_total: int = 0
-    speed_kbs: float = 0.0
+    speed_kbs: float = 0.0  # original file bytes advanced / elapsed time
     eta_s: float = -1.0  # -1 unknown
+    receive_queue: tuple[tuple[str, str], ...] = ()  # (leaf, displayed size)
+    file_size: int = 0  # exact current-file bytes, separate from operation total
+    sender: str = ""  # receive queue: "classic" or "next" when the manifest names it
 
 
 ProgressCb = Callable[[str], None]
@@ -210,130 +252,623 @@ def validate_port(port: int) -> bool:
     return isinstance(port, int) and 1 <= port <= 65535
 
 
-def _set_sock_opts(sock: socket.socket) -> None:
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, C.SOCKET_BUFFER_SIZE)
-    except OSError:
-        pass
-
-
-def _abort_socket(sock: socket.socket) -> None:
-    """Discard queued TCP data so the Spectrum sees cancellation immediately."""
-    linger_format = "HH" if sys.platform == "win32" else "ii"
-    try:
-        sock.setsockopt(
-            socket.SOL_SOCKET,
-            socket.SO_LINGER,
-            struct.pack(linger_format, 1, 0),
-        )
-    except OSError:
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-    try:
-        sock.close()
-    except OSError:
-        pass
-
-
-def _request_socket_shutdown(sock: socket.socket) -> None:
-    """Wake a worker blocked in socket I/O without closing its socket here."""
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
-
-
-def _connect(
-    ip: str,
-    port: int,
-    timeout_s: float,
+def _recv_exact(
+    sock: socket.socket,
+    size: int,
     *,
     cancel: Optional[Callable[[], bool]] = None,
-    active_sock: Optional[list] = None,
-) -> socket.socket:
-    deadline = time.monotonic() + timeout_s
-    pending = {
-        errno.EINPROGRESS,
-        errno.EINTR,
-        errno.EWOULDBLOCK,
-        errno.EALREADY,
-        getattr(errno, "WSAEINPROGRESS", errno.EINPROGRESS),
-        getattr(errno, "WSAEWOULDBLOCK", errno.EWOULDBLOCK),
-        getattr(errno, "WSAEALREADY", errno.EALREADY),
-    }
-    last_error: OSError | None = None
+) -> bytes:
+    if cancel is None:
+        data = bytearray()
+        while len(data) < size:
+            chunk = sock.recv(min(C.CHUNK_SIZE, size - len(data)))
+            if not chunk:
+                raise EOFError("Connection closed before the file was complete")
+            data.extend(chunk)
+        return bytes(data)
 
-    for family, socktype, proto, _canonname, address in socket.getaddrinfo(
-        ip, port, type=socket.SOCK_STREAM
-    ):
-        if cancel and cancel():
-            raise InterruptedError("Transfer cancelled")
-        sock = socket.socket(family, socktype, proto)
-        failed = True
-        if active_sock is not None:
-            active_sock.clear()
-            active_sock.append(sock)
-        try:
-            sock.setblocking(False)
-            result = sock.connect_ex(address)
-            if result == errno.EISCONN:
-                result = 0
-            if result not in pending and result != 0:
-                raise OSError(result, f"Connect failed ({result})")
-            while result != 0:
-                if cancel and cancel():
-                    raise InterruptedError("Transfer cancelled")
+    data = bytearray()
+    overall_timeout = sock.gettimeout()
+    if not isinstance(overall_timeout, (int, float)):
+        overall_timeout = None
+    deadline = (
+        None if overall_timeout is None else time.monotonic() + overall_timeout
+    )
+    try:
+        while len(data) < size:
+            if cancel():
+                raise InterruptedError("Receiver stopped")
+            if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("Connection timeout")
-                try:
-                    _readable, writable, exceptional = select.select(
-                        [], [sock], [sock], min(0.1, remaining)
-                    )
-                except (OSError, ValueError) as exc:
-                    if cancel and cancel():
-                        raise InterruptedError("Transfer cancelled") from exc
-                    raise
-                if writable or exceptional:
-                    result = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-                    if result:
-                        raise OSError(result, f"Connect failed ({result})")
-            if cancel and cancel():
-                raise InterruptedError("Transfer cancelled")
-            sock.setblocking(True)
-            sock.settimeout(timeout_s)
-            _set_sock_opts(sock)
-            failed = False
-            return sock
-        except InterruptedError:
-            raise
-        except KeyboardInterrupt:
-            if active_sock and active_sock[0] is sock:
-                active_sock.clear()
-            failed = False
-            _abort_socket(sock)
-            raise
-        except TimeoutError:
-            raise
-        except OSError as exc:
-            if cancel and cancel():
-                raise InterruptedError("Transfer cancelled") from exc
-            last_error = exc
-        finally:
-            if failed:
-                if active_sock and active_sock[0] is sock:
-                    active_sock.clear()
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+                    raise TimeoutError("timed out")
+                sock.settimeout(min(0.2, remaining))
+            else:
+                sock.settimeout(0.2)
+            try:
+                chunk = sock.recv(min(C.CHUNK_SIZE, size - len(data)))
+            except TimeoutError:
+                if cancel():
+                    raise InterruptedError("Receiver stopped")
+                continue
+            except OSError as exc:
+                if cancel():
+                    raise InterruptedError("Receiver stopped") from exc
+                raise
+            if not chunk:
+                if cancel():
+                    raise InterruptedError("Receiver stopped")
+                raise EOFError("Connection closed before the file was complete")
+            data.extend(chunk)
+            if deadline is not None and overall_timeout is not None:
+                deadline = time.monotonic() + overall_timeout
+        return bytes(data)
+    finally:
+        if overall_timeout is not None:
+            try:
+                sock.settimeout(overall_timeout)
+            except OSError:
+                pass
 
-    if last_error is not None:
-        raise last_error
-    raise OSError("No usable address")
+
+def _send_receive_reply(
+    sock: socket.socket,
+    reply: bytes,
+    *,
+    cancel: Optional[Callable[[], bool]] = None,
+) -> bool:
+    sock.sendall(reply)
+    # Keep the TCP peer open until the ESP has passed this reply to the ZX.
+    deadline = time.monotonic() + 2.0
+    while (remaining := deadline - time.monotonic()) > 0:
+        if cancel and cancel():
+            return False
+        step = min(0.2, remaining) if cancel is not None else remaining
+        try:
+            sock.settimeout(step)
+            if not sock.recv(4096):
+                break
+        except TimeoutError:
+            if cancel is not None:
+                continue
+            break
+        except OSError:
+            if cancel and cancel():
+                return False
+            raise
+    return True
+
+
+def receive_file(
+    sock: socket.socket,
+    output_dir: str | Path,
+    *,
+    idle_timeout_ms: int = C.RECEIVE_IDLE_TIMEOUT_MS,
+    progress: Callable[[str], None] | None = None,
+    progress_info: ProgressInfoCb | None = None,
+    cancel: Optional[Callable[[], bool]] = None,
+) -> ReceiveResult:
+    """Receive, validate, and atomically publish one LAIN v2 file."""
+    return _receive_file(
+        sock, output_dir, idle_timeout_ms=idle_timeout_ms,
+        progress=progress, progress_info=progress_info, cancel=cancel,
+    )
+
+
+def _receive_folder(directory: Path, name: str) -> Path:
+    folder = (directory / name).parent
+    try:
+        inside = folder.resolve().is_relative_to(directory.resolve())
+    except RuntimeError as exc:  # Python 3.10–3.12 report symlink loops this way
+        raise ValueError(f"Cannot resolve destination folder: {folder}") from exc
+    if not inside:
+        raise ValueError(f"Destination folder is outside {directory}: {name}")
+    return folder
+
+
+def _receive_file(
+    sock: socket.socket,
+    output_dir: str | Path,
+    *,
+    idle_timeout_ms: int,
+    progress: ProgressCb | None,
+    progress_info: ProgressInfoCb | None,
+    first_header: bytes | None = None,
+    expected: tuple[str, str, int, int, int] | None = None,
+    close_reply: bool = True,
+    header_timeout_ms: int | None = None,
+    cancel: Optional[Callable[[], bool]] = None,
+) -> ReceiveResult:
+    """Common publication/receipt owner for standalone files and queue entries.
+
+    ``header_timeout_ms`` bounds only the wait for the file header; an older
+    Spectrum sender computes the CRC of an announced file before sending it.
+    """
+    directory = Path(output_dir)
+    temporary: Path | None = None
+    destination: Path | None = None
+    published: Path | None = None
+    stream = None
+    size = 0
+    try:
+        if cancel and cancel():
+            raise InterruptedError("Receiver stopped")
+        if not directory.is_dir():
+            raise ValueError(f"Output directory does not exist: {directory}")
+        if idle_timeout_ms <= 0:
+            raise ValueError("Receive timeout must be positive")
+        sock.settimeout(_ms_to_s(idle_timeout_ms))
+        if progress_info is not None and first_header is None and expected is None:
+            progress_info(
+                ProgressSnapshot(
+                    phase="connecting",
+                    message="Spectrum connected — waiting for file header…",
+                )
+            )
+        if first_header is not None:
+            header = first_header
+        else:
+            if header_timeout_ms:
+                sock.settimeout(_ms_to_s(header_timeout_ms))
+            header = _recv_exact(sock, LAIN_HEADER_SIZE, cancel=cancel)
+            sock.settimeout(_ms_to_s(idle_timeout_ms))
+        if expected is None:
+            size, expected_crc, name_len = parse_received_file_header(header)
+        else:
+            size, expected_crc, index, total, name_len = parse_received_envelope(header)
+            if (index, total) != expected[2:4]:
+                raise ValueError("File order does not match the announced queue")
+        name = decode_received_name(
+            _recv_exact(sock, name_len, cancel=cancel), name_len
+        )
+        # Only a queued file may sit in the folder its manifest announced.
+        (validate_received_leaf if expected is None else validate_received_path)(name)
+        if expected is not None:
+            if name != expected[0] or format_spectrum_size(size) != expected[1]:
+                raise ValueError("File name/size does not match the announced queue")
+            if size > expected[4] or (index == total and size != expected[4]):
+                raise ValueError("File size does not match the announced batch total")
+        folder = _receive_folder(directory, name)
+        if os.path.isdir(os.path.join(directory, name)):
+            raise ValueError(
+                f"Cannot overwrite existing folder {directory / name}"
+            )
+        if progress is not None:
+            progress(f"Receiving {name} ({size} bytes)")
+        started = time.monotonic()
+
+        def report_received(count: int, message: str) -> None:
+            if progress_info is None:
+                return
+            speed = count / max(0.001, time.monotonic() - started)
+            progress_info(
+                ProgressSnapshot(
+                    phase="file", message=message,
+                    percent=(count * 100 // size) if size else 100,
+                    file_index=1, file_total=1, file_name=name,
+                    file_status="receiving", bytes_sent=count, bytes_total=size,
+                    file_size=size,
+                    speed_kbs=speed / 1024,
+                    eta_s=(size - count) / speed if speed else -1.0,
+                )
+            )
+
+        report_received(0, f"Receiving {name} ({size} bytes)")
+
+        folder.mkdir(parents=True, exist_ok=True)
+        stream = tempfile.NamedTemporaryFile(
+            mode="wb", prefix=".bridgezx-", dir=folder, delete=False
+        )
+        temporary = Path(stream.name)
+        crc = 0xFFFF
+        remaining = size
+        next_progress = time.monotonic()
+        idle_s = _ms_to_s(idle_timeout_ms)
+        idle_deadline = time.monotonic() + idle_s
+        while remaining:
+            if cancel and cancel():
+                raise InterruptedError("Receiver stopped")
+            if cancel is not None:
+                rem_timeout = idle_deadline - time.monotonic()
+                if rem_timeout <= 0:
+                    raise TimeoutError("timed out")
+                sock.settimeout(min(0.2, rem_timeout))
+            try:
+                block = sock.recv(min(C.CHUNK_SIZE, remaining))
+            except TimeoutError:
+                if cancel and cancel():
+                    raise InterruptedError("Receiver stopped")
+                if cancel is not None:
+                    continue
+                raise
+            except OSError as exc:
+                if cancel and cancel():
+                    raise InterruptedError("Receiver stopped") from exc
+                raise
+            if not block:
+                if cancel and cancel():
+                    raise InterruptedError("Receiver stopped")
+                raise EOFError("Connection closed before the file was complete")
+            idle_deadline = time.monotonic() + idle_s
+            stream.write(block)
+            crc = crc16_ccitt_update(crc, block)
+            remaining -= len(block)
+            now = time.monotonic()
+            if remaining and now >= next_progress:
+                if progress is not None:
+                    progress(f"[{size - remaining}/{size} bytes] {name}")
+                report_received(size - remaining, f"Receiving {name}…")
+                next_progress = now + 0.25
+        if cancel is not None:
+            sock.settimeout(idle_s)
+        if expected_crc is None:  # sent in one pass: the CRC follows the data
+            expected_crc = int.from_bytes(
+                _recv_exact(sock, 2, cancel=cancel), "little"
+            )
+        if progress is not None:
+            progress(f"[{size}/{size} bytes] {name}")
+            progress("Checking CRC and saving...")
+        report_received(size, "Checking CRC and saving…")
+        if crc != expected_crc:
+            raise ValueError("Received file CRC does not match")
+
+        stream.flush()
+        os.fsync(stream.fileno())
+        stream.close()
+        stream = None
+        destination = directory / name
+        # Sending a file again replaces the earlier copy, only after its CRC passed.
+        verb = "Replaced" if os.path.lexists(destination) else "Stored"
+        os.replace(temporary, destination)
+        published = destination
+        temporary = None
+        confirmed = True
+        if close_reply:
+            confirmed = _send_receive_reply(sock, b"OK\r\n", cancel=cancel) is not False
+        else:
+            sock.sendall(b"OK\r\n")
+        if not confirmed:
+            return ReceiveResult(
+                False,
+                f"Stored {published.name}, but confirmation was interrupted",
+                path=published,
+                stored=True,
+                confirmed=False,
+                file_size=size,
+            )
+        return ReceiveResult(
+            True,
+            f"{verb} {destination} ({size} bytes)",
+            path=destination,
+            stored=True,
+            confirmed=True,
+            file_size=size,
+        )
+    except KeyboardInterrupt:
+        # A signal can arrive after replace succeeds but before published is assigned.
+        if published is None and temporary is not None and destination is not None:
+            if not os.path.lexists(temporary):
+                published = destination
+        if published is not None:
+            raise KeyboardInterrupt(
+                f"Stored {published}; confirmation uncertain. Check the file before sending again"
+            ) from None
+        raise
+    except (EOFError, OSError, ValueError) as exc:
+        if published is not None:
+            return ReceiveResult(
+                False,
+                f"Stored {published.name}, but confirmation failed: {exc}",
+                path=published,
+                stored=True,
+                file_size=size,
+            )
+        if cancel and cancel():
+            raise InterruptedError("Receiver stopped") from exc
+        try:
+            _send_receive_reply(sock, b"ER\r\n", cancel=cancel)
+        except OSError:
+            pass
+        message = str(exc) or "Receive failed"
+        if isinstance(exc, TimeoutError):
+            message = "Timed out waiting for Spectrum data; check the sender and connection"
+        elif isinstance(exc, IsADirectoryError) or (
+            isinstance(exc, PermissionError)
+            and destination is not None
+            and os.path.isdir(destination)
+        ):
+            message = f"Cannot overwrite existing folder {destination}"
+        elif (
+            isinstance(exc, PermissionError)
+            and destination is not None
+            and os.path.lexists(destination)
+        ):
+            message = f"Cannot replace existing file {destination} (read-only or in use)"
+        elif isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            message = f"No space left in {directory}; free space before sending again"
+        elif isinstance(exc, PermissionError):
+            message = f"Cannot write to {directory}; check directory permissions"
+        return ReceiveResult(False, message)
+    finally:
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def listen_for_files(
+    output_dir: str | Path,
+    *,
+    bind: str = "0.0.0.0",
+    port: int = C.LAIN_PORT,
+    once: bool = False,
+    idle_timeout_ms: int = C.RECEIVE_IDLE_TIMEOUT_MS,
+    on_result: Callable[[ReceiveResult], None] | None = None,
+    on_ready: Callable[[str, int], None] | None = None,
+    progress: Callable[[str], None] | None = None,
+    progress_info: ProgressInfoCb | None = None,
+    cancel: Callable[[], bool] | None = None,
+    active_sock: list | None = None,
+    queue_header_timeout_ms: int = C.RECEIVE_QUEUE_HEADER_TIMEOUT_MS,
+) -> ReceiveResult | None:
+    """Run the sequential foreground receiver until interrupted or ``once``."""
+    directory = Path(output_dir).resolve()
+    if not directory.is_dir():
+        raise ValueError(f"Output directory does not exist: {directory}")
+    if not isinstance(port, int) or not 0 <= port <= 65535:
+        raise ValueError("Invalid TCP port")
+    with _listen(bind, port) as listener:
+        if active_sock is not None:
+            active_sock.append(listener)
+        try:
+            if cancel is not None:
+                listener.settimeout(0.2)
+            if cancel and cancel():
+                raise InterruptedError("Receiver stopped")
+            if on_ready is not None:
+                address = listener.getsockname()
+                on_ready(address[0], address[1])
+            while True:
+                if cancel and cancel():
+                    raise InterruptedError("Receiver stopped")
+                try:
+                    connection, _peer = listener.accept()
+                except TimeoutError:
+                    if cancel and cancel():
+                        raise InterruptedError("Receiver stopped")
+                    continue
+                except OSError as exc:
+                    if cancel and cancel():
+                        raise InterruptedError("Receiver stopped") from exc
+                    raise
+                if active_sock is not None:
+                    active_sock.append(connection)
+                try:
+                    with connection:
+                        if cancel and cancel():
+                            raise InterruptedError("Receiver stopped")
+                        result = _receive_connection(
+                            connection, directory, idle_timeout_ms=idle_timeout_ms,
+                            progress=progress,
+                            progress_info=progress_info,
+                            on_result=on_result, cancel=cancel,
+                            queue_header_timeout_ms=queue_header_timeout_ms,
+                        )
+                finally:
+                    if active_sock is not None and connection in active_sock:
+                        active_sock.remove(connection)
+                if cancel and cancel():
+                    raise InterruptedError("Receiver stopped")
+                if once:
+                    return result
+        finally:
+            if active_sock is not None and listener in active_sock:
+                active_sock.remove(listener)
+
+
+def _receive_connection(
+    sock: socket.socket, directory: Path, *, idle_timeout_ms: int,
+    progress: ProgressCb | None, progress_info: ProgressInfoCb | None,
+    on_result: Callable[[ReceiveResult], None] | None,
+    cancel: Callable[[], bool] | None,
+    queue_header_timeout_ms: int = C.RECEIVE_QUEUE_HEADER_TIMEOUT_MS,
+) -> ReceiveResult:
+    """A legacy file, or all manifests followed by all files on this one socket.
+
+    Connection ownership correlates the reverse operation. No queue state can
+    leak into another peer's connection or change the forward q3 lifecycle.
+    """
+    file_index = 0
+    files = global_bytes = advanced_bytes = 0
+
+    def emit(snapshot: ProgressSnapshot) -> None:
+        if progress_info is not None:
+            progress_info(snapshot)
+
+    def report(result: ReceiveResult) -> None:
+        if on_result is not None and (not cancel or not cancel() or result.stored):
+            on_result(result)
+
+    try:
+        if cancel and cancel():
+            raise InterruptedError("Receiver stopped")
+        if idle_timeout_ms <= 0:
+            raise ValueError("Receive timeout must be positive")
+        sock.settimeout(_ms_to_s(idle_timeout_ms))
+        emit(ProgressSnapshot(phase="connecting", message="Spectrum connected — reading transfer…"))
+        header = _recv_exact(sock, LAIN_HEADER_SIZE, cancel=cancel)
+        if parse_received_envelope(header)[2] != 0:
+            result = _receive_file(
+                sock, directory, idle_timeout_ms=idle_timeout_ms, progress=progress,
+                progress_info=progress_info, first_header=header, cancel=cancel,
+            )
+            report(result)
+            if not result.ok and cancel and cancel():
+                raise InterruptedError("Receiver stopped")
+            return result
+
+        manifests: list[tuple[tuple[tuple[str, str], ...], int]] = []
+        queue: list[tuple[str, str]] = []
+        names: set[str] = set()
+        folders: set[str] = set()
+        identity: tuple[int, ...] | None = None
+        total_bytes = 0
+        while True:
+            if cancel and cancel():
+                raise InterruptedError("Receiver stopped")
+            size, crc, index, count, name_len = parse_received_envelope(header)
+            name = decode_received_name(
+                _recv_exact(sock, name_len, cancel=cancel), name_len
+            )
+            if index != 0 or name != "BRXQUEUE":
+                raise ValueError("Expected the next queue manifest before any file data")
+            body = _recv_exact(sock, size, cancel=cancel)
+            if crc16_ccitt_update(0xFFFF, body) != crc:
+                raise ValueError("Queue manifest CRC does not match")
+            manifest = parse_received_manifest(body)
+            files, global_bytes = manifest.global_files, manifest.global_bytes
+            current_identity = (
+                manifest.op_id, files, manifest.total_manifests, global_bytes,
+                manifest.global_dirs,
+            )
+            if identity is None:
+                identity = current_identity
+            if (
+                current_identity != identity
+                or len(manifest.entries) != count or manifest.offset != len(queue)
+                or manifest.ordinal != len(manifests) + 1
+            ):
+                raise ValueError("Queue manifest continuity/totals do not match")
+            local_bytes = manifest.local_bytes
+            if local_bytes > count * C.MAX_SINGLE_FILE_BYTES:
+                raise ValueError("Queue exceeds the 2 MiB per-file limit")
+            for leaf, _size_text in manifest.entries:
+                validate_received_path(leaf)
+                _receive_folder(directory, leaf)
+                if leaf.casefold() in names:
+                    raise ValueError(f"Duplicate destination in queue: {leaf}")
+                if leaf.casefold() in folders:
+                    raise ValueError(f"A file and a folder share the name {leaf} in the queue")
+                if os.path.isdir(directory / leaf):
+                    raise ValueError(
+                        f"A folder named {leaf} is in {directory}; rename it before sending again"
+                    )
+                parts = leaf.split("/")
+                for depth in range(1, len(parts)):  # every folder above the file
+                    folder = "/".join(parts[:depth])
+                    if folder.casefold() in names:
+                        raise ValueError(
+                            f"A file and a folder share the name {folder} in the queue"
+                        )
+                    if os.path.lexists(directory / folder) and not os.path.isdir(directory / folder):
+                        raise ValueError(
+                            f"A file named {folder} is in {directory}; rename it before sending again"
+                        )
+                    folders.add(folder.casefold())
+                names.add(leaf.casefold())
+            manifests.append((manifest.entries, local_bytes))
+            queue.extend(manifest.entries)
+            total_bytes += local_bytes
+            if total_bytes > global_bytes:
+                raise ValueError("Queue byte totals do not match")
+            if manifest.ordinal == manifest.total_manifests:
+                if (len(queue) != files or total_bytes != global_bytes
+                        or len(folders) != manifest.global_dirs):
+                    raise ValueError("Queue totals do not match")
+                if cancel and cancel():
+                    raise InterruptedError("Receiver stopped")
+                emit(ProgressSnapshot(
+                    phase="queue", message=f"Receiving queue: {files} files",
+                    file_total=files, bytes_total=global_bytes, receive_queue=tuple(queue),
+                    sender=RECEIVED_SENDERS.get(manifest.op_id, ""),
+                ))
+                if progress:
+                    progress(f"Queue: {files} files ({global_bytes} bytes)")
+                sock.sendall(b"OK\r\n")
+                break
+            if cancel and cancel():
+                raise InterruptedError("Receiver stopped")
+            sock.sendall(b"OK\r\n")
+            header = _recv_exact(sock, LAIN_HEADER_SIZE, cancel=cancel)
+
+        started = time.monotonic()
+        completed_bytes = 0
+        for entries, local_bytes in manifests:
+            remaining_bytes = local_bytes
+            for local_index, (leaf, size_text) in enumerate(entries, 1):
+                if cancel and cancel():
+                    raise InterruptedError("Receiver stopped")
+                file_index += 1
+                emit(ProgressSnapshot(
+                    phase="preparing", message=f"Waiting for {leaf}…", file_name=leaf,
+                    file_status="pending", file_index=file_index, file_total=files,
+                    bytes_sent=completed_bytes, bytes_total=global_bytes,
+                    percent=completed_bytes * 100 // global_bytes if global_bytes else 0,
+                ))
+
+                def file_progress(snapshot: ProgressSnapshot) -> None:
+                    nonlocal advanced_bytes
+                    count = completed_bytes + snapshot.bytes_sent
+                    advanced_bytes = count
+                    speed = count / max(0.001, time.monotonic() - started)
+                    snapshot.file_index = file_index
+                    snapshot.file_total = files
+                    snapshot.bytes_total = global_bytes
+                    snapshot.bytes_sent = count
+                    snapshot.percent = count * 100 // global_bytes if global_bytes else 0
+                    snapshot.speed_kbs = speed / 1024
+                    snapshot.eta_s = (global_bytes - count) / speed if speed else -1
+                    emit(snapshot)
+
+                result = _receive_file(
+                    sock, directory, idle_timeout_ms=idle_timeout_ms, progress=progress,
+                    progress_info=file_progress,
+                    expected=(leaf, size_text, local_index, len(entries), remaining_bytes),
+                    close_reply=file_index == files,
+                    header_timeout_ms=queue_header_timeout_ms,
+                    cancel=cancel,
+                )
+                report(result)
+                if not result.ok:
+                    if cancel and cancel():
+                        raise InterruptedError("Receiver stopped")
+                    emit(ProgressSnapshot(
+                        phase="error", message=result.message, file_index=file_index,
+                        file_total=files, bytes_total=global_bytes, bytes_sent=advanced_bytes,
+                        percent=advanced_bytes * 100 // global_bytes if global_bytes else 0,
+                    ))
+                    return result
+                completed_bytes += result.file_size
+                remaining_bytes -= result.file_size
+        emit(ProgressSnapshot(
+            phase="done", message=f"Received {files} files ({global_bytes} bytes)",
+            percent=100, file_index=files, file_total=files,
+            bytes_sent=global_bytes, bytes_total=global_bytes, eta_s=0,
+            speed_kbs=global_bytes / max(0.001, time.monotonic() - started) / 1024,
+        ))
+        return result
+    except (EOFError, OSError, ValueError) as exc:
+        if cancel and cancel():
+            raise InterruptedError("Receiver stopped") from exc
+        try:
+            _send_receive_reply(sock, b"ER\r\n")
+        except OSError:
+            pass
+        result = ReceiveResult(False, str(exc) or "Receive failed")
+        report(result)
+        if not (cancel and cancel()):
+            emit(ProgressSnapshot(
+                phase="error", message=result.message, file_index=file_index,
+                file_total=files, bytes_total=global_bytes, bytes_sent=advanced_bytes,
+                percent=advanced_bytes * 100 // global_bytes if global_bytes else 0,
+            ))
+        return result
 
 
 def _recv_reply(
@@ -341,11 +876,25 @@ def _recv_reply(
     timeout_s: float,
     *,
     cancel: Optional[Callable[[], bool]] = None,
+    pending_reply: bytearray | None = None,
 ) -> str:
     """Wait for Spectrum reply and retain the failure boundary."""
+    if cancel and cancel():
+        raise InterruptedError("Transfer cancelled")
+    if pending_reply:
+        if bytes(pending_reply[:4]) == b"CA\r\n":
+            del pending_reply[:4]
+            return "cancelled"
     raw = bytearray()
     contaminated = False
     text_units = (b"OK\r\n", b"ACK\r\n", b"ER\r\n", b"CA\r\n")
+    reply_outcomes = {
+        b"OK\r\n": "ok",
+        b"ACK\r\n": "ok",
+        b"ER\r\n": "er",
+        b"CA\r\n": "cancelled",
+    }
+    coalesced_prefixes = (b"OK\r\n", b"ACK\r\n", b"ER\r\n")
     deadline = time.monotonic() + timeout_s
     while True:
         if cancel and cancel():
@@ -382,13 +931,23 @@ def _recv_reply(
             return "er"
         # Textual replies may arrive fragmented, but must start at byte zero,
         # complete their CRLF terminator, and contain no foreign suffix.
-        if raw in text_units:
-            if raw == b"ER\r\n":
-                return "er"
-            if raw == b"CA\r\n":
-                return "cancelled"
-            return "ok"
+        outcome = reply_outcomes.get(bytes(raw))
+        if outcome is not None:
+            return outcome
         if any(unit.startswith(raw) for unit in text_units):
+            continue
+        matched_coalesced = False
+        for prefix in coalesced_prefixes:
+            if raw.startswith(prefix):
+                tail = bytes(raw[len(prefix) :])
+                if tail == b"CA\r\n":
+                    if pending_reply is not None:
+                        pending_reply.extend(tail)
+                    return reply_outcomes[prefix]
+                if b"CA\r\n".startswith(tail):
+                    matched_coalesced = True
+                    break
+        if matched_coalesced:
             continue
         # A non-prefix raw reply is contaminated.  Keep reading until EOF or
         # timeout, but never reinterpret later bytes as a valid response.
@@ -424,18 +983,12 @@ def _parse_probe_identity(
 
 def _same_server_version(actual: str | None, expected: str) -> bool:
     """Compare numeric identities while ignoring insignificant trailing zeroes."""
-    if actual is None:
+    if not actual:
         return False
     try:
-        left = [int(part) for part in actual.split(".")]
-        right = [int(part) for part in expected.removeprefix("v").split(".")]
+        return version_key(actual) == version_key(expected)
     except ValueError:
         return False
-    while len(left) > 1 and left[-1] == 0:
-        left.pop()
-    while len(right) > 1 and right[-1] == 0:
-        right.pop()
-    return left == right
 
 
 def _recv_probe_reply(
@@ -450,7 +1003,7 @@ def _recv_probe_reply(
     deadline = time.monotonic() + timeout_s
     ack_deadline: float | None = None
     data = bytearray()
-    while len(data) <= 64:
+    while len(data) < 64:
         if cancel and cancel():
             raise InterruptedError("Transfer cancelled")
         now = time.monotonic()
@@ -475,36 +1028,48 @@ def _recv_probe_reply(
     return ok, target, version, capabilities
 
 
-def _check_peer_cancelled(sock: socket.socket) -> None:
+def _check_peer_cancelled(
+    sock: socket.socket,
+    *,
+    pending_reply: bytearray | None = None,
+) -> None:
+    if pending_reply:
+        reply = _recv_reply(sock, 1.0, pending_reply=pending_reply)
+        if reply == "cancelled":
+            raise InterruptedError("Transfer cancelled on Spectrum")
+        raise ConnectionError(f"Unexpected peer reply during send ({reply})")
     try:
         readable, _, _ = select.select([sock], [], [], 0)
     except (OSError, TypeError, ValueError):
         return
     if not readable:
         return
-    reply = _recv_reply(sock, 1.0)
+    reply = (
+        _recv_reply(sock, 1.0)
+        if pending_reply is None
+        else _recv_reply(sock, 1.0, pending_reply=pending_reply)
+    )
     if reply == "cancelled":
         raise InterruptedError("Transfer cancelled on Spectrum")
     raise ConnectionError(f"Unexpected peer reply during send ({reply})")
 
 
-def _send_all(
+def _send_span(
     sock: socket.socket,
-    data: bytes,
+    view: memoryview,
     *,
     stall_timeout_s: float,
+    last_progress: float,
     on_chunk: Optional[Callable[[int], None]] = None,
     cancel: Optional[Callable[[], bool]] = None,
-) -> None:
-    """Send bytes fully; raise TimeoutError on stall / InterruptedError on cancel."""
-    view = memoryview(data)
+    pending_reply: bytearray | None = None,
+) -> float:
+    """Send one memoryview in CHUNK_SIZE pieces; return updated progress time."""
     offset = 0
-    last_progress = time.monotonic()
-    sock.settimeout(1.0)
-    while offset < len(data):
+    while offset < len(view):
         if cancel and cancel():
             raise InterruptedError("Transfer cancelled")
-        _check_peer_cancelled(sock)
+        _check_peer_cancelled(sock, pending_reply=pending_reply)
         try:
             n = sock.send(view[offset : offset + C.CHUNK_SIZE])
         except socket.timeout:
@@ -519,6 +1084,29 @@ def _send_all(
         last_progress = time.monotonic()
         if on_chunk:
             on_chunk(n)
+    return last_progress
+
+
+def _send_all(
+    sock: socket.socket,
+    data: bytes | memoryview,
+    *,
+    stall_timeout_s: float,
+    on_chunk: Optional[Callable[[int], None]] = None,
+    cancel: Optional[Callable[[], bool]] = None,
+    pending_reply: bytearray | None = None,
+) -> None:
+    """Send bytes fully; raise TimeoutError on stall / InterruptedError on cancel."""
+    sock.settimeout(1.0)
+    _send_span(
+        sock,
+        memoryview(data),
+        stall_timeout_s=stall_timeout_s,
+        last_progress=time.monotonic(),
+        on_chunk=on_chunk,
+        cancel=cancel,
+        pending_reply=pending_reply,
+    )
 
 
 def _send_file_payload(
@@ -530,6 +1118,7 @@ def _send_file_payload(
     on_chunk: Optional[Callable[[int], None]] = None,
     cancel: Optional[Callable[[], bool]] = None,
     payload: bytes | None = None,
+    pending_reply: bytearray | None = None,
 ) -> None:
     if payload is not None:
         if len(payload) != expected_size:
@@ -537,28 +1126,16 @@ def _send_file_payload(
                 f"{path.name} changed during transfer "
                 f"(expected {expected_size} bytes)"
             )
-        view = memoryview(payload)
-        offset = 0
-        last_progress = time.monotonic()
         sock.settimeout(1.0)
-        while offset < len(view):
-            if cancel and cancel():
-                raise InterruptedError("Transfer cancelled")
-            _check_peer_cancelled(sock)
-            try:
-                n = sock.send(view[offset : offset + C.CHUNK_SIZE])
-            except socket.timeout:
-                if cancel and cancel():
-                    raise InterruptedError("Transfer cancelled")
-                if time.monotonic() - last_progress > stall_timeout_s:
-                    raise TimeoutError("Send stalled")
-                continue
-            if n <= 0:
-                raise ConnectionError("Socket closed during send")
-            offset += n
-            last_progress = time.monotonic()
-            if on_chunk:
-                on_chunk(n)
+        _send_span(
+            sock,
+            memoryview(payload),
+            stall_timeout_s=stall_timeout_s,
+            last_progress=time.monotonic(),
+            on_chunk=on_chunk,
+            cancel=cancel,
+            pending_reply=pending_reply,
+        )
         _fault_pace("payload", len(payload))
         return
 
@@ -575,26 +1152,15 @@ def _send_file_payload(
                     f"{path.name} changed during transfer "
                     f"(expected {expected_size} bytes)"
                 )
-            view = memoryview(block)
-            offset = 0
-            while offset < len(block):
-                if cancel and cancel():
-                    raise InterruptedError("Transfer cancelled")
-                _check_peer_cancelled(sock)
-                try:
-                    n = sock.send(view[offset:])
-                except socket.timeout:
-                    if cancel and cancel():
-                        raise InterruptedError("Transfer cancelled")
-                    if time.monotonic() - last_progress > stall_timeout_s:
-                        raise TimeoutError("Send stalled")
-                    continue
-                if n <= 0:
-                    raise ConnectionError("Socket closed during send")
-                offset += n
-                last_progress = time.monotonic()
-                if on_chunk:
-                    on_chunk(n)
+            last_progress = _send_span(
+                sock,
+                memoryview(block),
+                stall_timeout_s=stall_timeout_s,
+                last_progress=last_progress,
+                on_chunk=on_chunk,
+                cancel=cancel,
+                pending_reply=pending_reply,
+            )
             remaining -= len(block)
             _fault_pace("payload", len(block))
 
@@ -610,6 +1176,7 @@ def _send_flow_controlled_payload(
     wait_for_credit: bool = False,
     on_chunk: Optional[Callable[[int], None]] = None,
     cancel: Optional[Callable[[], bool]] = None,
+    pending_reply: bytearray | None = None,
 ) -> None:
     """Send q3f blocks; every non-final block must be durably acknowledged."""
     if len(payload) != expected_size:
@@ -618,7 +1185,9 @@ def _send_flow_controlled_payload(
         )
     view = memoryview(payload)
     if wait_for_credit:
-        reply = _recv_reply(sock, ack_timeout_s, cancel=cancel)
+        reply = _recv_reply(
+            sock, ack_timeout_s, cancel=cancel, pending_reply=pending_reply
+        )
         if reply == "cancelled":
             raise InterruptedError("Transfer cancelled on Spectrum")
         if reply != "ok":
@@ -631,10 +1200,13 @@ def _send_flow_controlled_payload(
             stall_timeout_s=stall_timeout_s,
             on_chunk=on_chunk,
             cancel=cancel,
+            pending_reply=pending_reply,
         )
         _fault_pace("payload", end - offset)
         if end < len(view):
-            reply = _recv_reply(sock, ack_timeout_s, cancel=cancel)
+            reply = _recv_reply(
+                sock, ack_timeout_s, cancel=cancel, pending_reply=pending_reply
+            )
             if reply == "cancelled":
                 raise InterruptedError("Transfer cancelled on Spectrum")
             if reply != "ok":
@@ -746,17 +1318,20 @@ def wait_until_ready(
     required_capabilities: Collection[str] = ("q3",),
 ) -> ProbeResult:
     """Retry the existing handshake while the server recovers or reloads."""
+    def sleep_cancellable(delay_ms: int) -> None:
+        remaining_ms = max(0, delay_ms)
+        while remaining_ms:
+            if cancel and cancel():
+                raise InterruptedError("Probe cancelled")
+            step_ms = min(50, remaining_ms) if cancel is not None else remaining_ms
+            time.sleep(step_ms / 1000.0)
+            remaining_ms -= step_ms
+
     result = ProbeResult(ProbeStatus.NOT_RUNNING, "Server not ready", ip=ip, port=port)
-    remaining_ms = max(0, initial_delay_ms)
-    while remaining_ms:
-        if cancel and cancel():
-            return result
-        step_ms = min(50, remaining_ms)
-        time.sleep(step_ms / 1000.0)
-        remaining_ms -= step_ms
+    sleep_cancellable(initial_delay_ms)
     for attempt in range(max(1, attempts)):
         if cancel and cancel():
-            return result
+            raise InterruptedError("Probe cancelled")
         result = probe(
             ip,
             port=port,
@@ -768,9 +1343,7 @@ def wait_until_ready(
         if result.status in {ProbeStatus.INVALID_IP, ProbeStatus.ERROR}:
             return result
         if attempt + 1 < attempts:
-            if cancel and cancel():
-                return result
-            time.sleep(max(0, retry_ms) / 1000.0)
+            sleep_cancellable(retry_ms)
     return result
 
 
@@ -879,6 +1452,7 @@ def _validate_transfer_file(path: Path) -> int:
 def build_remote_path_map(
     items: Sequence[str | Path],
     *,
+    existing: Sequence[tuple[str, str]] = (),
     skipped: list[str] | None = None,
     captured_sizes: dict[str, int] | None = None,
     cancel: Optional[Callable[[], bool]] = None,
@@ -893,10 +1467,20 @@ def build_remote_path_map(
 
     Skips VCS/tooling directories (``.git``, ``node_modules``, …). With no
     ``skipped`` list, an invalid, overlong, empty, unavailable, or oversized
-    child raises; when provided, those children are omitted and their reasons
-    are appended (GUI can summarize).
+    child raises; when provided, those children and missing selections in a
+    multi-selection are omitted with reasons (GUI can summarize). Repeated
+    local paths keep their first requested remote path. ``existing`` preserves
+    queued files and the remote directories already assigned to their roots.
     """
-    raw: list[tuple[Path, list[str]]] = []
+
+    def walk_error(exc: OSError) -> None:
+        if cancel and cancel():
+            raise InterruptedError("Import cancelled")
+        if skipped is None:
+            raise exc
+        skipped.append(f"Skipped folder {exc.filename}: {exc.strerror or exc}")
+
+    raw: dict[Path, list[str]] = {}
     for item in items:
         if cancel and cancel():
             raise InterruptedError("Import cancelled")
@@ -922,7 +1506,7 @@ def build_remote_path_map(
                 skipped.append(f"Skipped folder {p.name}: {exc}")
                 continue
             # Prune tooling and invalid dirs before walking their descendants.
-            for dirpath, dirnames, filenames in os.walk(p, topdown=True):
+            for dirpath, dirnames, filenames in os.walk(p, topdown=True, onerror=walk_error):
                 if cancel and cancel():
                     raise InterruptedError("Import cancelled")
                 base = Path(dirpath)
@@ -973,7 +1557,7 @@ def build_remote_path_map(
                         continue
                     if captured_sizes is not None:
                         captured_sizes[str(child)] = size
-                    raw.append((child, list(parts)))
+                    raw.setdefault(child, parts)
         elif p.is_file():
             try:
                 preview = adapt_remote_component(p.name)
@@ -986,9 +1570,11 @@ def build_remote_path_map(
                 continue
             if captured_sizes is not None:
                 captured_sizes[str(p)] = size
-            raw.append((p, [preview]))
+            raw.setdefault(p, [preview])
         else:
-            raise FileNotFoundError(f"Not found: {item}")
+            if skipped is None or len(items) == 1:
+                raise FileNotFoundError(f"Not found: {item}")
+            skipped.append(f"Skipped path {item}: Not found")
 
     if not raw and skipped:
         return []
@@ -998,9 +1584,19 @@ def build_remote_path_map(
             f"or all remote paths exceed {C.MAX_REL_PATH_LEN} characters)"
         )
 
-    entries = [(str(path), parts) for path, parts in raw]
-    name_map = resolve_remote_path_collisions(entries, max_len=C.MAX_REL_PATH_LEN)
-    planned = [(path, name_map[str(path)]) for path, _parts in raw]
+    planner = RequestedRemoteNames(existing)
+    planned: list[tuple[Path, str]] = []
+    for path, parts in raw.items():
+        if cancel and cancel():
+            raise InterruptedError("Import cancelled")
+        try:
+            remote = planner.add(str(path), parts)
+        except ValueError as exc:
+            if skipped is None:
+                raise
+            skipped.append(f"Skipped file {path}: {exc}")
+            continue
+        planned.append((path, remote))
     return group_by_remote_dir(planned)
 
 
@@ -1119,7 +1715,7 @@ def _validated_queue_sizes(paths: Sequence[Path]) -> list[int]:
     return [_validate_transfer_file(path) for path in paths]
 
 
-def validate_server_payload(path: str | Path) -> None:
+def validate_server_payload(path: str | Path, *, target: str | None = None) -> None:
     """Reject files that cannot be loaded as a BridgeZX server payload."""
     payload = Path(path)
     size = payload.stat().st_size
@@ -1135,6 +1731,12 @@ def validate_server_payload(path: str | Path) -> None:
     signature = header[3:7]
     if signature not in (b"BRX1", b"BRN1"):
         raise ValueError(f"{payload.name} is not a BridgeZX/BridgeNext server payload")
+    if target is not None:
+        expected = {"classic": b"BRX1", "next": b"BRN1"}[target]
+        if signature != expected:
+            raise ValueError(
+                f"{payload.name} is for the wrong target: {target} requires {expected.decode()}"
+            )
     max_size = (
         C.BRZXN_PAYLOAD_MAX_BYTES
         if signature == b"BRN1"
@@ -1156,19 +1758,21 @@ def validate_server_payload(path: str | Path) -> None:
         raise ValueError(f"{payload.name} has an invalid BridgeZX entry point")
 
 
-def validate_transfer_plan(paths: Sequence[Path], name_map: dict[str, str]) -> None:
+def validate_transfer_plan(
+    paths: Sequence[Path],
+    name_map: dict[str, str],
+    target: str | None = None,
+) -> None:
     """Keep reserved BRZX autoupdate solo (exact leaf BRZX, no '/')."""
     updates = [path for path in paths if is_brzx_autoupdate_name(name_map[str(path)])]
     if not updates:
         return
     if len(paths) != 1 or len(updates) != 1:
         raise ValueError("BRZX autoupdate must be sent alone")
-    validate_server_payload(updates[0])
+    validate_server_payload(updates[0], target=target)
 
 
-def _manifest_rejected_message(_manifest_body: bytes) -> str:
-    """Return a user-facing setup failure without exposing wire details."""
-    return "Server rejected the transfer setup; update the server and retry"
+_MANIFEST_REJECTED_MESSAGE = "Server rejected the transfer setup; update the server and retry"
 
 
 def _acquire_batch_connection(
@@ -1304,6 +1908,7 @@ def _run_prepared_batch(
     expected_version: str | None,
     expected_capabilities: Collection[str],
     handshake_target: str | None = None,
+    require_long_names: bool = False,
 ) -> _BatchOutcome:
     """Run one complete handshake/connection/manifest/files lifecycle."""
     batch_file_total = len(batch.paths)
@@ -1384,8 +1989,12 @@ def _run_prepared_batch(
             raise _HandshakeMismatch(
                 "Server does not advertise BRXQ v3; install the matching server payload"
             )
+        if require_long_names and C.LONG_NAMES_CAPABILITY not in (capabilities or ()):
+            # The connected receiver must still accept the planned long names.
+            raise _HandshakeMismatch("Server no longer stores long names; probe it again")
 
         setup_reply = "ok"
+        pending_reply = bytearray()
         # BRZX is the sole control transfer that skips the queue setup frame.
         if not is_update:
             assert manifest_header is not None and batch.manifest_body is not None
@@ -1405,6 +2014,7 @@ def _run_prepared_batch(
                     manifest_header,
                     stall_timeout_s=stall_s,
                     cancel=cancel,
+                    pending_reply=pending_reply,
                 )
                 _send_flow_controlled_payload(
                     sock,
@@ -1415,6 +2025,7 @@ def _run_prepared_batch(
                     block_bytes=flow_block_bytes,
                     wait_for_credit="q3f1k" in (capabilities or ()),
                     cancel=cancel,
+                    pending_reply=pending_reply,
                 )
             else:
                 _send_all(
@@ -1422,12 +2033,17 @@ def _run_prepared_batch(
                     manifest_header + batch.manifest_body,
                     stall_timeout_s=stall_s,
                     cancel=cancel,
+                    pending_reply=pending_reply,
                 )
-            setup_reply = _recv_reply(sock, ack_s, cancel=cancel)
+            setup_reply = _recv_reply(
+                sock, ack_s, cancel=cancel, pending_reply=pending_reply
+            )
+        if setup_reply == "cancelled":
+            raise InterruptedError("Transfer cancelled on Spectrum")
         if setup_reply == "er":
             return _BatchOutcome(
                 False,
-                _manifest_rejected_message(batch.manifest_body or b""),
+                _MANIFEST_REJECTED_MESSAGE,
             )
         if setup_reply != "ok":
             if _cancelled():
@@ -1515,6 +2131,13 @@ def _run_prepared_batch(
                         total=batch_file_total,
                         name=leaf_of(spectrum_name),
                     )
+            packed_blocks = (
+                compressed_blocks(payload_snapshot[0], grouped='z2' in (capabilities or ()), cancel=cancel)
+                if not is_update and "z1" in (capabilities or ())
+                else []
+            )
+            if packed_blocks:
+                header = compressed_file_header(header)
             report(
                 f"File {global_index}/{total_files}: {spectrum_name} ({plen} bytes)",
                 phase="file",
@@ -1525,19 +2148,29 @@ def _run_prepared_batch(
                 if total_payload
                 else 0,
             )
-            _send_all(sock, header, stall_timeout_s=stall_s, cancel=cancel)
+            _send_all(
+                sock,
+                header,
+                stall_timeout_s=stall_s,
+                cancel=cancel,
+                pending_reply=pending_reply,
+            )
             _fault_pace("header", len(header))
             file_payload_start = progress_state.bytes_sent
             awaiting_reply = False
 
             def on_payload(
                 count: int,
+                wire_count: int | None = None,
                 _name=spectrum_name,
                 _idx=global_index,
                 _plen=plen,
             ) -> None:
                 nonlocal awaiting_reply
                 progress_state.bytes_sent += count
+                progress_state.wire_bytes_sent += (
+                    count if wire_count is None else wire_count
+                )
                 if progress_state.bytes_sent - file_payload_start >= _plen:
                     awaiting_reply = True
                 elapsed = max(0.001, time.monotonic() - progress_state.started_at)
@@ -1568,7 +2201,25 @@ def _run_prepared_batch(
                 )
 
             try:
-                if C.FLOW_CONTROL_CAPABILITIES.intersection(capabilities or ()):
+                if packed_blocks:
+                    for block in packed_blocks:
+                        credit = _recv_reply(
+                            sock, ack_s, cancel=cancel, pending_reply=pending_reply
+                        )
+                        if credit == "cancelled":
+                            raise InterruptedError("Transfer cancelled on Spectrum")
+                        if credit != "ok":
+                            raise ConnectionError(f"Compression credit unavailable ({credit})")
+                        _send_all(
+                            sock,
+                            block,
+                            stall_timeout_s=stall_s,
+                            cancel=cancel,
+                            pending_reply=pending_reply,
+                        )
+                        on_payload(int.from_bytes(block[2:4], 'little'), len(block))
+                        _fault_pace("payload", len(block))
+                elif C.FLOW_CONTROL_CAPABILITIES.intersection(capabilities or ()):
                     _send_flow_controlled_payload(
                         sock,
                         payload_snapshot[0],
@@ -1579,6 +2230,7 @@ def _run_prepared_batch(
                         wait_for_credit="q3f1k" in (capabilities or ()),
                         on_chunk=on_payload,
                         cancel=cancel,
+                        pending_reply=pending_reply,
                     )
                 else:
                     _send_file_payload(
@@ -1589,9 +2241,12 @@ def _run_prepared_batch(
                         on_chunk=on_payload,
                         cancel=cancel,
                         payload=payload_snapshot[0] if payload_snapshot else None,
+                        pending_reply=pending_reply,
                     )
                 awaiting_reply = True
-                reply = _recv_reply(sock, ack_s, cancel=cancel)
+                reply = _recv_reply(
+                    sock, ack_s, cancel=cancel, pending_reply=pending_reply
+                )
             except KeyboardInterrupt:
                 if awaiting_reply:
                     raise KeyboardInterrupt(
@@ -1642,13 +2297,24 @@ def _run_prepared_batch(
                     except OSError:
                         pass
                     sock = None
-                    ready = wait_until_ready(
-                        ip,
-                        port=port,
-                        initial_delay_ms=C.UPDATE_RESTART_GRACE_MS,
-                        cancel=cancel,
-                        required_capabilities=expected_capabilities,
-                    )
+                    try:
+                        ready = wait_until_ready(
+                            ip,
+                            port=port,
+                            initial_delay_ms=C.UPDATE_RESTART_GRACE_MS,
+                            cancel=cancel,
+                            required_capabilities=expected_capabilities,
+                        )
+                    except InterruptedError:
+                        return unknown_result(
+                            spectrum_name,
+                            "Update installed; server reachability after delivery "
+                            "unconfirmed (verification cancelled)",
+                        )
+                    except KeyboardInterrupt:
+                        raise KeyboardInterrupt(
+                            "Update installed; verification interrupted"
+                        ) from None
                     if ready.status is not ProbeStatus.READY:
                         return unknown_result(
                             spectrum_name,
@@ -1788,8 +2454,13 @@ def send_queue(
     expected_target: str | None = None,
     expected_version: str | None = None,
     expected_capabilities: Collection[str] = ("q3",),
+    long_names: bool = False,
 ) -> TransferResult:
-    """Send one logical queue through transparent contiguous wire sessions."""
+    """Send one logical queue through transparent contiguous wire sessions.
+
+    ``long_names`` reports the caller's probe; without ``target`` the probe
+    made here decides whether Classic stores long names.
+    """
     ip = ip.strip()
     if not validate_ip(ip):
         return TransferResult(False, "Invalid IP address")
@@ -1856,6 +2527,7 @@ def send_queue(
         if identity.target not in {"classic", "next"}:
             return TransferResult(False, "Server target is unknown")
         target = identity.target
+        long_names = C.LONG_NAMES_CAPABILITY in identity.capabilities
     if expected_target is not None and target != expected_target:
         return TransferResult(
             False,
@@ -1866,7 +2538,10 @@ def send_queue(
         # Materialize and validate target-specific paths exactly once. All
         # batches reference these immutable names, preserving logical queue
         # order and collisions.
-        manifest_names = materialize_remote_paths(requested_names, target)
+        long_names = long_names and target == "classic"
+        manifest_names = materialize_remote_paths(
+            requested_names, target, long_names=long_names
+        )
         # Autoupdate reservation is based on the user-requested spelling.  A
         # Classic materialization may uppercase a normal ``brzx`` data leaf;
         # that must not turn ordinary queue data into control traffic.
@@ -1874,7 +2549,7 @@ def send_queue(
             str(path): remote
             for path, remote in zip(file_paths, requested_names)
         }
-        validate_transfer_plan(file_paths, logical_name_map)
+        validate_transfer_plan(file_paths, logical_name_map, target=target)
         total_files = len(file_paths)
         total_payload = sum(sizes)
         is_update = total_files == 1 and is_brzx_autoupdate_name(requested_names[0])
@@ -1975,10 +2650,10 @@ def send_queue(
     ) -> None:
         elapsed = max(0.001, time.monotonic() - state.started_at)
         if speed_kbs is None:
-            speed_kbs = state.bytes_sent / elapsed / 1024.0 if state.bytes_sent else 0.0
+            speed_kbs = state.bytes_sent / elapsed / 1024.0
         if eta_s is None:
             remaining = max(0, total_payload - state.bytes_sent)
-            rate = speed_kbs * 1024.0
+            rate = state.bytes_sent / elapsed
             eta_s = remaining / rate if rate > 0 else -1.0
         log(msg)
         if info is not None:
@@ -2003,13 +2678,10 @@ def send_queue(
                 )
             )
 
-    def report(msg: str, **kw) -> None:
-        emit(msg, **kw)
-
     def report_outcome(msg: str, **kw) -> None:
         """Do not let a simultaneous cancel overwrite a classified outcome."""
         try:
-            report(msg, **kw)
+            emit(msg, **kw)
         except InterruptedError:
             pass
 
@@ -2025,7 +2697,7 @@ def send_queue(
                 total_files=total_files,
                 total_payload=total_payload,
                 progress_state=state,
-                report=report,
+                report=emit,
                 report_outcome=report_outcome,
                 cancel=cancel,
                 active_sock=active_sock,
@@ -2037,6 +2709,7 @@ def send_queue(
                 expected_version=expected_version,
                 expected_capabilities=expected_capabilities,
                 handshake_target=target,
+                require_long_names=long_names and not is_update,
             )
         except InterruptedError:
             if not is_update and batch.ordinal > 1 and op_id:
@@ -2062,6 +2735,7 @@ def send_queue(
                 bytes_sent=state.bytes_sent,
                 elapsed_s=elapsed,
                 outcome_unknown=True,
+                wire_bytes_sent=state.wire_bytes_sent,
             )
         if not outcome.ok and not outcome.completed_with_errors:
             message = outcome.message
@@ -2087,6 +2761,7 @@ def send_queue(
                 bytes_sent=state.bytes_sent,
                 elapsed_s=elapsed,
                 queue_invalid=outcome.local_invalid and files_sent == 0,
+                wire_bytes_sent=state.wire_bytes_sent,
             )
 
     elapsed = time.monotonic() - state.started_at
@@ -2118,6 +2793,7 @@ def send_queue(
             bytes_sent=state.bytes_sent,
             elapsed_s=elapsed,
             completed_with_errors=True,
+            wire_bytes_sent=state.wire_bytes_sent,
         )
     if is_update:
         message = (
@@ -2142,7 +2818,128 @@ def send_queue(
         files_failed=files_failed,
         bytes_sent=state.bytes_sent,
         elapsed_s=elapsed,
+        wire_bytes_sent=state.wire_bytes_sent,
     )
+
+
+# The loader is an ordinary queue file; only the second transfer requests a restart.
+STAGED_LOADER = {"classic": "BRZX.LDR", "next": "BRZXN.LDR"}
+
+
+def send_server_update(
+    ip: str,
+    payload: Path,
+    *,
+    target: str,
+    loader: Path | None = None,
+    port: int = C.LAIN_PORT,
+    progress: ProgressCb | None = None,
+    cancel: Callable[[], bool] | None = None,
+    active_sock: list | None = None,
+    expected_version: str | None = None,
+    expected_capabilities: Collection[str] = ("q3",),
+    sender=send_queue,
+) -> TransferResult:
+    """Install validated local files, then check the restarted server again after settling."""
+    if target not in STAGED_LOADER:
+        raise ValueError(f"Unknown server target: {target}")
+    validate_server_payload(payload, target=target)
+    if loader is not None:
+        size = loader.stat().st_size
+        with loader.open("rb") as stream:
+            prefix = stream.read(0x2005)
+        is_next = (
+            prefix[0x0C:0x0E] == b"TM"
+            and prefix[0x2000:0x2004] == b"BRL2"
+            and len(prefix) == 0x2005
+        )
+        if target == "next" and (not is_next or size > C.MAX_SINGLE_FILE_BYTES):
+            raise ValueError(f"{loader.name} is not a Next loader")
+        if target == "classic" and not 0 < size <= 0x2000:
+            raise ValueError(f"{loader.name} is not a Classic loader")
+
+    options = dict(
+        port=port,
+        progress=progress,
+        cancel=cancel,
+        active_sock=active_sock,
+        target=target,
+        expected_target=target,
+    )
+    staged_loader_name = STAGED_LOADER[target] if loader is not None else None
+    if loader is not None:
+        if progress:
+            progress(f"Sending loader as {staged_loader_name}...")
+        stage = sender(ip, [loader], remote_names=[staged_loader_name], **options)
+        if not stage.ok:
+            # Even an uncertain .LDR receipt cannot have activated the payload.
+            return TransferResult(
+                False, f"Loader staging unconfirmed; payload not sent: {stage.message}"
+            )
+    if cancel and cancel():
+        raise InterruptedError("Update cancelled before sending the payload")
+    if progress:
+        progress("Sending server payload as BRZX...")
+    result = sender(
+        ip,
+        [payload],
+        remote_names=["BRZX"],
+        expected_version=expected_version,
+        expected_capabilities=expected_capabilities,
+        **options,
+    )
+    if not result.ok:
+        if staged_loader_name is not None:
+            return TransferResult(
+                False,
+                f"{result.message} (staged loader {staged_loader_name} remains on the SD card)",
+                files_sent=result.files_sent,
+                files_failed=result.files_failed,
+                bytes_sent=result.bytes_sent,
+                elapsed_s=result.elapsed_s,
+                outcome_unknown=result.outcome_unknown,
+                queue_invalid=result.queue_invalid,
+                completed_with_errors=result.completed_with_errors,
+                wire_bytes_sent=result.wire_bytes_sent,
+            )
+        return result
+    try:
+        settled = wait_until_ready(
+            ip,
+            port=port,
+            attempts=1,
+            initial_delay_ms=int(C.UPDATE_SETTLE_S * 1000),
+            cancel=cancel,
+            required_capabilities=expected_capabilities,
+        )
+    except InterruptedError:
+        return TransferResult(
+            False,
+            "Update delivered; final verification cancelled",
+            outcome_unknown=True,
+        )
+    except KeyboardInterrupt:
+        raise KeyboardInterrupt(
+            "Update installed; verification interrupted"
+        ) from None
+    if (
+        settled.status is not ProbeStatus.READY
+        or settled.target != target
+        or (
+            expected_version is not None
+            and not _same_server_version(settled.version, expected_version)
+        )
+    ):
+        return TransferResult(
+            False,
+            f"Update delivered; stable restart of the expected server unconfirmed ({settled.message})",
+            outcome_unknown=True,
+        )
+    if progress:
+        progress(
+            f"Server still ready after {C.UPDATE_SETTLE_S:.0f}s: {settled.version}"
+        )
+    return result
 
 
 def default_progress_printer(msg: str) -> None:

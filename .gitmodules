@@ -1,0 +1,3 @@
+[submodule "vendor/UartZX"]
+	path = vendor/UartZX
+	url = https://github.com/IgnacioMonge/UartZX.git

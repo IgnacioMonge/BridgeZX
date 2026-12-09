@@ -8,7 +8,8 @@ NET = (Path(__file__).parents[1] / "modules" / "net.asm").read_text()
 class TestCrcReceiveFusion(unittest.TestCase):
     def test_only_complete_payload_chunks_commit_inline_crc(self):
         recv = NET.split(".readChunk:", 1)[1].split(".maybeClosedPrefix:", 1)[0]
-        self.assertEqual(recv.count("xor d"), 2)
+        # Classic fast path, Next direct path, Next bytes captured during the write.
+        self.assertEqual(recv.count("xor d"), 3)
         generic = recv.split(".gen_recv_got_byte:", 1)[1]
         self.assertIn("IFDEF NEXT_UART", generic)
         self.assertIn("xor d", generic)
@@ -35,7 +36,7 @@ class TestCrcReceiveFusion(unittest.TestCase):
         self.assertLess(payload.index("xfer_poll_divider"), payload.index("CrcUpdateBuf"))
         self.assertLess(payload.index("CrcUpdateBuf"), payload.index("writeChunkPtr"))
 
-        counters = NET.split("UpdateCountersBC:", 1)[1].split("; Post-ACK", 1)[0]
+        counters = NET.split("UpdateCountersBC:", 1)[1].split("sendAck:", 1)[0]
         self.assertNotIn("call addDoneBC", counters)
         self.assertEqual(counters.count("ld de, 0"), 1)
 

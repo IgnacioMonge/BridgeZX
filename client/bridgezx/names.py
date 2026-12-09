@@ -18,6 +18,11 @@ _REMOTE_RESERVED = frozenset('*?<>|":')
 # but F_UNLINK then fails to resolve that same path. Adapt it before collision
 # planning so failed-CRC cleanup remains reliable and the preview is exact.
 _ESXDOS_UNSAFE_ASCII = frozenset("`")
+_WINDOWS_RESERVED_LEAVES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
 _UNICODE_ASCII_EXPANSIONS = str.maketrans(
     {
         "ß": "ss",
@@ -48,7 +53,9 @@ def adapt_remote_component(component: str) -> str:
     expanded, and characters without an ASCII representation become ``_``.
     ASCII spelling, case, spaces, dots, and reserved characters are otherwise
     left untouched, except for bytes known to be asymmetric across esxDOS file
-    operations (currently backtick), which become ``_``.
+    operations (currently backtick), which become ``_``. A trailing dot also
+    becomes ``_``: esxDOS resolves ``NAME.`` as ``NAME``, so the Spectrum
+    rejects such a component.
     """
     if not isinstance(component, str) or not component:
         raise ValueError("Empty path component")
@@ -64,7 +71,12 @@ def adapt_remote_component(component: str) -> str:
             if ord(char) < 0x80 and char not in _ESXDOS_UNSAFE_ASCII
             else "_"
         )
-    return "".join(out) or "_"
+    adapted = "".join(out) or "_"
+    return (
+        adapted[:-1] + "_"
+        if adapted.endswith(".") and not adapted.startswith(".")
+        else adapted
+    )
 
 
 def adapt_remote_path(remote: str) -> str:
@@ -128,9 +140,27 @@ def validate_remote_path(remote: str, *, max_len: int = C.MAX_REL_PATH_LEN) -> N
             raise ValueError(f"Invalid path component {part!r} in: {remote}")
 
 
+def validate_received_leaf(name: str) -> None:
+    """Validate one portable PC destination leaf without rewriting it."""
+    validate_remote_path(name, max_len=C.MAX_REL_PATH_LEN)
+    if "/" in name:
+        raise ValueError("Received name must be a single path component")
+    if name.endswith((" ", ".")):
+        raise ValueError("Received name has an unsafe Windows suffix")
+    if name.split(".", 1)[0].rstrip(" .").upper() in _WINDOWS_RESERVED_LEAVES:
+        raise ValueError("Received name is reserved on Windows")
+
+
+def validate_received_path(name: str) -> None:
+    """Validate a queued destination: a leaf below any number of folders."""
+    validate_remote_path(name, max_len=C.MAX_REL_PATH_LEN)
+    for part in name.split("/"):
+        validate_received_leaf(part)
+
+
 def is_brzx_autoupdate_name(remote: str) -> bool:
     """True only for reserved solo autoupdate name BRZX (leaf, no '/')."""
-    return remote == "BRZX" and "/" not in remote
+    return remote == "BRZX"
 
 
 def leaf_of(remote_path: str) -> str:
@@ -165,60 +195,86 @@ def resolve_remote_path_collisions(
     is added only for an exact remote collision and is placed before the leaf's
     extension.
     """
+    planner = RequestedRemoteNames(max_len=max_len)
     result: dict[str, str] = {}
-    used: set[str] = set()
-    # local dir -> resolved remote dir path
-    dir_remote: dict[str, str] = {}
-    # remote parent -> {remote child name: local dir that owns it}
-    dir_taken: dict[str, dict[str, str]] = {}
-
     for key, parts in entries:
-        _check_raw_parts(parts)
-
-        remote_parent = ""
-        for depth, raw in enumerate(parts[:-1]):
-            local_dir = _local_dir_at(key, parts, depth)
-            resolved = dir_remote.get(local_dir)
-            if resolved is None:
-                taken = dir_taken.setdefault(remote_parent, {})
-                suffix = 0
-                name = raw
-                while taken.get(name, local_dir) != local_dir:
-                    suffix += 1
-                    name = suffix_remote_component(raw, suffix)
-                if taken.get(name, local_dir) != local_dir:
-                    raise ValueError(
-                        f"Cannot resolve remote directory collision for {raw!r}"
-                    )
-                taken[name] = local_dir
-                resolved = f"{remote_parent}/{name}" if remote_parent else name
-                dir_remote[local_dir] = resolved
-            remote_parent = resolved
-
-        suffix = 0
-        leaf = parts[-1]
-        remote = f"{remote_parent}/{leaf}" if remote_parent else leaf
-        while remote in used:
-            suffix += 1
-            leaf = suffix_remote_component(parts[-1], suffix)
-            remote = f"{remote_parent}/{leaf}" if remote_parent else leaf
-        if remote in used:
-            raise ValueError(f"Cannot resolve remote path collision for {key}")
-        validate_remote_path(remote, max_len=max_len)
-        used.add(remote)
-        result[key] = remote
-
+        result[key] = planner.add(key, parts)
     return result
 
 
+class RequestedRemoteNames:
+    """Allocate incremental imports while preserving queued files and folders.
+
+    Existing entries contain their visible remote paths; ``add`` takes raw
+    name components. No filesystem access is needed. A rejected file reserves
+    no names, so subsequent valid files get the same names as a clean import.
+    """
+
+    def __init__(
+        self,
+        existing: Iterable[tuple[str, str]] = (),
+        *,
+        max_len: int = C.MAX_REL_PATH_LEN,
+    ) -> None:
+        self._max_len = max_len
+        self._remotes = dict(existing)
+        self._used = set(self._remotes.values())
+        self._dir_remote: dict[str, str] = {}
+        self._dir_taken: dict[str, set[str]] = {}
+        for key, remote in self._remotes.items():
+            parts = remote.split("/")
+            parent = ""
+            for depth, name in enumerate(parts[:-1]):
+                resolved = f"{parent}/{name}" if parent else name
+                self._dir_remote.setdefault(_local_dir_at(key, parts, depth), resolved)
+                self._dir_taken.setdefault(parent, set()).add(name)
+                parent = resolved
+
+    def add(self, key: str, parts: Sequence[str]) -> str:
+        if key in self._remotes:
+            return self._remotes[key]
+        _check_raw_parts(parts)
+        new_dirs: list[tuple[str, str, str, str]] = []
+        remote_parent = ""
+        for depth, raw in enumerate(parts[:-1]):
+            local_dir = _local_dir_at(key, parts, depth)
+            resolved = self._dir_remote.get(local_dir)
+            if resolved is None:
+                taken = self._dir_taken.get(remote_parent, ())
+                suffix = 0
+                name = raw
+                while name in taken:
+                    suffix += 1
+                    name = suffix_remote_component(raw, suffix)
+                resolved = f"{remote_parent}/{name}" if remote_parent else name
+                new_dirs.append((local_dir, remote_parent, name, resolved))
+            remote_parent = resolved
+
+        remote = f"{remote_parent}/{parts[-1]}" if remote_parent else parts[-1]
+        remote = unique_requested_remote(
+            remote, self._used, max_len=self._max_len, max_suffix=None
+        )
+        validate_remote_path(remote, max_len=self._max_len)
+        for local_dir, parent, name, resolved in new_dirs:
+            self._dir_remote[local_dir] = resolved
+            self._dir_taken.setdefault(parent, set()).add(name)
+        self._used.add(remote)
+        self._remotes[key] = remote
+        return remote
+
+
 def materialize_remote_paths(
-    logical_paths: Sequence[str], target: str | None
+    logical_paths: Sequence[str], target: str | None, *, long_names: bool = False
 ) -> list[str]:
     """Return target-specific stored paths, preserving input order.
 
-    Unicode is first adapted to deterministic ASCII. Classic then uses DOS 8.3
-    aliases per remote parent; Next keeps the adapted long spelling. Allocation
-    is sorted so aliases do not depend on queue order.
+    Unicode is first adapted to deterministic ASCII. Next keeps the adapted
+    long spelling, and so does Classic when ``long_names`` says its esxDOS
+    stores long names. Otherwise, and for a component esxDOS cannot create
+    (over 65 characters), Classic uses a DOS 8.3 alias per remote parent.
+    A Classic long-name queue with a path over esxDOS's 126 bytes is
+    materialized entirely as 8.3.
+    Allocation is sorted so aliases do not depend on queue order.
     """
     if target not in {"classic", "next"}:
         raise ValueError("Unknown server target")
@@ -270,7 +326,18 @@ def materialize_remote_paths(
             ),
         )
         for kind, raw, node in entries:
-            if target == "classic":
+            alias = None
+            if target == "next" or long_names:
+                suffix = 0
+                alias = raw
+                while alias.casefold() in used:
+                    suffix += 1
+                    if suffix > 999:
+                        raise ValueError(f"Cannot resolve remote path collision: {raw}")
+                    alias = suffix_remote_component(raw, suffix)
+                if target == "classic" and len(alias) > C.ESXDOS_LFN_MAX:
+                    alias = None
+            if alias is None:
                 base_alias = normalize_filename(raw)
                 base_key = (parent, base_alias.casefold())
                 suffix = next_suffix_by_parent_base.get(base_key, 0)
@@ -286,14 +353,6 @@ def materialize_remote_paths(
                         next_suffix_by_parent_base[base_key] = suffix + 1
                         break
                     suffix += 1
-            else:
-                suffix = 0
-                alias = raw
-                while alias.casefold() in used:
-                    suffix += 1
-                    if suffix > 999:
-                        raise ValueError(f"Cannot resolve remote path collision: {raw}")
-                    alias = suffix_remote_component(raw, suffix)
             used.add(alias.casefold())
             if kind == "dir":
                 dir_alias[node] = alias  # type: ignore[index]
@@ -310,6 +369,14 @@ def materialize_remote_paths(
                 leaf_alias[path],
             ]
         )
+        if (
+            long_names
+            and target == "classic"
+            and len(actual.encode("ascii")) > C.ESXDOS_PATH_MAX
+        ):
+            # shortcut: one 127-byte path sends the whole queue as 8.3; fall
+            # back per path instead if such queues stop being rare.
+            return materialize_remote_paths(paths, target)
         validate_remote_path(actual, max_len=C.MAX_REL_PATH_LEN)
         folded = actual.casefold()
         if folded in actual_seen:
@@ -337,6 +404,29 @@ def suffix_remote_component(component: str, suffix: int) -> str:
     if dot and stem:
         return f"{stem}{suffix}{dot}{ext}"
     return f"{component}{suffix}"
+
+
+def unique_requested_remote(
+    remote: str, used: set[str], *, max_len: int = C.MAX_REL_PATH_LEN,
+    max_suffix: int | None = 999,
+) -> str:
+    """Suffix exact requested-path duplicates without changing spelling."""
+    if remote not in used:
+        return remote
+    if "/" in remote:
+        parent, leaf = remote.rsplit("/", 1)
+        prefix = f"{parent}/"
+    else:
+        leaf = remote
+        prefix = ""
+    suffix = 1
+    while max_suffix is None or suffix <= max_suffix:
+        candidate = f"{prefix}{suffix_remote_component(leaf, suffix)}"
+        if candidate not in used:
+            validate_remote_path(candidate, max_len=max_len)
+            return candidate
+        suffix += 1
+    raise ValueError(f"Cannot resolve remote path collision for {remote}")
 
 
 def format_spectrum_size(num_bytes: int) -> str:

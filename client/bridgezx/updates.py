@@ -1,26 +1,36 @@
-"""Fetch and apply digest-verified BridgeZX server release payloads."""
+"""Fetch and apply digest-verified BridgeZX server releases."""
 
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import platform
 import re
 import ssl
+import stat
 import sys
 import tempfile
+import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import (
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    Request,
+    build_opener,
+    urlopen,
+)
 
 import certifi
 
 from . import constants as C
-from .transfer import TransferResult, send_queue, validate_server_payload
-from .versions import WIRE_PROTOCOL
+from .transfer import TransferResult, send_queue, send_server_update
+from .versions import WIRE_PROTOCOL, version_key as _version_key
 
 
 RELEASE_URL = "https://api.github.com/repos/IgnacioMonge/BridgeZX/releases/latest"
@@ -28,14 +38,15 @@ REQUEST_TIMEOUT_S = 10.0
 MAX_RELEASE_JSON_BYTES = 256 * 1024
 UPDATE_MANIFEST_NAME = "bridgezx-update.json"
 MAX_UPDATE_MANIFEST_BYTES = 64 * 1024
+MAX_SERVER_PACKAGE_BYTES = 2 * C.MAX_SINGLE_FILE_BYTES
 MAX_CLIENT_ASSET_BYTES = 512 * 1024 * 1024
 _VERSION_RE = re.compile(r"v?(\d+(?:\.\d+)+)\Z")
 _DIGEST_RE = re.compile(r"sha256:([0-9a-fA-F]{64})\Z")
 _PROTOCOL_RE = re.compile(r"q([1-9]\d*)\Z")
 _SERVER_ASSET_RE = re.compile(r"(brzx|brzxn)-(\d+(?:\.\d+)+)\.bin\Z")
 _TARGETS = {
-    "classic": ("brzx.bin", b"BRX1", C.BRZX_PAYLOAD_MAX_BYTES),
-    "next": ("brzxn.bin", b"BRN1", C.BRZXN_PAYLOAD_MAX_BYTES),
+    "classic": ("brzx.bin", C.BRZX_PAYLOAD_MAX_BYTES),
+    "next": ("brzxn.bin", C.BRZXN_PAYLOAD_MAX_BYTES),
 }
 _CLIENT_ASSET_SUFFIXES = {
     "windows-x64": "Windows-x64.zip",
@@ -80,6 +91,7 @@ class ClientRelease:
 class ServerRelease:
     version: str
     asset: str
+    package: str | None = None
 
 
 @dataclass(frozen=True)
@@ -110,13 +122,10 @@ class UpdatePlan:
 
 def version_key(version: str) -> tuple[int, ...]:
     """Parse a stable numeric version and normalize insignificant trailing zeroes."""
-    match = _VERSION_RE.fullmatch(version.strip())
-    if not match:
-        raise UpdateError(f"Unsupported release version: {version!r}")
-    parts = [int(part) for part in match.group(1).split(".")]
-    while len(parts) > 1 and parts[-1] == 0:
-        parts.pop()
-    return tuple(parts)
+    try:
+        return _version_key(version)
+    except ValueError as exc:
+        raise UpdateError(str(exc)) from exc
 
 
 def protocol_key(protocol: str) -> int:
@@ -130,7 +139,7 @@ def protocol_key(protocol: str) -> int:
 def _read_bounded(response, limit: int) -> bytes:
     try:
         body = response.read(limit + 1)
-    except (URLError, TimeoutError, OSError) as exc:
+    except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         raise UpdateNetworkError(f"GitHub response failed: {exc}") from exc
     if len(body) > limit:
         raise UpdateError(f"Response exceeds the {limit}-byte limit")
@@ -144,14 +153,39 @@ def _open(opener, request: Request, timeout: float):
         if exc.code == 404:
             raise UpdateError("No published BridgeZX release is available") from exc
         raise UpdateNetworkError(f"GitHub request failed: {exc}") from exc
-    except (URLError, TimeoutError, OSError) as exc:
+    except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         raise UpdateNetworkError(f"GitHub request failed: {exc}") from exc
+
+
+_DEFAULT_URLOPEN = urlopen
+
+
+class _HttpsOnlyRedirectHandler(HTTPRedirectHandler):
+    """Reject HTTP/non-HTTPS redirects before opening the target URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlparse(newurl).scheme.lower() != "https":
+            if fp is not None:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+            raise UpdateError("Release download redirected to a non-HTTPS URL")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _https_urlopen(request: Request, *, timeout: float):
     """Open HTTPS with the CA bundle shipped inside the packaged client."""
+    url = getattr(request, "full_url", None)
+    if isinstance(url, str) and urlparse(url).scheme.lower() != "https":
+        raise UpdateError("Release URL must use HTTPS")
     context = ssl.create_default_context(cafile=certifi.where())
-    return urlopen(request, timeout=timeout, context=context)
+    if urlopen is not _DEFAULT_URLOPEN:
+        return urlopen(request, timeout=timeout, context=context)
+    return build_opener(
+        HTTPSHandler(context=context),
+        _HttpsOnlyRedirectHandler(),
+    ).open(request, timeout=timeout)
 
 
 def current_client_platform(
@@ -185,13 +219,15 @@ def current_client_platform(
 def _asset_limit(name: str) -> int | None:
     if name == UPDATE_MANIFEST_NAME:
         return MAX_UPDATE_MANIFEST_BYTES
-    for asset_name, _signature, max_size in _TARGETS.values():
+    for asset_name, max_size in _TARGETS.values():
         if name == asset_name:
             return max_size
     match = _SERVER_ASSET_RE.fullmatch(name)
     if match:
         target = "classic" if match.group(1) == "brzx" else "next"
-        return _TARGETS[target][2]
+        return _TARGETS[target][1]
+    if name.startswith("BridgeZX-") and name.endswith(("-ZX.zip", "-Next.zip")):
+        return MAX_SERVER_PACKAGE_BYTES
     if name.startswith("BridgeZX-"):
         return MAX_CLIENT_ASSET_BYTES
     return None
@@ -333,14 +369,15 @@ def parse_update_manifest(
         if not isinstance(server_version, str):
             raise UpdateError(f"Update manifest has no {target} server version")
         version_key(server_version)
-        expected_asset = (
-            f"{Path(settings[0]).stem}-{server_version}.bin"
-            if isinstance(server_version, str)
-            else ""
-        )
+        expected_asset = f"{Path(settings[0]).stem}-{server_version}.bin"
         if asset_name != expected_asset or asset_name not in assets:
             raise UpdateError(f"GitHub release is missing exact {target} payload")
-        servers[target] = ServerRelease(server_version, asset_name)
+        package = raw_server.get("package")
+        if "package" in raw_server:
+            suffix = "ZX" if target == "classic" else "Next"
+            if package != f"BridgeZX-{server_version}-{suffix}.zip" or package not in assets:
+                raise UpdateError(f"GitHub release is missing exact {target} server package")
+        servers[target] = ServerRelease(server_version, asset_name, package)
 
     return Release(
         release_version,
@@ -392,7 +429,8 @@ def asset_for_target(release: Release, target: str) -> ReleaseAsset:
         default_name = _TARGETS[target][0]
     except KeyError as exc:
         raise UpdateError(f"Unknown update target: {target}") from exc
-    name = release.servers.get(target, ServerRelease(release.version, default_name)).asset
+    server = release.servers.get(target, ServerRelease(release.version, default_name))
+    name = server.package or server.asset
     try:
         return release.assets[name]
     except KeyError as exc:
@@ -534,7 +572,7 @@ def download_release_asset(
                     raise InterruptedError("Update cancelled")
                 try:
                     chunk = response.read(min(1024 * 1024, asset.size - written + 1))
-                except (URLError, TimeoutError, OSError) as exc:
+                except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                     raise UpdateNetworkError(f"GitHub response failed: {exc}") from exc
                 if not chunk:
                     break
@@ -562,31 +600,49 @@ def download_release_asset(
         raise UpdateError(f"{asset.name} SHA-256 digest does not match GitHub")
 
 
-def _download_payload(
-    asset: ReleaseAsset,
-    target: str,
-    destination: Path,
-    *,
-    opener,
-    timeout: float,
-    download_progress: Callable[[int, int], None] | None = None,
-    cancel: Callable[[], bool] | None = None,
-) -> None:
-    _expected_name, signature, max_size = _TARGETS[target]
-    download_release_asset(
-        asset,
-        destination,
-        max_size=max_size,
-        opener=opener,
-        timeout=timeout,
-        download_progress=download_progress,
-        cancel=cancel,
-    )
-    validate_server_payload(destination)
-    with destination.open("rb") as stream:
-        prefix = stream.read(7)
-    if prefix[3:7] != signature:
-        raise UpdateError(f"Downloaded payload is for the wrong target ({target})")
+def _unpack_server_pair(archive: Path, target: str) -> tuple[Path, Path]:
+    """Read only the two exact release members into caller-owned paths."""
+    stem = "BRZX" if target == "classic" else "DOT/BRZXN"
+    loader = archive.parent / "loader"
+    payload = archive.parent / "BRZX"
+    try:
+        with zipfile.ZipFile(archive) as package:
+            for name, path, limit in (
+                (
+                    stem,
+                    loader,
+                    0x2000 if target == "classic" else C.MAX_SINGLE_FILE_BYTES,
+                ),
+                (stem + ".BIN", payload, _TARGETS[target][1]),
+            ):
+                members = [
+                    entry for entry in package.infolist() if entry.filename == name
+                ]
+                if len(members) != 1:
+                    raise UpdateError(f"Server package must contain exactly one {name}")
+                entry = members[0]
+                if (
+                    not 0 < entry.file_size <= limit
+                    or entry.flag_bits & 1
+                    or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
+                    or entry.compress_type
+                    not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                ):
+                    raise UpdateError(f"Invalid server package member: {name}")
+                with package.open(entry, "r") as src:
+                    data = src.read(limit + 1)
+                if len(data) != entry.file_size or len(data) > limit:
+                    raise UpdateError(f"Invalid server package member size: {name}")
+                path.write_bytes(data)
+    except (
+        zipfile.BadZipFile,
+        EOFError,
+        zlib.error,
+        RuntimeError,
+        NotImplementedError,
+    ) as exc:
+        raise UpdateError(f"Invalid server ZIP: {exc}") from exc
+    return loader, payload
 
 
 def apply_update(
@@ -602,32 +658,40 @@ def apply_update(
     active_sock: list | None = None,
     sender=send_queue,
 ) -> TransferResult:
-    """Download, validate, stage as BRZX, send once, then always remove the stage."""
+    """Install the verified release pair, or the payload of a legacy release."""
     asset = asset_for_target(release, target)
+    server = release.servers.get(target, ServerRelease(release.version, asset.name))
     report = progress or (lambda _message: None)
     with tempfile.TemporaryDirectory() as directory:
-        staged = Path(directory) / "BRZX"
-        server_version = release.servers.get(
-            target, ServerRelease(release.version, asset.name)
-        ).version
-        report(f"Downloading BridgeZX {server_version} for {target}…")
-        _download_payload(
+        path = Path(directory) / ("server.zip" if server.package else "BRZX")
+        report(f"Downloading BridgeZX {server.version} for {target}…")
+        download_release_asset(
             asset,
-            target,
-            staged,
+            path,
             opener=opener,
             timeout=timeout,
+            cancel=cancel,
+            max_size=MAX_SERVER_PACKAGE_BYTES
+            if server.package
+            else _TARGETS[target][1],
             download_progress=download_progress,
-            cancel=cancel,
         )
-        report("Payload verified; applying update…")
-        return sender(
-            ip,
-            [staged],
-            progress=report,
-            cancel=cancel,
-            active_sock=active_sock,
-            expected_target=target,
-            expected_version=server_version,
-            expected_capabilities=frozenset({WIRE_PROTOCOL, release.protocol}),
+        loader, payload = (
+            _unpack_server_pair(path, target) if server.package else (None, path)
         )
+        report("Server package verified" if server.package else "Payload verified")
+        try:
+            return send_server_update(
+                ip,
+                payload,
+                loader=loader,
+                target=target,
+                progress=report,
+                cancel=cancel,
+                active_sock=active_sock,
+                expected_version=server.version,
+                expected_capabilities=frozenset({release.protocol}),
+                sender=sender,
+            )
+        except ValueError as exc:
+            raise UpdateError(str(exc)) from exc

@@ -112,7 +112,14 @@ def faded_hardware_strip(
     dpr = max(1.0, float(dpr))
     fade_px = max(1, int(fade_px))
     source_right = max(0.5, min(1.0, float(source_right)))
-    key = (id(source), width, height, fade_px, round(dpr, 3), round(source_right, 4))
+    key = (
+        int(source.cacheKey()),
+        width,
+        height,
+        fade_px,
+        round(dpr, 3),
+        round(source_right, 4),
+    )
     cached = _STRIP_CACHE
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -213,7 +220,7 @@ def paint_mosaic_banner(
             ["Segoe UI Variable Display", "Segoe UI", "Helvetica Neue", "Arial"]
         )
     else:
-        font.setFamily("Segoe UI, Helvetica Neue, Arial, sans-serif")
+        font.setFamilies(["Segoe UI", "Helvetica Neue", "Arial", "sans-serif"])
     font.setBold(True)
     font.setPointSize(title_pt)
     painter.setFont(font)

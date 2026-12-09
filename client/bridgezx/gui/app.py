@@ -7,7 +7,10 @@ Same LAIN v2 engine as the CLI.
 from __future__ import annotations
 
 import json
+import socket
 import sys
+import threading
+from itertools import groupby
 from os.path import basename
 from pathlib import Path
 
@@ -26,11 +29,14 @@ from PySide6.QtCore import (
     QSize,
     QLocale,
     QSignalBlocker,
+    QStandardPaths,
     QTimer,
+    QUrl,
 )
 from PySide6.QtGui import (
     QAction,
     QColor,
+    QDesktopServices,
     QPalette,
     QIcon,
     QPixmap,
@@ -41,6 +47,7 @@ from PySide6.QtGui import (
     QDragMoveEvent,
     QDropEvent,
 )
+from PySide6.QtNetwork import QAbstractSocket, QNetworkInterface
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -81,28 +88,31 @@ from ..client_update import (
     reconcile_client_update_artifacts,
     stage_client_update,
 )
-from ..config import load_config, remember_browse_dir, remember_ip
-from ..names import (
-    format_spectrum_size,
-    materialize_remote_paths,
-    suffix_remote_component,
-    validate_remote_path,
+from ..config import (
+    load_config,
+    remember_browse_dir,
+    remember_ip,
+    remember_receive_dir,
 )
 from ..transfer import (
     ProgressSnapshot,
     ProbeResult,
     ProbeStatus,
+    ReceiveResult,
     TransferResult,
-    _request_socket_shutdown,
     build_remote_path_map,
+    format_spectrum_size,
     group_by_remote_dir,
+    materialize_remote_paths,
     natural_name_key,
+    listen_for_files,
     probe,
     remote_dir_of,
     send_queue,
     validate_ip,
     wait_until_ready,
 )
+from ..transport import _request_socket_shutdown
 from ..updates import (
     Release,
     UpdateError,
@@ -150,15 +160,32 @@ class CompactBusyProgressBar(QProgressBar):
         self._busy_timer = QTimer(self)
         self._busy_timer.setInterval(33)
         self._busy_timer.timeout.connect(self._advance_busy)
-        self._busy_timer.start()
+
+    def _is_busy_mode(self) -> bool:
+        return self.minimum() == 0 and self.maximum() == 0
+
+    def _sync_busy_timer(self) -> None:
+        if self._is_busy_mode() and self.isVisible():
+            if not self._busy_timer.isActive():
+                self._busy_timer.start()
+        elif self._busy_timer.isActive():
+            self._busy_timer.stop()
 
     def setRange(self, minimum: int, maximum: int) -> None:  # type: ignore[override]
-        entering_busy = minimum == 0 and maximum == 0 and (
-            self.minimum() != 0 or self.maximum() != 0
-        )
+        entering_busy = minimum == 0 and maximum == 0 and not self._is_busy_mode()
         super().setRange(minimum, maximum)
         if entering_busy:
             self._busy_started = 0
+        self._sync_busy_timer()
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        self._sync_busy_timer()
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        if self._busy_timer.isActive():
+            self._busy_timer.stop()
+        super().hideEvent(event)
 
     def _busy_chunk_width(self) -> int:
         return min(
@@ -308,6 +335,8 @@ def _x11_set_gtk_theme_variant(xid: int) -> bool:
         return False
     xlib.XOpenDisplay.restype = ctypes.c_void_p
     xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    xlib.XFlush.argtypes = [ctypes.c_void_p]
+    xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
     xlib.XInternAtom.restype = ctypes.c_ulong
     xlib.XInternAtom.argtypes = [
         ctypes.c_void_p,
@@ -518,10 +547,12 @@ class ImportWorker(QObject):
 
     finished = Signal(object)
     failed = Signal(str)
+    cancelled = Signal()
 
-    def __init__(self, paths: list[str]) -> None:
+    def __init__(self, paths: list[str], existing: tuple[tuple[str, str], ...]) -> None:
         super().__init__()
         self.paths = paths
+        self.existing = existing
         self._cancel = False
 
     def cancel(self) -> None:
@@ -535,15 +566,21 @@ class ImportWorker(QObject):
                 self.paths,
                 skipped=skipped,
                 captured_sizes=sizes,
+                existing=self.existing,
                 cancel=lambda: self._cancel,
             )
             if not self._cancel:
                 self.finished.emit((planned, skipped, sizes))
+            else:
+                self.cancelled.emit()
         except InterruptedError:
+            self.cancelled.emit()
             return
         except Exception as exc:  # noqa: BLE001
             if not self._cancel:
                 self.failed.emit(str(exc))
+            else:
+                self.cancelled.emit()
 
 
 class TransferWorker(QObject):
@@ -561,12 +598,14 @@ class TransferWorker(QObject):
         paths: list[str],
         remote_names: list[str] | None = None,
         target: str | None = None,
+        long_names: bool = False,
     ) -> None:
         super().__init__()
         self.ip = ip
         self.paths = paths
         self.remote_names = remote_names
         self.target = target
+        self.long_names = long_names
         self._cancel = False
         self._active_sock: list = []
 
@@ -584,6 +623,7 @@ class TransferWorker(QObject):
                 self.paths,
                 remote_names=self.remote_names,
                 target=self.target,
+                long_names=self.long_names,
                 progress_info=self.progress_info.emit,
                 cancel=lambda: self._cancel,
                 active_sock=self._active_sock,
@@ -606,6 +646,86 @@ class TransferWorker(QObject):
         except Exception as exc:  # noqa: BLE001
             if self._cancel:
                 self.cancelled.emit("Cancelled")
+            else:
+                self.failed.emit(str(exc))
+
+
+class ReceiveWorker(QObject):
+    destination_ready = Signal(object)
+    destination_failed = Signal(str)
+    ready = Signal(str, int)
+    progress_info = Signal(object)
+    received = Signal(object)
+    failed = Signal(str)
+    stopped = Signal(str)
+
+    def __init__(self, output_dir: Path, port: int, *, remembered: bool = False) -> None:
+        super().__init__()
+        self.output_dir = output_dir
+        self.remembered = remembered
+        self.port = port
+        self._cancel = False
+        self._active_sock: list = []
+
+    def cancel(self) -> None:
+        self._cancel = True
+        for sock in list(self._active_sock):
+            _request_socket_shutdown(sock)
+            # Windows shutdown() does not wake a recv/accept waiting on a
+            # socket timeout; close() does, and the worker's close is idempotent.
+            if sys.platform == "win32":
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def _prepare_destination(self) -> Path | None:
+        directory = self.output_dir
+        if self.remembered and not self._cancel:
+            try:
+                candidate = directory.expanduser()
+                if candidate.is_dir():
+                    return candidate
+            except (OSError, RuntimeError, ValueError):
+                pass  # An inaccessible saved location falls back to Downloads.
+            directory = _default_receive_directory()
+
+        if self._cancel:
+            raise InterruptedError("Receiver stopped")
+        if directory is None:
+            self.destination_failed.emit(
+                "No Downloads folder is available. Choose a destination folder."
+            )
+            return None
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as exc:
+            self.destination_failed.emit(f"Cannot create destination folder {directory}: {exc}")
+            return None
+        return directory
+
+    def run(self) -> None:
+        try:
+            directory = self._prepare_destination()
+            if directory is None:
+                return
+            if self._cancel:
+                raise InterruptedError("Receiver stopped")
+            self.destination_ready.emit(directory)
+            listen_for_files(
+                directory,
+                port=self.port,
+                on_ready=self.ready.emit,
+                on_result=self.received.emit,
+                progress_info=self.progress_info.emit,
+                cancel=lambda: self._cancel,
+                active_sock=self._active_sock,
+            )
+        except InterruptedError as exc:
+            self.stopped.emit(str(exc) or "Receiver stopped")
+        except Exception as exc:  # noqa: BLE001
+            if self._cancel:
+                self.stopped.emit("Receiver stopped")
             else:
                 self.failed.emit(str(exc))
 
@@ -708,6 +828,23 @@ class ClientUpdateWorker(QObject):
             self.failed.emit("error", str(exc))
 
 
+class ClientInstallerWorker(QObject):
+    accepted = Signal()
+    failed = Signal(str)
+
+    def __init__(self, staged: StagedClientUpdate) -> None:
+        super().__init__()
+        self.staged = staged
+
+    def run(self) -> None:
+        try:
+            launch_client_installer(self.staged)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
+        else:
+            self.accepted.emit()
+
+
 # --------------------------------------------------------------------------- UI helpers
 def card(parent: QWidget) -> QFrame:
     f = QFrame(parent)
@@ -718,12 +855,23 @@ def card(parent: QWidget) -> QFrame:
     return f
 
 
+def _filled_button_style(bg: str, hover: str) -> str:
+    return f"""
+        QPushButton {{
+            background: {bg}; color: white; border: none; border-radius: 8px;
+            padding: 10px 18px; font-weight: 600;
+        }}
+        QPushButton:hover {{ background: {hover}; }}
+        QPushButton:disabled {{ background: {BORDER}; color: {TEXT_DIM}; }}
+        """
+
+
 def btn(text: str, primary: bool = False, danger: bool = False) -> QPushButton:
     b = QPushButton(text)
     if primary:
-        bg, hover = ACCENT, ACCENT_HOVER
+        b.setStyleSheet(_filled_button_style(ACCENT, ACCENT_HOVER))
     elif danger:
-        bg, hover = RED, RED_HOVER
+        b.setStyleSheet(_filled_button_style(RED, RED_HOVER))
     else:
         b.setStyleSheet(
             f"""
@@ -735,17 +883,6 @@ def btn(text: str, primary: bool = False, danger: bool = False) -> QPushButton:
             QPushButton:disabled {{ color: {TEXT_DIM}; }}
             """
         )
-        return b
-    b.setStyleSheet(
-        f"""
-        QPushButton {{
-            background: {bg}; color: white; border: none; border-radius: 8px;
-            padding: 10px 18px; font-weight: 600;
-        }}
-        QPushButton:hover {{ background: {hover}; }}
-        QPushButton:disabled {{ background: {BORDER}; color: {TEXT_DIM}; }}
-        """
-    )
     return b
 
 
@@ -917,9 +1054,7 @@ class MosaicHeader(QWidget):
         *,
         height: int = 70,
         title: str = "BridgeZX",
-        subtitle: str | None = (
-            "Universal Multifile Downloader\nfor Spectrum ZX / Next"
-        ),
+        subtitle: str | None = None,
         title_pt: int = 30 if sys.platform == "darwin" else 28,
         subtitle_pt: int = 12 if sys.platform == "darwin" else 9,
         clickable: bool = True,
@@ -952,7 +1087,7 @@ class MosaicHeader(QWidget):
         self.setAccessibleName(title)
         if clickable:
             self.setCursor(Qt.PointingHandCursor)
-            self.setToolTip("About BridgeZX")
+            self.setToolTip("About BridgeZX (F1)")
         self._fade = QPropertyAnimation(self, b"hardwareOpacity", self)
         self._fade.setDuration(280)
         self._fade.finished.connect(self._on_hardware_fade_finished)
@@ -1100,7 +1235,9 @@ class MosaicHeader(QWidget):
                         ]
                     )
                 else:
-                    font.setFamily("Segoe UI, Helvetica Neue, Arial, sans-serif")
+                    font.setFamilies(
+                        ["Segoe UI", "Helvetica Neue", "Arial", "sans-serif"]
+                    )
                 font.setBold(False)
                 font.setPointSize(9 if tall else 8)
                 painter.setFont(font)
@@ -1308,18 +1445,52 @@ class DropTable(QTreeWidget):
             event.ignore()
 
 
+def _receive_addresses(peer_ip: str) -> list[str]:
+    """Prefer the local IPv4 route to the ZX, otherwise list active addresses."""
+    active = QNetworkInterface.InterfaceFlag.IsUp | QNetworkInterface.InterfaceFlag.IsRunning
+    addresses = {
+        entry.ip().toString()
+        for interface in QNetworkInterface.allInterfaces()
+        if interface.flags() & active == active
+        for entry in interface.addressEntries()
+        if entry.ip().protocol() == QAbstractSocket.NetworkLayerProtocol.IPv4Protocol
+        and not entry.ip().isLoopback()
+        and entry.ip().toIPv4Address() != 0
+    }
+    if validate_ip(peer_ip):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+                route.connect((peer_ip, C.LAIN_PORT))  # routing lookup; no data sent
+                address = route.getsockname()[0]
+            if address in addresses:
+                return [address]
+        except OSError:
+            pass
+    return sorted(addresses)
+
+
+def _default_receive_directory() -> Path | None:
+    """Return the platform Downloads folder used for first-time reception."""
+    downloads = QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.DownloadLocation
+    ).strip()
+    return Path(downloads) / "BridgeZX" if downloads else None
+
+
 # --------------------------------------------------------------------------- main window
 class MainWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, *, receive_port: int = C.LAIN_PORT) -> None:
         super().__init__()
         self.setWindowTitle(f"BridgeZX {__version__}")
         self.resize(920, 680)
         self.setMinimumSize(800, 560)
+        self.action_about = QAction("About BridgeZX", self)
+        self.action_about.setShortcut("F1")
+        self.action_about.triggered.connect(self._about)
+        self.addAction(self.action_about)
         if sys.platform == "darwin":
             help_menu = self.menuBar().addMenu("&Help")
-            self.action_about = QAction("About BridgeZX", self)
             self.action_about.setMenuRole(QAction.MenuRole.AboutRole)
-            self.action_about.triggered.connect(self._about)
             help_menu.addAction(self.action_about)
 
         # (local absolute path, precomputed byte-preserving remote path)
@@ -1334,7 +1505,9 @@ class MainWindow(QMainWindow):
         self._worker: QObject | None = None
         self._xfer_worker: TransferWorker | None = None
         self._closing = False
+        self._confirming_close = False
         self._importing = False
+        self._pending_import_paths: list[str] = []
         self._probing = False
         self._probe_manual = False
         self._recovering = False
@@ -1348,14 +1521,34 @@ class MainWindow(QMainWindow):
         self._update_force_server = False
         self._update_progress_active = False
         self._pending_update_action = ""
+        self._pending_update_ip = ""
         self._update_server_state = "none"
         self._close_after_update = False
         self._completed_update_cleanups: list[CompletedUpdateCleanup] = []
         self._server_target_value: str | None = None
         self._legacy_flow = False
-        self._send_locked = False
+        self._server_long_names = False
+        self._send_locked = True
         self._busy = False
         self._send_mode = True
+        self._receive_mode = False
+        self._receive_port = receive_port
+        self._receive_address_list: list[str] = []
+        self._bound_port: int | None = None
+        self._output_dir: Path | None = None
+        self._remembered_receive_dir = False
+        self._close_after_receive = False
+        self._receive_stopping = False
+        self._received_files: list[QTreeWidgetItem] = []
+        self._receive_item: QTreeWidgetItem | None = None
+        self._receive_batch_items: list[QTreeWidgetItem] = []
+        self._receive_batch_active = False
+        self._receive_batch_bytes_total = 0
+        self._receive_batch_bytes_received = 0
+        self._receive_batch_confirmed = 0
+        self._receive_last_ok = False  # the next transfer replaces a successful list
+        self._received_count = 0
+        self._received_bytes = 0
         self._last_scrolled_row = -1
         self._transfer_has_file_activity = False
         self._sort_column: int | None = None
@@ -1391,14 +1584,26 @@ class MainWindow(QMainWindow):
         cl.setContentsMargins(12, 7, 12, 7)
         cl.setSpacing(8)
 
-        lab = QLabel("Connection")
+        lab = QLabel("Transfer")
         lab.setStyleSheet(f"font-weight: 600; color: {TEXT}; background: transparent;")
         cl.addWidget(lab)
-        ip_lab = QLabel("IP")
-        ip_lab.setStyleSheet(f"color: {TEXT_DIM}; background: transparent;")
-        cl.addWidget(ip_lab)
+        self.direction = QComboBox()
+        self.direction.addItems(["Send to Spectrum", "Receive from Spectrum"])
+        self.direction.setAccessibleName("Transfer direction")
+        self.direction.setStyleSheet(
+            f"QComboBox {{ background: {SURFACE2}; color: {TEXT}; "
+            f"border: 1px solid {BORDER}; border-radius: 8px; padding: 6px; }}"
+            f"QComboBox QAbstractItemView {{ background: {SURFACE2}; color: {TEXT}; "
+            f"selection-background-color: {ACCENT}; }}"
+        )
+        self.direction.currentIndexChanged.connect(self._on_direction_changed)
+        cl.addWidget(self.direction)
+        self.ip_label = QLabel("Spectrum IP")
+        self.ip_label.setStyleSheet(f"color: {TEXT_DIM}; background: transparent;")
+        cl.addWidget(self.ip_label)
 
         ip_wrap = QFrame()
+        self.ip_wrap = ip_wrap
         ip_wrap.setObjectName("ipWrap")
         ip_wrap.setMinimumWidth(210)
         ip_wrap.setStyleSheet(
@@ -1417,7 +1622,7 @@ class MainWindow(QMainWindow):
         self.ip.setEditable(True)
         self.ip.setAccessibleName("Server IP address")
         self.ip.setAccessibleDescription("IP address of the BridgeZX server")
-        ip_lab.setBuddy(self.ip)
+        self.ip_label.setBuddy(self.ip)
         self.ip.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._ip_probe_timer = QTimer(self)
         self._ip_probe_timer.setSingleShot(True)
@@ -1447,8 +1652,26 @@ class MainWindow(QMainWindow):
         self.btn_probe = btn("Probe")
         self.btn_probe.clicked.connect(lambda: self._probe(manual=True))
         cl.addWidget(self.btn_probe)
+        self.receive_address = QLabel()
+        self.receive_address.setObjectName("receiveAddress")
+        self.receive_address.setAccessibleName("Receive address")
+        self.receive_address.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.receive_address.setMinimumWidth(210)
+        # Same framed pill as the ZX IP field, so the row keeps its height across modes.
+        self.receive_address.setMinimumHeight(ip_wrap.sizeHint().height())
+        self.receive_address.setStyleSheet(
+            f"""
+            #receiveAddress {{
+                background: {SURFACE2}; color: {TEXT};
+                border: 1px solid {BORDER}; border-radius: 10px;
+                padding: 4px 12px; font-family: "{MONO_FONT}";
+            }}
+            """
+        )
+        self.receive_address.hide()
+        cl.addWidget(self.receive_address)
         cl.addStretch(1)
-        self.conn_tip = QLabel("Idle")
+        self.conn_tip = QLabel("Spectrum status unknown")
         self.conn_tip.setAccessibleName("Connection status")
         self.conn_tip.setStyleSheet(f"color: {TEXT_DIM}; background: transparent;")
         cl.addWidget(self.conn_tip)
@@ -1461,20 +1684,45 @@ class MainWindow(QMainWindow):
         cl.addWidget(self.dot)
         layout.addWidget(conn)
 
+        self.receive_settings = card(root)
+        folder_row = QHBoxLayout(self.receive_settings)
+        folder_row.setContentsMargins(12, 7, 12, 7)
+        folder_label = QLabel("Destination")
+        folder_label.setStyleSheet(
+            f"font-weight: 600; color: {TEXT}; background: transparent;"
+        )
+        folder_row.addWidget(folder_label)
+        self.destination = QLabel("Choose a folder for received files")
+        self.destination.setAccessibleName("Receive destination folder")
+        self.destination.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.destination.setWordWrap(True)
+        self.destination.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.destination.setStyleSheet(f"color: {TEXT_DIM}; background: transparent;")
+        folder_row.addWidget(self.destination, 1)
+        self.btn_folder = btn("Choose folder…")
+        self.btn_folder.clicked.connect(self._choose_receive_folder)
+        folder_row.addWidget(self.btn_folder)
+        self.btn_open_folder = btn("Open folder")
+        self.btn_open_folder.setAccessibleName("Open receive destination folder")
+        self.btn_open_folder.clicked.connect(self._open_receive_folder)
+        folder_row.addWidget(self.btn_open_folder)
+        self.receive_settings.hide()
+        layout.addWidget(self.receive_settings)
+
         # Queue card
         qcard = card(root)
         ql = QVBoxLayout(qcard)
         ql.setContentsMargins(12, 10, 12, 10)
         qhead = QHBoxLayout()
-        qt = QLabel("Transfer queue")
+        qt = self.queue_title = QLabel("Transfer queue")
         qt.setStyleSheet(f"font-weight: 600; color: {TEXT}; background: transparent;")
         qhead.addWidget(qt)
-        hint = QLabel("  ·  drop files or folders here")
+        hint = self.queue_hint = QLabel("  ·  drop files or folders here")
         hint.setStyleSheet(f"color: {TEXT_DIM}; background: transparent;")
         qhead.addWidget(hint)
         qhead.addStretch()
         self.queue_info = QLabel("0 files  ·  0 B")
-        self.queue_info.setStyleSheet(f"color: {TEXT_DIM};")
+        self.queue_info.setStyleSheet(f"color: {TEXT_DIM}; background: transparent;")
         qhead.addWidget(self.queue_info)
         ql.addLayout(qhead)
 
@@ -1512,6 +1760,7 @@ class MainWindow(QMainWindow):
         self.table.setIndentation(14)
         self.table.paths_dropped.connect(self._add_paths)
         self.table.itemSelectionChanged.connect(self._update_queue_controls)
+        self.table.itemActivated.connect(self._on_table_item_activated)
         self.table.setStyleSheet(
             f"""
             QTreeWidget {{
@@ -1605,6 +1854,7 @@ class MainWindow(QMainWindow):
         stats = QHBoxLayout()
         self.lbl_file = QLabel("")
         self.lbl_file.setAccessibleName("Current file")
+        self.lbl_file.setWordWrap(True)
         self.lbl_file.setStyleSheet(
             f"color: {TEXT}; font-weight: 600; background: transparent;"
         )
@@ -1646,7 +1896,7 @@ class MainWindow(QMainWindow):
         pl.addLayout(act)
         layout.addWidget(pcard)
 
-        self._load_history()
+        self._load_history(restore_destination=True)
         self._update_send_enabled()
         self._update_queue_controls()
         self.ip.setFocus()
@@ -1659,12 +1909,13 @@ class MainWindow(QMainWindow):
     def _server_target(self, value: str | None) -> None:
         self._server_target_value = value
         self._legacy_flow = False
+        self._server_long_names = False
         banner = getattr(self, "banner", None)
         if banner is not None:
             banner.set_target(value)
 
     # ------------------------------------------------------------------ data
-    def _load_history(self) -> None:
+    def _load_history(self, *, restore_destination: bool = False) -> None:
         cfg = load_config()
         hist = [str(x) for x in (cfg.get("ip_history") or [])]
         last = str(cfg.get("last_ip") or "")
@@ -1678,12 +1929,26 @@ class MainWindow(QMainWindow):
                 self.ip.setEditText(last)
             elif hist:
                 self.ip.setEditText(hist[0])
+        if restore_destination:
+            raw = str(cfg.get("last_receive_dir") or "").strip()
+            self._remembered_receive_dir = bool(raw)
+            directory = Path(raw) if raw else _default_receive_directory()
+            if directory is not None:
+                self._set_receive_destination(directory)
+
+    def _set_receive_destination(self, directory: Path) -> None:
+        self._output_dir = directory
+        self.destination.setText(str(directory))
+        self.destination.setStyleSheet(f"color: {TEXT}; background: transparent;")
+        self.destination.setToolTip(str(directory))
 
     def _ip(self) -> str:
         return self.ip.currentText().strip()
 
     def _on_ip_changed(self, text: str) -> None:
         self._ip_probe_timer.stop()
+        if self._receive_mode:
+            return
         self._server_target = None
         self._send_locked = True
         self._refresh_target_rows()
@@ -1712,7 +1977,9 @@ class MainWindow(QMainWindow):
 
     def _probe_changed_ip(self) -> None:
         if (
-            self._busy
+            self._receive_mode
+            or self._thread is not None
+            or self._busy
             or self._importing
             or self._probing
             or self._recovering
@@ -1727,6 +1994,7 @@ class MainWindow(QMainWindow):
         self._probe_changed_ip()
 
     def _set_conn(self, level: str, tip: str) -> None:
+        self._conn_level = level
         colors = {
             "ok": ACCENT,
             "ready": GREEN,
@@ -1736,7 +2004,7 @@ class MainWindow(QMainWindow):
             "busy": ACCENT,
             "idle": TEXT_DIM,
         }
-        if level in {"ready", "connected"}:
+        if level in {"ready", "connected"} and not self._receive_mode:
             suffix = "READY" if level == "ready" else "CONNECTED"
             tip = {"classic": f"ZX {suffix}", "next": f"NEXT {suffix}"}.get(
                 self._server_target, tip
@@ -1761,7 +2029,7 @@ class MainWindow(QMainWindow):
             self._set_conn("connected", "Connected")
 
     def _set_idle(self) -> None:
-        self._set_conn("idle", "Idle")
+        self._set_conn("idle", "Spectrum status unknown")
         if not self._busy:
             self.status.setText("Idle — add files or drop them to begin")
 
@@ -1786,6 +2054,10 @@ class MainWindow(QMainWindow):
         st = (status or "").lower()
         if st == "sending":
             return "● Sending", QColor(ACCENT)
+        if st == "receiving":
+            return "● Receiving", QColor(ACCENT)
+        if st == "pending":
+            return "… Pending", QColor(TEXT_DIM)
         if st == "ok":
             return "✓ OK", QColor(GREEN)
         if st == "error":
@@ -1794,12 +2066,23 @@ class MainWindow(QMainWindow):
             return "! Cancelled", QColor(RED)
         if st == "unknown":
             return "! Unconfirmed", QColor(YELLOW)
+        if st == "not_sent":
+            return "— Not sent", QColor(TEXT_DIM)
         return "—", QColor(TEXT_DIM)
 
     def _apply_row_status(self, item: QTreeWidgetItem, local: str) -> None:
-        st = (self._file_status.get(local) or "").lower()
+        self._apply_item_status(item, self._file_status.get(local, ""))
+
+    @staticmethod
+    def _item_status(item: QTreeWidgetItem) -> str:
+        """Status key stored by ``_apply_item_status``; display text may change."""
+        return item.data(3, Qt.ItemDataRole.UserRole) or ""
+
+    def _apply_item_status(self, item: QTreeWidgetItem, status: str) -> None:
+        st = (status or "").lower()
         label, color = self._status_label(st)
         item.setText(3, label)
+        item.setData(3, Qt.ItemDataRole.UserRole, st)
         item.setForeground(3, color)
         item.setTextAlignment(3, Qt.AlignCenter)
         if st == "unknown":
@@ -1810,25 +2093,16 @@ class MainWindow(QMainWindow):
             )
         elif st == "cancelled":
             item.setToolTip(3, "Transfer cancelled by the user.")
+        elif st == "not_sent":
+            item.setToolTip(3, "The batch stopped before this file was sent.")
         else:
             item.setToolTip(3, "")
         # Tint local filename for quick scan (match Windows queue cues)
-        if st == "ok":
-            item.setForeground(0, QColor(GREEN))
-        elif st == "error":
-            item.setForeground(0, QColor(RED))
-        elif st == "sending":
-            item.setForeground(0, QColor(ACCENT))
-        elif st == "cancelled":
-            item.setForeground(0, QColor(RED))
-        elif st == "unknown":
-            item.setForeground(0, QColor(YELLOW))
+        if st in {"ok", "error", "sending", "receiving", "cancelled", "unknown"}:
+            item.setForeground(0, color)
         else:
             item.setForeground(0, QColor(TEXT))
-        if st == "ok":
-            item.setForeground(1, QColor(GREEN))
-        else:
-            item.setForeground(1, QColor(TEXT_DIM) if st == "" else color)
+        item.setForeground(1, QColor(TEXT_DIM) if st == "" else color)
 
     def _refresh_status_rows(self) -> None:
         """Update transfer status without rebuilding the queue tree."""
@@ -1837,22 +2111,43 @@ class MainWindow(QMainWindow):
             if item is not None:
                 self._apply_row_status(item, local)
 
-    def _refresh_target_rows(self) -> None:
-        """Update materialized target names without clearing the queue tree."""
+    def _materialized_queue_paths(self) -> dict[str, str]:
+        if self._server_target is None:
+            return {}
         requested = [remote for _local, remote in self._queue]
-        stored = ["—"] * len(requested)
-        if self._server_target is not None:
-            try:
-                stored = materialize_remote_paths(requested, self._server_target)
-            except ValueError as exc:
-                self._server_target = None
-                self._send_locked = True
-                self.status.setText(f"Cannot materialize queue: {exc}")
+        try:
+            stored = materialize_remote_paths(
+                requested, self._server_target, long_names=self._server_long_names
+            )
+        except ValueError as exc:
+            self._server_target = None
+            self._send_locked = True
+            self.status.setText(f"Cannot materialize queue: {exc}")
+            return {}
+        return dict(zip(requested, stored, strict=True))
+
+    def _refresh_target_rows(self) -> None:
+        if self._receive_mode:
+            return
+        stored = self._materialized_queue_paths()
+        if self._sort_column == 1 and stored and self._apply_queue_sort(stored):
+            # A different target can change the relative order of visible aliases.
+            selected = [item.data(0, Qt.UserRole) for item in self.table.selectedItems()]
+            collapsed = [path for path, item in self._tree_dirs.items() if not item.isExpanded()]
+            with QSignalBlocker(self.table):
+                self._rebuild_queue(stored)
+                for path in collapsed:
+                    self._tree_dirs[path].setExpanded(False)
+                for key in selected:
+                    item = self._find_tree_item(key)
+                    if item is not None:
+                        item.setSelected(True)
+            self._update_queue_controls()
+            return
 
         directory_names: dict[str, str] = {}
-        for (local, remote), materialized in zip(
-            self._queue, stored, strict=True
-        ):
+        for local, remote in self._queue:
+            materialized = stored.get(remote, "—")
             item = self._tree_items.get(local)
             if item is not None:
                 item.setText(1, materialized)
@@ -1882,24 +2177,6 @@ class MainWindow(QMainWindow):
             return Path(local).name
         return str(Path(*parts[-depth:]))
 
-    @staticmethod
-    def _unique_requested_remote(remote: str, used: set[str]) -> str:
-        """Suffix exact requested-path duplicates without changing spelling."""
-        if remote not in used:
-            return remote
-        if "/" in remote:
-            parent, leaf = remote.rsplit("/", 1)
-            prefix = f"{parent}/"
-        else:
-            leaf = remote
-            prefix = ""
-        for suffix in range(1, 1000):
-            candidate = f"{prefix}{suffix_remote_component(leaf, suffix)}"
-            if candidate not in used:
-                validate_remote_path(candidate, max_len=C.MAX_REL_PATH_LEN)
-                return candidate
-        raise ValueError(f"Cannot resolve remote path collision for {remote}")
-
     def _make_tree_item(
         self, local: str, requested: str, stored: str, size: int
     ) -> QTreeWidgetItem:
@@ -1918,24 +2195,19 @@ class MainWindow(QMainWindow):
         return item
 
     def _refresh_queue(self) -> None:
-        self._apply_queue_sort()
+        if self._receive_mode:
+            return
+        stored = self._materialized_queue_paths()
+        self._apply_queue_sort(stored)
+        self._rebuild_queue(stored)
+
+    def _rebuild_queue(self, stored_names: dict[str, str]) -> None:
         # Drop status entries for paths no longer in the queue
         qset = {local for local, _remote in self._queue}
         self._file_sizes = {
             local: size for local, size in self._file_sizes.items() if local in qset
         }
         self._file_status = {k: v for k, v in self._file_status.items() if k in qset}
-        stored_names = ["—"] * len(self._queue)
-        if self._server_target is not None:
-            try:
-                requested_names = [remote for _local, remote in self._queue]
-                stored_names = materialize_remote_paths(
-                    requested_names, self._server_target
-                )
-            except ValueError as exc:
-                self._server_target = None
-                self._send_locked = True
-                self.status.setText(f"Cannot materialize queue: {exc}")
         total = 0
         self.table.setUpdatesEnabled(False)
         try:
@@ -1945,9 +2217,8 @@ class MainWindow(QMainWindow):
                 self._tree_dirs.clear()
                 # The tree, manifest and payload must expose one identical order.
                 # _queue already consists of contiguous directory blocks.
-                for (local, remote), stored in zip(
-                    self._queue, stored_names, strict=True
-                ):
+                for local, remote in self._queue:
+                    stored = stored_names.get(remote, "—")
                     size = self._file_sizes.get(local)
                     if size is None:
                         try:
@@ -2022,12 +2293,10 @@ class MainWindow(QMainWindow):
         ):
             self._set_idle()
 
-    def _apply_queue_sort(self) -> None:
-        if self._updating:
-            return
+    def _apply_queue_sort(self, stored: dict[str, str] | None = None) -> bool:
         column = self._sort_column
-        if column is None:
-            return
+        if self._updating or self._busy or column is None:
+            return False
         if column == 0:
 
             def key(entry: tuple[str, str]):
@@ -2035,9 +2304,12 @@ class MainWindow(QMainWindow):
                 return natural_name_key(self._local_display(local, remote))
 
         elif column == 1:
+            if stored is None:
+                stored = self._materialized_queue_paths()
 
             def key(entry: tuple[str, str]):
-                return natural_name_key(entry[1].rsplit("/", 1)[-1])
+                remote = entry[1]
+                return natural_name_key(stored.get(remote, remote).rsplit("/", 1)[-1])
 
         else:
 
@@ -2047,22 +2319,18 @@ class MainWindow(QMainWindow):
         # Sort files only inside their exact directory block. Directory and
         # subtree blocks retain their relative positions and can never split.
         reverse = self._sort_order == Qt.SortOrder.DescendingOrder
-        ordered: list[tuple[str, str]] = []
-        index = 0
-        while index < len(self._queue):
-            parent = remote_dir_of(self._queue[index][1])
-            end = index + 1
-            while (
-                end < len(self._queue)
-                and remote_dir_of(self._queue[end][1]) == parent
-            ):
-                end += 1
-            ordered.extend(sorted(self._queue[index:end], key=key, reverse=reverse))
-            index = end
+        ordered = [
+            entry
+            for _, group in groupby(self._queue, key=lambda item: remote_dir_of(item[1]))
+            for entry in sorted(group, key=key, reverse=reverse)
+        ]
+        if ordered == self._queue:
+            return False
         self._queue = ordered
+        return True
 
     def _sort_queue_by_column(self, column: int) -> None:
-        if column not in (0, 1, 2) or self._busy or self._recovering or self._updating:
+        if not self._is_idle() or self._receive_mode or column not in (0, 1, 2):
             return
         if self._sort_column == column:
             self._sort_order = (
@@ -2079,14 +2347,26 @@ class MainWindow(QMainWindow):
         self._refresh_queue()
 
     def _add_paths(self, paths: list[str]) -> None:
+        if not paths:
+            return
         if (
-            self._busy
+            self._receive_mode
+            or self._busy
             or self._importing
-            or self._probing
             or self._recovering
             or self._updating
-            or self._thread is not None
+            or self._closing
         ):
+            return
+        if self._probing or self._thread is not None:
+            self._pending_import_paths.extend(paths)
+            if (
+                self._probing
+                and not self._probe_manual
+                and isinstance(self._worker, ProbeWorker)
+            ):
+                self._worker.cancel()
+            self.status.setText("Waiting for server probe to queue files…")
             return
         self._importing = True
         self.progress.show()
@@ -2097,10 +2377,37 @@ class MainWindow(QMainWindow):
         self.status.setText("Scanning files…")
         self._update_send_enabled()
         self._update_queue_controls()
-        worker = ImportWorker(paths)
+        worker = ImportWorker(paths, tuple(self._queue))
         worker.finished.connect(self._on_paths_planned)
         worker.failed.connect(self._on_paths_failed)
+        worker.cancelled.connect(self._on_paths_cancelled)
         self._start_worker(worker, worker.run)
+
+    def _flush_pending_import(self) -> None:
+        if (
+            not self._pending_import_paths
+            or self._closing
+            or self._receive_mode
+            or not self._is_idle()
+        ):
+            return
+        paths = self._pending_import_paths
+        self._pending_import_paths = []
+        self._add_paths(paths)
+
+    def _on_paths_cancelled(self) -> None:
+        self._import_progress_timer.stop()
+        self._importing = False
+        if self._closing:
+            self._cleanup_thread()
+            return
+        self._cleanup_thread()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setStyleSheet(_progress_style(GREEN))
+        self.status.setText("Folder import cancelled")
+        self._update_send_enabled()
+        self._update_queue_controls()
 
     def _on_paths_planned(self, payload: object) -> None:
         self._import_progress_timer.stop()
@@ -2128,9 +2435,10 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.progress.setStyleSheet(_progress_style(GREEN))
         self.status.setText(f"Folder not added — {message}")
+        cleaned_up = self._cleanup_thread()
         self._update_send_enabled()
         self._update_queue_controls()
-        if not self._cleanup_thread():
+        if not cleaned_up or self._confirming_close:
             return
         QMessageBox.warning(self, "Queue", message)
 
@@ -2142,10 +2450,9 @@ class MainWindow(QMainWindow):
     ) -> None:
         """Merge one completed import and report only entries actually retained."""
         existing = {local for local, _remote in self._queue}
-        used_remotes = {remote for _local, remote in self._queue}
         added = 0
         capped = 0
-        for path, requested_remote in planned:
+        for path, remote in planned:
             # ImportWorker already returns absolute, resolved paths. Avoid
             # touching the filesystem again from the Qt main thread here.
             s = str(path)
@@ -2155,30 +2462,26 @@ class MainWindow(QMainWindow):
             if len(self._queue) >= C.MAX_QUEUE_FILES:
                 capped += 1
                 continue
-            try:
-                remote = self._unique_requested_remote(requested_remote, used_remotes)
-            except ValueError as exc:
-                skipped.append(str(exc))
-                continue
-            used_remotes.add(remote)
             self._queue.append((s, remote))
             if sizes is not None:
                 captured = sizes.get(s)
                 if captured is not None:
                     self._file_sizes[s] = captured
             added += 1
-        self._queue = group_by_remote_dir(self._queue)
-        self._refresh_queue()
+        if added:
+            self._queue = group_by_remote_dir(self._queue)
+            self._refresh_queue()
         if skipped or capped:
-            tooling = sum(1 for s in skipped if s == "tooling")
-            local_limits = [
-                s
-                for s in skipped
-                if "empty or unavailable" in s or " MB limit" in s
-            ]
-            other = [
-                s for s in skipped if s != "tooling" and s not in local_limits
-            ]
+            tooling = 0
+            local_limits: list[str] = []
+            other: list[str] = []
+            for reason in skipped:
+                if reason == "tooling":
+                    tooling += 1
+                elif "empty or unavailable" in reason or " MB limit" in reason:
+                    local_limits.append(reason)
+                else:
+                    other.append(reason)
             bits: list[str] = []
             if tooling:
                 bits.append(
@@ -2194,8 +2497,7 @@ class MainWindow(QMainWindow):
             if other:
                 count = len(other)
                 bits.append(
-                    f"{count} hidden, invalid, or overlong Spectrum "
-                    f"path/folder {_plural(count, 'item')}"
+                    f"{count} other skipped {_plural(count, 'item')} (see details)"
                 )
             if capped:
                 bits.append(
@@ -2209,7 +2511,8 @@ class MainWindow(QMainWindow):
             )
             summary = "Not queued:\n" + "\n".join(f"• {bit}" for bit in bits)
             details = "\n\n".join([*local_limits, *other])
-            update_message(self, heading, summary, title="Queue", details=details)
+            if not self._confirming_close and not self._closing:
+                update_message(self, heading, summary, title="Queue", details=details)
         if added:
             self.status.setText(f"Added {added} {_plural(added, 'file')} to queue")
             if self._server_target not in {"classic", "next"} or self._send_locked:
@@ -2223,21 +2526,46 @@ class MainWindow(QMainWindow):
             self._update_queue_controls()
 
     def _add_files(self) -> None:
+        timer_was_active = self._ip_probe_timer.isActive()
+        self._ip_probe_timer.stop()
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Add files", str(self._browse_start_directory())
         )
         if paths:
             remember_browse_dir(Path(paths[0]).parent)
             self._add_paths(paths)
+        elif (
+            timer_was_active
+            and self._is_idle()
+            and not self._receive_mode
+            and validate_ip(self._ip())
+        ):
+            self._ip_probe_timer.start()
 
     def _add_folder(self) -> None:
+        timer_was_active = self._ip_probe_timer.isActive()
+        self._ip_probe_timer.stop()
         dialog = SafeDirectoryDialog(self, self._browse_start_directory())
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            if (
+                timer_was_active
+                and self._is_idle()
+                and not self._receive_mode
+                and validate_ip(self._ip())
+            ):
+                self._ip_probe_timer.start()
             return
         selected = dialog.selectedFiles()
         if selected:
             remember_browse_dir(selected[0])
             self._add_paths(selected)
+        elif (
+            timer_was_active
+            and self._is_idle()
+            and not self._receive_mode
+            and validate_ip(self._ip())
+        ):
+            self._ip_probe_timer.start()
 
     def _browse_start_directory(self) -> Path:
         raw = str(load_config().get("last_browse_dir") or "").strip()
@@ -2248,7 +2576,7 @@ class MainWindow(QMainWindow):
         return Path.home()
 
     def _remove_selected(self) -> None:
-        if self._busy or self._recovering or self._updating:
+        if not self._is_idle() or self._receive_mode:
             return
         # Collect local paths from selected tree items (leaf items only)
         selected: set[str] = set()
@@ -2274,8 +2602,34 @@ class MainWindow(QMainWindow):
         ]
         self._refresh_queue()
 
+    def _clear_received_rows(self) -> None:
+        self._received_files.clear()
+        self._received_count = 0
+        self._received_bytes = 0
+        self.table.clear()
+
+    def _can_clear(self) -> bool:
+        """Idle, or listening with no transfer in progress."""
+        if self._is_idle():
+            return True
+        return (
+            self._receive_mode and self._busy and self._conn_level == "ready"
+            and not self._receive_stopping
+            and not self._recovering and not self._updating
+            and not self._receive_batch_active and self._receive_item is None
+        )
+
     def _clear_queue(self) -> None:
-        if self._busy or self._recovering or self._updating:
+        if not self._can_clear():
+            return
+        if self._receive_mode:
+            self._clear_received_rows()
+            self._clear_progress_ui()
+            self.lbl_file.clear()
+            self._update_receive_summary()
+            self._update_queue_controls()
+            if self._busy:  # still listening: drop the last transfer's message
+                self._show_receive_ready()
             return
         self._queue.clear()
         self._file_status.clear()
@@ -2284,7 +2638,7 @@ class MainWindow(QMainWindow):
         self._refresh_queue()
 
     def _move(self, delta: int) -> None:
-        if self._busy or self._recovering or self._updating:
+        if not self._is_idle() or self._receive_mode:
             return
         selected = self.table.selectedItems()
         if len(selected) != 1:
@@ -2310,68 +2664,545 @@ class MainWindow(QMainWindow):
             else self._tree_items.get(local)
         )
 
-    def _select_tree_item(self, local: str) -> None:
-        it = self._find_tree_item(local)
-        if it is not None:
-            self.table.setCurrentItem(it)
-            it.setSelected(True)
-
     # ------------------------------------------------------------------ actions
     def _set_send_mode(self, send_mode: bool) -> None:
         self._send_mode = send_mode
         if send_mode:
-            self.btn_send.setText("Send queue")
+            self.btn_send.setText(
+                "Enable reception" if self._receive_mode else "Send queue"
+            )
+            self.btn_send.setStyleSheet(_filled_button_style(ACCENT, ACCENT_HOVER))
+        elif self._receive_mode:
+            self.btn_send.setText("Disable reception")
             self.btn_send.setStyleSheet(
                 f"""
                 QPushButton {{
-                    background: {ACCENT}; color: white; border: none; border-radius: 8px;
+                    background: {SURFACE2}; color: {TEXT};
+                    border: 1px solid {BORDER}; border-radius: 8px;
                     padding: 10px 18px; font-weight: 600;
                 }}
-                QPushButton:hover {{ background: {ACCENT_HOVER}; }}
-                QPushButton:disabled {{ background: {BORDER}; color: {TEXT_DIM}; }}
+                QPushButton:hover {{ background: {BORDER}; }}
+                QPushButton:disabled {{ color: {TEXT_DIM}; }}
                 """
             )
         else:
             self.btn_send.setText("Cancel")
-            self.btn_send.setStyleSheet(
-                f"""
-                QPushButton {{
-                    background: {RED}; color: white; border: none; border-radius: 8px;
-                    padding: 10px 18px; font-weight: 600;
-                }}
-                QPushButton:hover {{ background: {RED_HOVER}; }}
-                QPushButton:disabled {{ background: {BORDER}; color: {TEXT_DIM}; }}
-                """
-            )
+            self.btn_send.setStyleSheet(_filled_button_style(RED, RED_HOVER))
 
     def _send_or_cancel(self) -> None:
-        if self._send_mode:
+        if self._receive_mode:
+            if self._busy:
+                self._stop_receiving()
+            else:
+                self._start_receiving()
+        elif self._send_mode:
             self._send()
         else:
             self._cancel_transfer()
 
-    def _update_send_enabled(self) -> None:
-        """Send only when idle and queue non-empty; Cancel stays available while busy."""
-        if self._busy:
-            self.btn_send.setEnabled(True)  # Cancel
-        else:
-            self.btn_send.setEnabled(
-                bool(self._queue)
-                and not self._importing
-                and not self._probing
-                and not self._recovering
-                and not self._updating
-                and not self._send_locked
+    def _on_direction_changed(self, index: int) -> None:
+        receiving = index == 1
+        if receiving == self._receive_mode:
+            return
+        if (
+            receiving
+            and self._probing
+            and not self._probe_manual
+            and not self._busy
+            and not self._importing
+            and not self._recovering
+            and not self._updating
+            and isinstance(self._worker, ProbeWorker)
+        ):
+            self._worker.cancel()
+            if self._thread is not None:
+                self._thread.quit()
+            self._probing = False
+            self._probe_manual = False
+        elif (
+            self._thread is not None or self._busy or self._importing
+            or self._probing or self._recovering or self._updating
+        ):
+            with QSignalBlocker(self.direction):
+                self.direction.setCurrentIndex(int(self._receive_mode))
+            return
+        self._ip_probe_timer.stop()
+        if receiving:
+            self._pending_import_paths.clear()
+        with QSignalBlocker(self.table):
+            if self._receive_mode:
+                while self.table.topLevelItemCount():
+                    self.table.takeTopLevelItem(0)
+            else:
+                self.table.clear()
+                self._tree_items.clear()
+                self._tree_dirs.clear()
+        self._receive_mode = receiving
+        # A previous READY response is stale after the ZX changes direction.
+        self._server_target = None
+        self._send_locked = True
+        self.ip_label.setText("This computer" if receiving else "Spectrum IP")
+        self.ip_wrap.setVisible(not receiving)
+        self.btn_probe.setVisible(not receiving)
+        self.ip.setEnabled(not receiving)
+        self.btn_probe.setEnabled(not receiving)
+        self.receive_address.setVisible(receiving)
+        self.receive_settings.setVisible(receiving)
+        for widget in (
+            self.btn_add_files, self.btn_add_folder, self.btn_remove,
+            self.btn_up, self.btn_down,
+        ):
+            widget.setVisible(not receiving)
+        self.btn_clear.setText("Clear history" if receiving else "Clear")
+        self.queue_title.setText("Transfer queue")
+        self.queue_hint.setText(
+            "  ·  files sent from the Spectrum" if receiving else
+            "  ·  drop files or folders here"
+        )
+        headers = ["Name", "Destination" if receiving else "On Spectrum", "Size", "Status"]
+        self.table.setHeaderLabels(headers)
+        for column, text in enumerate(headers):
+            self.table.headerItem().setData(column, Qt.AccessibleTextRole, text)
+        self.table.setAccessibleName("Transfer queue")
+        self.table.setAccessibleDescription(
+            "Files received on this computer, with destination path, size, and result"
+            if receiving else
+            "Hierarchical queue of files for transfer, with Spectrum path, size, and status"
+        )
+        self.table.header().setSortIndicatorShown(
+            not receiving and self._sort_column is not None
+        )
+        # Received rows share one folder; keep the distinguishing file name visible.
+        self.table.setTextElideMode(Qt.ElideMiddle if receiving else Qt.ElideRight)
+        self._clear_progress_ui()
+        self.lbl_file.clear()
+        self._set_send_mode(True)
+        if receiving:
+            self.table.addTopLevelItems(self._received_files)
+            self._update_receive_summary()
+            self._update_receive_address()
+            self._set_conn("idle", "STOPPED")
+            self.status.setText(
+                "Enable reception to receive files from the Spectrum. "
+                "A file sent again replaces its copy in the destination."
+                if self._output_dir is not None else
+                "No Downloads folder is available. Choose a destination folder."
             )
+        else:
+            self._refresh_queue()
+            self._set_conn("idle", "Spectrum status unknown")
+            self.status.setText("The Spectrum must be in READY before sending.")
+            if validate_ip(self._ip()):
+                self._ip_probe_timer.start()
+        self._update_send_enabled()
+        self._update_queue_controls()
 
-    def _update_queue_controls(self) -> None:
-        editable = (
+    def _choose_receive_folder(self) -> None:
+        if self._thread is not None:
+            return
+        # A saved share can go offline and stall the native picker before it opens.
+        start_directory = None if self._remembered_receive_dir else self._output_dir
+        selected = QFileDialog.getExistingDirectory(
+            self, "Choose receive folder", str(start_directory or Path.home()),
+        )
+        if selected:
+            directory = Path(selected)
+            self._remembered_receive_dir = False
+            self._set_receive_destination(directory)
+            remember_receive_dir(directory)
+            self.status.setText(
+                "Enable reception, then send from the Spectrum. Existing files are kept."
+            )
+            self._update_send_enabled()
+
+    def _update_receive_address(self, host: str = "0.0.0.0") -> None:
+        port = self._bound_port if self._bound_port is not None else self._receive_port
+        addresses = _receive_addresses(self._ip()) if host in {"0.0.0.0", "::"} else [host]
+        self._receive_address_list = addresses
+        # One address per line: with several adapters the LAN one may not sort first.
+        self.receive_address.setText(
+            "\n".join(f"{address}:{port}" for address in addresses)
+            if addresses else "No local IPv4 address"
+        )
+        self.receive_address.setToolTip("" if addresses else "Check your network connection.")
+
+    def _save_host_command(self) -> str | None:
+        """The Next command that saves this computer for the seNd browser action."""
+        # Several adapters: the LAN address is not known, so suggest none.
+        if len(self._receive_address_list) != 1:
+            return None
+        port = self._bound_port if self._bound_port is not None else self._receive_port
+        address = self._receive_address_list[0]
+        return f".brzxn -send -to {address} {port}"
+
+    def _open_directory(
+        self, folder: Path | None, *, fallback: Path | None = None
+    ) -> None:
+        target = folder if folder is not None else fallback
+        if target is None:
+            self.status.setText("No destination folder is selected.")
+            return
+        try:
+            if not target.is_dir():
+                if fallback is not None and fallback != target:
+                    target = fallback
+                if target is self._output_dir and not target.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+            if not target.is_dir():
+                self.status.setText(f"Destination folder unavailable: {target}")
+                return
+        except (OSError, ValueError) as exc:
+            self.status.setText(f"Destination folder unavailable: {exc}")
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+            self.status.setText(f"Could not open destination folder: {target}")
+
+    def _open_receive_folder(self) -> None:
+        self._open_directory(self._output_dir)
+
+    def _on_table_item_activated(self, item: QTreeWidgetItem, _column: int) -> None:
+        if not self._receive_mode:
+            return
+        destination = Path(item.text(1))
+        folder = destination.parent if destination.is_absolute() else self._output_dir
+        self._open_directory(folder, fallback=self._output_dir)
+
+    def _update_receive_summary(self) -> None:
+        stored = self._received_count
+        self.queue_info.setText(
+            f"{stored} {_plural(stored, 'file')}  ·  {_fmt_bytes(self._received_bytes)} received"
+        )
+
+    def _start_receiving(self) -> None:
+        if (
+            not self._receive_mode or self._thread is not None or self._busy
+            or self._importing or self._probing or self._recovering or self._updating
+        ):
+            return
+        if self._output_dir is None:
+            self._set_conn("err", "DESTINATION ERROR")
+            self.progress.setStyleSheet(_progress_style(RED))
+            self.status.setText(
+                "No Downloads folder is available. Choose a destination folder."
+            )
+            return
+        self._ip_probe_timer.stop()
+        self._receive_stopping = False
+        self._receive_item = None
+        self._receive_batch_items = []
+        self._receive_batch_active = False
+        self._clear_progress_ui()
+        self.lbl_file.clear()
+        worker = ReceiveWorker(
+            self._output_dir, self._receive_port, remembered=self._remembered_receive_dir
+        )
+        worker.destination_ready.connect(self._on_receive_destination)
+        worker.destination_failed.connect(self._on_receive_destination_failed)
+        worker.ready.connect(self._on_receive_ready)
+        worker.progress_info.connect(self._on_receive_progress)
+        worker.received.connect(self._on_received)
+        worker.failed.connect(self._on_receive_failed)
+        worker.stopped.connect(self._on_receive_stopped)
+        self._set_busy(True)
+        self._set_conn("busy", "Starting listener…")
+        self.status.setText("Starting receiver…")
+        self._start_worker(worker, worker.run)
+
+    def _stop_receiving(self) -> None:
+        if isinstance(self._worker, ReceiveWorker) and not self._receive_stopping:
+            self._receive_stopping = True
+            self.btn_send.setEnabled(False)
+            self._set_conn("busy", "Stopping…")
+            self.status.setText("Stopping receiver…")
+            self._worker.cancel()
+
+    def _on_receive_destination(self, directory: Path) -> None:
+        if not self._closing and not self._receive_stopping:
+            self._set_receive_destination(directory)
+
+    def _on_receive_destination_failed(self, message: str) -> None:
+        if self._receive_stopping:
+            self._on_receive_stopped("Receiver stopped")
+            return
+        self._set_conn("err", "DESTINATION ERROR")
+        self.progress.setStyleSheet(_progress_style(RED))
+        self.status.setText(message)
+        self._finish_receiving()
+
+    def _on_receive_ready(self, host: str, port: int) -> None:
+        if self._closing or self._receive_stopping:
+            return
+        self._bound_port = port
+        self._update_receive_address(host)
+        self._show_receive_ready()
+        self._update_queue_controls()
+
+    def _show_receive_ready(self) -> None:
+        self._set_conn("ready", "LISTENING")
+        save = self._save_host_command()
+        self.status.setText(
+            "Ready to receive — send from the Spectrum."
+            + (f" On a Next, {save} saves this computer for seNd." if save else "")
+        )
+
+    def _on_receive_progress(self, snapshot: object) -> None:
+        if self._closing:
+            return
+        assert isinstance(snapshot, ProgressSnapshot)
+        if snapshot.phase == "queue":
+            assert self._output_dir is not None
+            if self._receive_last_ok:  # a new transfer replaces a completed list
+                self._clear_received_rows()
+            self._receive_batch_items = []
+            self._receive_batch_confirmed = 0
+            for name, size in snapshot.receive_queue:
+                item = QTreeWidgetItem(
+                    [name, str(self._output_dir / name), size, ""]
+                )
+                item.setIcon(0, self._file_item_icon)
+                item.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
+                self._apply_item_status(item, "pending")
+                self._receive_batch_items.append(item)
+            self._received_files.extend(self._receive_batch_items)
+            self.table.addTopLevelItems(self._receive_batch_items)
+            if snapshot.sender:  # the sending machine, as a READY probe shows it
+                self.banner.set_target(snapshot.sender)
+            self._receive_batch_active = True
+            self._receive_batch_bytes_total = snapshot.bytes_total
+            self._receive_batch_bytes_received = 0
+            self._receive_item = None
+            self.queue_info.setText(
+                f"{snapshot.file_total} files  ·  "
+                f"{_fmt_bytes(snapshot.bytes_total)} to receive"
+            )
+            self.progress.setRange(0, 100)
+            self.progress.setStyleSheet(_progress_style(GREEN))
+            self.progress.setValue(0)
+            self.lbl_file.setText(
+                f"0/{snapshot.file_total} files" if snapshot.file_total else "Transfer queue"
+            )
+            self.lbl_speed.setText(_fmt_speed(0.0))
+            self.lbl_eta.setText("ETA --:--")
+            self.lbl_bytes.setText(f"0 B / {_fmt_bytes(snapshot.bytes_total)}")
+            self.status.setText(snapshot.message)
+            self._set_conn("connected", "SPECTRUM CONNECTED")
+            self._update_queue_controls()
+            return
+        if snapshot.phase in {"done", "error"}:
+            if snapshot.phase == "error":
+                for item in self._receive_batch_items:
+                    if self._receive_stopping and (
+                        item is self._receive_item or self._item_status(item) == "pending"
+                    ):
+                        self._apply_item_status(item, "cancelled")
+                    elif self._item_status(item) == "pending":
+                        self._apply_item_status(item, "not_sent")
+            self._receive_batch_active = False
+            self._receive_batch_items = []
+            self._receive_item = None
+            self.status.setText(
+                f"{snapshot.message}. Ready for more files."
+                if snapshot.phase == "done" else snapshot.message
+            )
+            self.progress.setRange(0, 100)
+            self.progress.setValue(snapshot.percent)
+            self.lbl_speed.setText(_fmt_speed(snapshot.speed_kbs))
+            self.lbl_eta.setText(f"ETA {_fmt_eta(snapshot.eta_s)}")
+            self.lbl_bytes.setText(
+                f"{_fmt_bytes(snapshot.bytes_sent)} / "
+                f"{_fmt_bytes(snapshot.bytes_total)}"
+            )
+            self._update_receive_summary()
+            if not self._receive_stopping:
+                self._set_conn("ready", "LISTENING")
+            self._update_queue_controls()
+            return
+        if not self._receive_stopping:
+            self._set_conn("connected", "SPECTRUM CONNECTED")
+            self.status.setText(snapshot.message)
+        if not snapshot.file_name:
+            self._clear_progress_ui()
+            self.progress.setRange(0, 0)
+            self.lbl_file.setText("Waiting for file header…")
+            self._update_queue_controls()
+            return
+        if snapshot.file_index and snapshot.file_index <= len(self._receive_batch_items):
+            self._receive_item = self._receive_batch_items[snapshot.file_index - 1]
+        elif self._receive_item is None:
+            assert self._output_dir is not None
+            if self._receive_last_ok:
+                self._clear_received_rows()
+            self._receive_item = QTreeWidgetItem(
+                [snapshot.file_name, str(self._output_dir / snapshot.file_name),
+                 format_spectrum_size(snapshot.file_size or snapshot.bytes_total), ""]
+            )
+            self._receive_item.setIcon(0, self._file_item_icon)
+            self._receive_item.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
+            self._received_files.append(self._receive_item)
+            self.table.addTopLevelItem(self._receive_item)
+            self.table.scrollToItem(self._receive_item)
+            self._update_receive_summary()
+            self._update_queue_controls()
+        if snapshot.phase == "preparing":
+            self.lbl_file.setText(
+                f"{snapshot.file_index}/{snapshot.file_total}  {snapshot.file_name}"
+            )
+            self.status.setText(snapshot.message)
+            return
+        self._apply_item_status(self._receive_item, "receiving")
+        self.progress.setRange(0, 100)
+        self.progress.setStyleSheet(_progress_style(GREEN))
+        self.progress.setValue(snapshot.percent)
+        self.lbl_file.setText(
+            f"{snapshot.file_index}/{snapshot.file_total}  {snapshot.file_name}"
+            if self._receive_batch_active and snapshot.file_index
+            else snapshot.file_name
+        )
+        self.lbl_speed.setText(_fmt_speed(snapshot.speed_kbs))
+        self.lbl_eta.setText(f"ETA {_fmt_eta(snapshot.eta_s)}")
+        self.lbl_bytes.setText(
+            f"{_fmt_bytes(snapshot.bytes_sent)} / {_fmt_bytes(snapshot.bytes_total)}"
+        )
+
+    def _on_received(self, result: object) -> None:
+        if self._closing:
+            return
+        assert isinstance(result, ReceiveResult)
+        self._receive_last_ok = result.ok
+        item = self._receive_item
+        # The receiver delivers one result at a time in manifest order and
+        # ends the batch on its first unconfirmed or failed file.
+        index = self._receive_batch_confirmed
+        if item is None:
+            if self._receive_batch_active and index < len(self._receive_batch_items):
+                item = self._receive_batch_items[index]
+            else:
+                item = QTreeWidgetItem(["Rejected file", "—", "—", ""])
+                self._received_files.append(item)
+                self.table.addTopLevelItem(item)
+        if result.ok:
+            outcome, progress_color = "ok", GREEN
+        elif result.stored:
+            outcome, progress_color = "unknown", YELLOW
+        else:
+            outcome, progress_color = "error", RED
+        self._apply_item_status(item, outcome)
+        for column in range(4):
+            item.setToolTip(column, result.message)
+        item.setData(3, Qt.AccessibleDescriptionRole, result.message)
+        if result.stored:
+            self._received_count += 1
+            self._received_bytes += result.file_size
+            self._receive_batch_bytes_received += result.file_size
+        self._receive_item = None
+        if self._receive_batch_active:
+            if result.ok:
+                self._receive_batch_confirmed += 1
+            self.queue_info.setText(
+                f"{self._receive_batch_confirmed}/{len(self._receive_batch_items)} files  ·  "
+                f"{_fmt_bytes(self._receive_batch_bytes_received)} / "
+                f"{_fmt_bytes(self._receive_batch_bytes_total)}"
+            )
+        else:
+            self._update_receive_summary()
+        self.progress.setRange(0, 100)
+        self.progress.setStyleSheet(_progress_style(progress_color))
+        self.lbl_file.setText(
+            f"{index + 1}/{len(self._receive_batch_items)}  {item.text(0)}"
+            if self._receive_batch_active
+            else item.text(0)
+        )
+        self.lbl_eta.setText(
+            "ETA 00:00"
+            if result.ok and not self._receive_batch_active
+            else "ETA --:--"
+        )
+        self.status.setText(
+            f"Received {item.text(0)} ({_fmt_bytes(result.file_size)}). "
+            "Ready for more files."
+            if result.ok and not self._receive_batch_active else result.message
+        )
+        if not self._receive_stopping and not self._receive_batch_active:
+            self._set_conn("ready", "LISTENING")
+        self._update_queue_controls()
+
+    def _finish_receiving(self) -> None:
+        self._bound_port = None
+        if not self._cleanup_thread():
+            self._receive_stopping = True
+            self.btn_send.setEnabled(False)
+            return
+        self._receive_stopping = False
+        self._set_busy(False)
+        self.progress.setRange(0, 100)
+        self._update_receive_address()
+        if self._close_after_receive:
+            self._close_after_receive = False
+            QTimer.singleShot(0, self.close)
+
+    def _on_receive_stopped(self, message: str) -> None:
+        if self._closing:
+            self._cleanup_thread()
+            return
+        if self._receive_item is not None:
+            self._apply_item_status(self._receive_item, "cancelled")
+            self.progress.setStyleSheet(_progress_style(YELLOW))
+            self.lbl_eta.setText("ETA --:--")
+            self._receive_item = None
+        for item in self._receive_batch_items:
+            if self._item_status(item) == "pending":
+                self._apply_item_status(item, "cancelled")
+        self._receive_batch_items = []
+        self._receive_batch_active = False
+        self._set_conn("idle", "STOPPED")
+        self.status.setText(message)
+        self._finish_receiving()
+
+    def _on_receive_failed(self, message: str) -> None:
+        if self._closing:
+            self._cleanup_thread()
+            return
+        self._set_conn("err", "LISTEN FAILED")
+        self.status.setText(f"Receiver error: {message}")
+        self._finish_receiving()
+
+    def _is_idle(self) -> bool:
+        return (
             not self._busy
             and not self._importing
             and not self._probing
             and not self._recovering
             and not self._updating
+            and self._thread is None
         )
+
+    def _update_send_enabled(self) -> None:
+        """Send only when idle and queue non-empty; Cancel stays available while busy."""
+        idle = self._is_idle()
+        automatic_probe = (
+            self._probing
+            and not self._probe_manual
+            and not self._busy
+            and not self._importing
+            and not self._recovering
+            and not self._updating
+        )
+        self.direction.setEnabled(idle or automatic_probe)
+        self.btn_folder.setEnabled(idle)
+        self.btn_probe.setEnabled(idle and not self._receive_mode)
+        self.ip.setEnabled(idle and not self._receive_mode)
+        if self._busy:
+            self.btn_send.setEnabled(not self._receive_stopping)
+        elif self._receive_mode:
+            self.btn_send.setEnabled(idle)
+        else:
+            self.btn_send.setEnabled(
+                idle and bool(self._queue) and not self._send_locked
+            )
+
+    def _update_queue_controls(self) -> None:
+        editable = self._is_idle()
+        send_editable = editable and not self._receive_mode
         selected_items = self.table.selectedItems()
         has_sel = bool(selected_items)
         single = len(selected_items) == 1
@@ -2381,21 +3212,22 @@ class MainWindow(QMainWindow):
         # A leaf moves only inside its exact directory; a directory moves as
         # one complete subtree among siblings.
         can_up = can_down = False
-        if isinstance(selection, str):
+        if send_editable and isinstance(selection, str):
             can_up = _move_queue_selection(list(self._queue), selection, -1)
             can_down = _move_queue_selection(list(self._queue), selection, 1)
-        self.btn_add_files.setEnabled(editable)
-        self.btn_add_folder.setEnabled(editable)
-        self.btn_remove.setEnabled(editable and has_sel)
-        self.btn_clear.setEnabled(editable and bool(self._queue))
-        self.btn_up.setEnabled(editable and can_up)
-        self.btn_down.setEnabled(editable and can_down)
-        self.table.setAcceptDrops(editable)
+        self.btn_add_files.setEnabled(send_editable)
+        self.btn_add_folder.setEnabled(send_editable)
+        self.btn_remove.setEnabled(send_editable and has_sel)
+        self.btn_clear.setEnabled(
+            self._can_clear()
+            and bool(self._received_files if self._receive_mode else self._queue)
+        )
+        self.btn_up.setEnabled(send_editable and can_up)
+        self.btn_down.setEnabled(send_editable and can_down)
+        self.table.setAcceptDrops(send_editable)
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
-        for w in (self.btn_probe, self.ip):
-            w.setEnabled(not busy)
         self._set_send_mode(not busy)
         self._update_send_enabled()
         self._update_queue_controls()
@@ -2428,15 +3260,44 @@ class MainWindow(QMainWindow):
         """Retire references after a worker really exits, including late exits."""
         if self._thread is not thread:
             return
+        receiving = isinstance(self._worker, ReceiveWorker)
         self._thread = None
         self._worker = None
         self._xfer_worker = None
         thread.deleteLater()
+        if receiving and not self._closing:
+            self._finish_receiving()
+            return
+        if not self._closing:
+            if self._importing:
+                self._import_progress_timer.stop()
+                self._importing = False
+                self.progress.setRange(0, 100)
+                self.progress.setValue(0)
+                self.progress.setStyleSheet(_progress_style(GREEN))
+            if self._probing:
+                self._probing = False
+                self._probe_manual = False
+            if self._recovering:
+                self._recovering = False
+                self._set_send_mode(True)
+            if self._updating:
+                if self._staged_client is None and not self._pending_update_action:
+                    self._finish_update_state()
+                else:
+                    self._set_updating(False)
+            if self._busy:
+                self._set_busy(False)
+            self._update_send_enabled()
+            self._update_queue_controls()
+            self._flush_pending_import()
 
     def _probe(self, *, manual: bool = False) -> None:
         self._ip_probe_timer.stop()
         if (
-            self._busy
+            self._receive_mode
+            or self._thread is not None
+            or self._busy
             or self._importing
             or self._probing
             or self._recovering
@@ -2452,31 +3313,40 @@ class MainWindow(QMainWindow):
             return
         self._probing = True
         self._probe_manual = manual
-        self.btn_probe.setEnabled(False)
-        self.ip.setEnabled(False)
         self._update_send_enabled()
+        self._update_queue_controls()
         self._set_conn("busy", "Probing…")
         self.status.setText(f"Probing {ip}…")
         worker = ProbeWorker(ip)
         worker.finished.connect(self._on_probe)
         worker.failed.connect(self._on_probe_fail)
+        worker.cancelled.connect(self._on_probe_cancelled)
         self._start_worker(worker, worker.run)
 
-    def _on_probe(self, result: object) -> None:
+    def _on_probe(
+        self, result: object, source: ProbeWorker | None = None
+    ) -> None:
+        if source is None:
+            sender = self.sender()
+            if not isinstance(sender, ProbeWorker):
+                return
+            source = sender
+        if self._worker is not source or self._receive_mode:
+            return
         self._cleanup_thread()
         manual = self._probe_manual
         self._probing = False
         self._probe_manual = False
         self._set_send_mode(True)
-        self.btn_probe.setEnabled(not self._busy)
-        self.ip.setEnabled(not self._busy)
         self._update_send_enabled()
+        self._update_queue_controls()
         assert isinstance(result, ProbeResult)
         if result.status is ProbeStatus.READY and result.target in {"classic", "next"}:
             self._server_target = result.target
             self._legacy_flow = bool(
                 result.capabilities & C.FLOW_CONTROL_CAPABILITIES
             )
+            self._server_long_names = C.LONG_NAMES_CAPABILITY in result.capabilities
             self._send_locked = False
             self._set_conn("ready", "Ready")
             mode = (
@@ -2513,16 +3383,25 @@ class MainWindow(QMainWindow):
                 f"Probe failed — {result.message}" if manual else result.message
             )
             self._refresh_target_rows()
+        self._flush_pending_import()
 
-    def _on_probe_fail(self, msg: str) -> None:
+    def _on_probe_fail(
+        self, msg: str, source: ProbeWorker | None = None
+    ) -> None:
+        if source is None:
+            sender = self.sender()
+            if not isinstance(sender, ProbeWorker):
+                return
+            source = sender
+        if self._worker is not source or self._receive_mode:
+            return
         self._cleanup_thread()
         manual = self._probe_manual
         self._probing = False
         self._probe_manual = False
         self._set_send_mode(True)
-        self.btn_probe.setEnabled(not self._busy)
-        self.ip.setEnabled(not self._busy)
         self._update_send_enabled()
+        self._update_queue_controls()
         self._server_target = None
         self._send_locked = True
         self._refresh_target_rows()
@@ -2530,9 +3409,34 @@ class MainWindow(QMainWindow):
         self.status.setText(
             f"Probe failed — {msg}" if manual and msg else (msg or "Server not ready")
         )
+        self._flush_pending_import()
+
+    def _on_probe_cancelled(self, source: ProbeWorker | None = None) -> None:
+        if source is None:
+            sender = self.sender()
+            if not isinstance(sender, ProbeWorker):
+                return
+            source = sender
+        if self._worker is not source:
+            return
+        if self._closing:
+            self._cleanup_thread()
+            return
+        if self._receive_mode:
+            return
+        self._cleanup_thread()
+        self._probing = False
+        self._probe_manual = False
+        self._set_send_mode(True)
+        self._update_send_enabled()
+        self._update_queue_controls()
+        self._flush_pending_import()
 
     def _send(self) -> None:
-        if self._busy or self._importing or self._updating:
+        if (
+            self._receive_mode or self._thread is not None or self._busy
+            or self._importing or self._probing or self._recovering or self._updating
+        ):
             return
         ip = self._ip()
         if not validate_ip(ip):
@@ -2574,6 +3478,7 @@ class MainWindow(QMainWindow):
             locals_,
             remote_names=remotes,
             target=self._server_target,
+            long_names=self._server_long_names,
         )
         worker.progress_info.connect(self._on_progress_info)
         worker.finished.connect(self._on_done)
@@ -2597,10 +3502,14 @@ class MainWindow(QMainWindow):
 
     def _clear_progress_ui(self) -> None:
         """Reset bar and stats for a new queue or a local planning failure."""
+        self.progress.show()
         self.progress.setFixedHeight(PROGRESS_HEIGHT)
         self.progress.setStyleSheet(_progress_style(GREEN))
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
+        self.lbl_file.setStyleSheet(
+            f"color: {TEXT}; font-weight: 600; background: transparent;"
+        )
         self.lbl_speed.setText(_fmt_speed(0.0))
         self.lbl_eta.setText("ETA --:--")
         self.lbl_bytes.setText("0 / 0 B")
@@ -2718,13 +3627,7 @@ class MainWindow(QMainWindow):
         self.lbl_file.setText("Completed with errors")
         self.progress.setValue(100)
         self.lbl_eta.setText("ETA 00:00")
-        total_bytes = sum(
-            self._file_sizes.get(local, 0) for local, _remote in self._queue
-        )
-        total_bytes = max(total_bytes, result.bytes_sent)
-        self.lbl_bytes.setText(
-            f"{_fmt_bytes(result.bytes_sent)} / {_fmt_bytes(total_bytes)}"
-        )
+        # The final progress snapshot already shows the send-time byte totals.
         if result.elapsed_s > 0:
             self.lbl_speed.setText(
                 _fmt_speed(result.bytes_sent / result.elapsed_s / 1024)
@@ -2732,7 +3635,8 @@ class MainWindow(QMainWindow):
         self._update_send_enabled()
         remember_ip(self._ip())
         self._load_history()
-        QMessageBox.warning(self, "BridgeZX", result.message)
+        if not self._confirming_close:
+            QMessageBox.warning(self, "BridgeZX", result.message)
 
     def _on_unknown(self, result: object) -> None:
         if self._closing:
@@ -2799,19 +3703,30 @@ class MainWindow(QMainWindow):
             self._cleanup_thread()
             return
         self._cleanup_thread()
-        QMessageBox.information(self, "BridgeZX", "Transfer cancelled")
-        self._send_locked = False
+        self._send_locked = True
         self._set_busy(False)
-        self._set_conn("ready", "Ready")
+        self._set_conn("busy", "Checking server…")
         self.progress.show()
         self._clear_progress_ui()
         self.lbl_file.setStyleSheet(
             f"color: {TEXT}; font-weight: 600; background: transparent;"
         )
         self.lbl_file.clear()
-        self.status.clear()
-        self._file_status = {path: "" for path, _remote in self._queue}
+        self.status.setText("Transfer cancelled — checking server…")
+        for path, _remote in self._queue:
+            status = self._file_status.get(path, "")
+            if status == "ok":
+                continue
+            if status in {"sending", "unknown", "pending"}:
+                self._file_status[path] = "cancelled"
+            else:
+                self._file_status[path] = ""
         self._refresh_status_rows()
+        if not self._confirming_close:
+            QMessageBox.information(self, "BridgeZX", "Transfer cancelled")
+        if self._closing:
+            return
+        self._begin_server_check("Transfer cancelled")
 
     def _on_recovered(self, result: object) -> None:
         if self._closing:
@@ -2829,6 +3744,7 @@ class MainWindow(QMainWindow):
             self._legacy_flow = bool(
                 result.capabilities & C.FLOW_CONTROL_CAPABILITIES
             )
+            self._server_long_names = C.LONG_NAMES_CAPABILITY in result.capabilities
             self._send_locked = False
             self._set_conn("ready", "Ready")
             self.status.setText(
@@ -2893,11 +3809,12 @@ class MainWindow(QMainWindow):
                 self._file_status[path] = ""
         self._refresh_status_rows()
         action = "Review the affected file and try again."
-        QMessageBox.warning(
-            self,
-            "Queue",
-            f"{msg}\n\n{action} No new probe is required.",
-        )
+        if not self._confirming_close:
+            QMessageBox.warning(
+                self,
+                "Queue",
+                f"{msg}\n\n{action} No new probe is required.",
+            )
 
     def _on_fail(self, msg: str) -> None:
         if self._closing:
@@ -2918,7 +3835,8 @@ class MainWindow(QMainWindow):
                 self._file_status[path] = "error"
         self._refresh_target_rows()
         self._refresh_status_rows()
-        QMessageBox.critical(self, "BridgeZX", msg)
+        if not self._confirming_close:
+            QMessageBox.critical(self, "BridgeZX", msg)
         if not self._transfer_has_file_activity:
             self._clear_progress_ui()
             self.lbl_file.clear()
@@ -2932,8 +3850,9 @@ class MainWindow(QMainWindow):
         self.status.setStyleSheet(_status_style(active=updating))
         if not updating:
             self._reset_update_progress()
-        self.btn_probe.setEnabled(not updating and not self._busy and not self._probing)
-        self.ip.setEnabled(not updating and not self._busy and not self._probing)
+        can_probe = not self._receive_mode and not updating and not self._busy and not self._probing
+        self.btn_probe.setEnabled(can_probe)
+        self.ip.setEnabled(can_probe)
         self._update_send_enabled()
         self._update_queue_controls()
 
@@ -2990,7 +3909,21 @@ class MainWindow(QMainWindow):
             or self._thread is not None
         ):
             return False
-        if self._pending_update_action and self._staged_client is not None:
+        if self._receive_mode:
+            # The update flow also probes the ZX; use its connection controls.
+            with QSignalBlocker(self.direction):
+                self.direction.setCurrentIndex(0)
+            self._on_direction_changed(0)
+            self._ip_probe_timer.stop()
+        self._pending_import_paths.clear()
+        if (
+            self._pending_update_action
+            and self._staged_client is not None
+            and (
+                self._pending_update_action == "activate-client"
+                or self._pending_update_ip == self._ip()
+            )
+        ):
             self._set_updating(True)
             QTimer.singleShot(0, self._resume_pending_update)
             return True
@@ -3022,6 +3955,7 @@ class MainWindow(QMainWindow):
     def _retain_staged_update(self, action: str, message: str) -> None:
         """Unlock the UI while retaining a verified client package for retry."""
         self._pending_update_action = action
+        self._pending_update_ip = self._ip()
         self._close_after_update = False
         self._set_updating(False)
         self.status.setText(message)
@@ -3093,14 +4027,19 @@ class MainWindow(QMainWindow):
         worker = ProbeWorker(self._ip())
         worker.finished.connect(self._on_update_probe)
         worker.failed.connect(self._on_update_probe_failed)
+        worker.cancelled.connect(self._on_update_probe_cancelled)
         self._start_worker(worker, worker.run)
 
     def _on_update_probe_failed(self, message: str) -> None:
         self._cleanup_thread()
+        if self._closing:
+            return
         self._offer_update_plan(None, server_note=message)
 
     def _on_update_probe(self, result: object) -> None:
         self._cleanup_thread()
+        if self._closing:
+            return
         assert isinstance(result, ProbeResult)
         identified = bool(
             result.target in {"classic", "next"}
@@ -3113,8 +4052,19 @@ class MainWindow(QMainWindow):
         else:
             self._offer_update_plan(None, server_note=result.message)
 
+    def _on_update_probe_cancelled(self) -> None:
+        self._cleanup_thread()
+        if self._closing:
+            return
+        if self._finish_requested_close():
+            return
+        self._finish_update_state()
+        self.status.setText("Update cancelled")
+
     def _on_update_checked(self, result: object) -> None:
         self._cleanup_thread()
+        if self._finish_requested_close():
+            return
         assert isinstance(result, Release)
         self._update_release = result
         if validate_ip(self._ip()):
@@ -3167,6 +4117,9 @@ class MainWindow(QMainWindow):
             )
             return
 
+        if self._closing or self._confirming_close:
+            self._finish_update_state()
+            return
         if not plan.available:
             server_spec = release.servers.get(target or "")
             can_reinstall = bool(
@@ -3180,12 +4133,13 @@ class MainWindow(QMainWindow):
                 except UpdateError:
                     can_reinstall = False
             if can_reinstall:
+                contents = "loader and payload" if server_spec.package else "payload"
                 answer = update_message(
                     self,
                     "No newer update was found",
                     f"Client: {__version__}\n"
                     f"{self._target_label(target)} server: {version}\n\n"
-                    "Reinstall the current server payload?",
+                    f"Reinstall the current server {contents}?",
                     buttons=QMessageBox.Yes | QMessageBox.No,
                     default=QMessageBox.No,
                 )
@@ -3273,8 +4227,11 @@ class MainWindow(QMainWindow):
                 return
             actions.append(
                 f"{self._target_label(plan.server_target)} server: "
-                f"{plan.server_current} → {server.version}"
+                f"{plan.server_current} → {server.version} "
+                f"({'loader and payload' if server.package else 'payload only'})"
             )
+            if server.package:
+                actions.append("Run the receiver from its system drive to install the loader.")
         if server_note and plan.server_target is None:
             actions.append(f"Server not included: {server_note}")
 
@@ -3295,6 +4252,9 @@ class MainWindow(QMainWindow):
             )
             return
 
+        if self._closing or self._confirming_close:
+            self._finish_update_state()
+            return
         detail = "\n".join(actions)
         if plan.client_available and not self._update_client_manual:
             detail += "\n\nBridgeZX will verify the package and restart automatically."
@@ -3332,6 +4292,13 @@ class MainWindow(QMainWindow):
     def _on_client_staged(self, result: object) -> None:
         self._cleanup_thread()
         assert isinstance(result, StagedClientUpdate)
+        if self._closing:
+            discard_staged_client(result)
+            return
+        if self._close_after_update:
+            discard_staged_client(result)
+            self._finish_requested_close()
+            return
         self._staged_client = result
         if self._server_update_selected():
             self._start_server_update()
@@ -3342,7 +4309,7 @@ class MainWindow(QMainWindow):
         release = self._update_release
         if release is None:
             return frozenset({WIRE_PROTOCOL})
-        return frozenset({WIRE_PROTOCOL, release.protocol})
+        return frozenset({release.protocol})
 
     def _start_staged_server_verification(self) -> None:
         if (
@@ -3362,10 +4329,13 @@ class MainWindow(QMainWindow):
         )
         worker.finished.connect(self._on_staged_server_verified)
         worker.failed.connect(self._on_staged_server_verification_failed)
+        worker.cancelled.connect(self._on_staged_server_verification_cancelled)
         self._start_worker(worker, worker.run)
 
     def _on_staged_server_verified(self, result: object) -> None:
         self._cleanup_thread()
+        if self._closing:
+            return
         assert isinstance(result, ProbeResult)
         release = self._update_release
         target = self._update_target
@@ -3395,12 +4365,13 @@ class MainWindow(QMainWindow):
                 "retry the server without downloading the client."
             )
             self._retain_staged_update("retry-server", message)
-            update_message(
-                self,
-                "Server update not applied",
-                f"{result.message}\n\n{message}",
-                icon=QMessageBox.Warning,
-            )
+            if not self._confirming_close:
+                update_message(
+                    self,
+                    "Server update not applied",
+                    f"{result.message}\n\n{message}",
+                    icon=QMessageBox.Warning,
+                )
             return
         self._update_server_state = "unknown"
         message = (
@@ -3408,27 +4379,47 @@ class MainWindow(QMainWindow):
             "Check for updates again to retry verification without downloading it."
         )
         self._retain_staged_update("verify-server", message)
-        update_message(
-            self,
-            "Server update still unconfirmed",
-            f"{result.message}\n\n{message}",
-            icon=QMessageBox.Warning,
-        )
+        if not self._confirming_close:
+            update_message(
+                self,
+                "Server update still unconfirmed",
+                f"{result.message}\n\n{message}",
+                icon=QMessageBox.Warning,
+            )
 
     def _on_staged_server_verification_failed(self, message: str) -> None:
         self._cleanup_thread()
+        if self._closing:
+            return
         self._update_server_state = "unknown"
         status = (
             "Server verification failed; the verified client package was kept. "
             "Check for updates again to retry."
         )
         self._retain_staged_update("verify-server", status)
-        update_message(
-            self,
-            "Server verification failed",
-            f"{message}\n\n{status}",
-            icon=QMessageBox.Warning,
-        )
+        if not self._confirming_close:
+            update_message(
+                self,
+                "Server verification failed",
+                f"{message}\n\n{status}",
+                icon=QMessageBox.Warning,
+            )
+
+    def _on_staged_server_verification_cancelled(self) -> None:
+        self._cleanup_thread()
+        if self._closing:
+            return
+        if self._finish_requested_close():
+            return
+        if self._staged_client is not None:
+            status = (
+                "Server verification cancelled; the verified client package was kept. "
+                "Check for updates again to retry."
+            )
+            self._retain_staged_update("verify-server", status)
+            return
+        self._finish_update_state()
+        self.status.setText("Server verification cancelled")
 
     def _start_server_update(self) -> None:
         plan = self._update_plan
@@ -3456,33 +4447,41 @@ class MainWindow(QMainWindow):
         if staged is None:
             self._on_update_failed("error", "Prepared client update was lost")
             return
-        update_message(
-            self,
-            "Restarting BridgeZX",
-            f"Client {staged.version} was downloaded and verified. "
-            "BridgeZX will now restart to complete the update.",
+        if not self._closing and not self._confirming_close:
+            update_message(
+                self,
+                "Restarting BridgeZX",
+                f"Client {staged.version} was downloaded and verified. "
+                "BridgeZX will now restart to complete the update.",
+            )
+        if self._staged_client is not staged or self._closing:
+            return
+        self.status.setText("Waiting for the desktop installer…")
+        worker = ClientInstallerWorker(staged)
+        worker.accepted.connect(self._on_installer_accepted)
+        worker.failed.connect(self._on_installer_failed)
+        self._start_worker(worker, worker.run)
+
+    def _on_installer_failed(self, message: str) -> None:
+        self._cleanup_thread()
+        if self._closing:
+            return
+        context = "The Spectrum server is already updated. " if self._update_server_state == "confirmed" else ""
+        status = (
+            f"{context}The desktop client could not restart. The verified package "
+            "was kept. Check for updates again to retry."
         )
-        try:
-            launch_client_installer(staged)
-        except UpdateError as exc:
-            context = (
-                "The Spectrum server is already updated, but "
-                if self._update_server_state == "confirmed"
-                else ""
-            )
-            status = (
-                f"{context}the desktop client could not restart. The verified package "
-                "was kept; check for updates again to retry."
-            )
-            self._retain_staged_update("activate-client", status)
+        self._retain_staged_update("activate-client", status)
+        if not self._confirming_close:
             update_message(
                 self,
                 "Client restart pending",
-                f"{exc}\n\n{status}",
+                f"{message}\n\n{status}",
                 icon=QMessageBox.Warning,
             )
-            return
-        self._staged_client = None
+
+    def _on_installer_accepted(self) -> None:
+        self._cleanup_thread()
         self._finish_update_state(keep_staged=True)
         application = QApplication.instance()
         if application is not None:
@@ -3490,6 +4489,8 @@ class MainWindow(QMainWindow):
 
     def _on_update_finished(self, result: object) -> None:
         self._cleanup_thread()
+        if self._closing:
+            return
         assert isinstance(result, TransferResult)
         if self._finish_requested_close():
             return
@@ -3505,21 +4506,44 @@ class MainWindow(QMainWindow):
                 if self._update_release and self._update_release.client
                 else ""
             )
-            self._finish_update_state()
-            self.status.setText("Server update applied and restart confirmed.")
-            detail = (
-                "The server accepted the payload, restarted, and reported the expected "
-                "model and version."
+            server_spec = (
+                self._update_release.servers.get(self._update_target or "")
+                if self._update_release is not None
+                else None
             )
+            package_installed = bool(server_spec and server_spec.package)
+            self._finish_update_state()
+            self._server_target = None
+            self._send_locked = True
+            self._refresh_target_rows()
+            self.status.setText("Server update applied and restart confirmed.")
+            if package_installed:
+                detail = (
+                    "The server accepted the loader and payload, restarted, and "
+                    "reported the expected model and version."
+                )
+            else:
+                detail = (
+                    "The server accepted the payload, restarted, and reported the expected "
+                    "model and version."
+                )
             if manual_client:
                 detail += (
                     f"\n\nClient {client_version} is also available, but this source "
                     "installation must be updated manually."
                 )
-            update_message(self, "Update completed", detail)
+            if not self._confirming_close:
+                update_message(self, "Update completed", detail)
+            closing_pending = self._close_after_update or self._closing
             self._close_if_requested()
+            if not closing_pending:
+                self._probe()
         elif result.outcome_unknown:
             self._update_server_state = "unknown"
+            self._send_locked = True
+            self._server_target = None
+            self._set_conn("warn", "Server status unknown")
+            self._refresh_target_rows()
             if self._staged_client is not None:
                 message = (
                     "Server outcome is unknown; the desktop client was not activated "
@@ -3527,25 +4551,31 @@ class MainWindow(QMainWindow):
                     "retry server verification without downloading it."
                 )
                 self._retain_staged_update("verify-server", message)
-                update_message(
-                    self,
-                    "Server update outcome unknown",
-                    f"{result.message}\n\n{message}",
-                    icon=QMessageBox.Warning,
-                )
+                if not self._confirming_close:
+                    update_message(
+                        self,
+                        "Server update outcome unknown",
+                        f"{result.message}\n\n{message}",
+                        icon=QMessageBox.Warning,
+                    )
                 return
             self._finish_update_state()
             text = f"Update outcome unknown: {result.message}"
             self.status.setText(text)
-            update_message(
-                self,
-                "Update outcome unknown",
-                result.message,
-                icon=QMessageBox.Warning,
-            )
+            if not self._confirming_close:
+                update_message(
+                    self,
+                    "Update outcome unknown",
+                    result.message,
+                    icon=QMessageBox.Warning,
+                )
             self._close_if_requested()
         else:
             self._update_server_state = "failed"
+            self._send_locked = True
+            self._server_target = None
+            self._set_conn("idle", "Server status unknown")
+            self._refresh_target_rows()
             if self._staged_client is not None:
                 paired = bool(self._update_plan and self._update_plan.paired)
                 action = "retry-server" if paired else "activate-client"
@@ -3557,27 +4587,29 @@ class MainWindow(QMainWindow):
                     "kept. Check for updates again to install it without downloading."
                 )
                 self._retain_staged_update(action, message)
-                update_message(
-                    self,
-                    "Partial update",
-                    f"{result.message}\n\n{message}",
-                    icon=QMessageBox.Warning,
-                )
+                if not self._confirming_close:
+                    update_message(
+                        self,
+                        "Partial update",
+                        f"{result.message}\n\n{message}",
+                        icon=QMessageBox.Warning,
+                    )
                 return
             self._finish_update_state()
             text = f"Update failed: {result.message}"
             self.status.setText(text)
-            update_message(
-                self,
-                "Update failed",
-                result.message,
-                icon=QMessageBox.Critical,
-            )
+            if not self._confirming_close:
+                update_message(
+                    self,
+                    "Update failed",
+                    result.message,
+                    icon=QMessageBox.Critical,
+                )
             self._close_if_requested()
 
     def _on_update_failed(self, kind: str, message: str) -> None:
         self._cleanup_thread()
-        if self._finish_requested_close():
+        if self._closing or self._finish_requested_close():
             return
         if kind == "network":
             text = f"Network error while checking for updates: {message}"
@@ -3599,12 +4631,13 @@ class MainWindow(QMainWindow):
                 f"again to {next_step}."
             )
             self._retain_staged_update(action, status)
-            update_message(
-                self,
-                "Server update pending",
-                status,
-                icon=QMessageBox.Warning,
-            )
+            if not self._confirming_close:
+                update_message(
+                    self,
+                    "Server update pending",
+                    status,
+                    icon=QMessageBox.Warning,
+                )
             return
         self._finish_update_state()
         self.status.setText(text)
@@ -3615,17 +4648,18 @@ class MainWindow(QMainWindow):
             if kind == "network"
             else QMessageBox.Critical
         )
-        update_message(
-            self,
-            "Update unavailable" if kind == "unavailable" else "Update failed",
-            text,
-            icon=icon,
-        )
+        if not self._confirming_close:
+            update_message(
+                self,
+                "Update unavailable" if kind == "unavailable" else "Update failed",
+                text,
+                icon=icon,
+            )
         self._close_if_requested()
 
     def _on_update_cancelled(self, message: str) -> None:
         self._cleanup_thread()
-        if self._finish_requested_close():
+        if self._closing or self._finish_requested_close():
             return
         if self._staged_client is not None:
             status = (
@@ -3633,35 +4667,72 @@ class MainWindow(QMainWindow):
                 "Check for updates again to retry the server."
             )
             self._retain_staged_update("retry-server", status)
-            update_message(
-                self,
-                "Update cancelled",
-                status,
-                icon=QMessageBox.Warning,
-            )
+            if not self._confirming_close:
+                update_message(
+                    self,
+                    "Update cancelled",
+                    status,
+                    icon=QMessageBox.Warning,
+                )
             return
         self._finish_update_state()
         self.status.setText(message or "Update cancelled")
         self._close_if_requested()
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if self._confirming_close:
+            event.ignore()
+            return
         active_worker = self._worker
         worker_running = self._thread is not None and self._thread.isRunning()
+        if isinstance(active_worker, ClientInstallerWorker):
+            # Keep ownership of the stage until the helper accepts or fails.
+            self._close_after_update = True
+            event.ignore()
+            return
+        if (
+            isinstance(active_worker, ReceiveWorker)
+            and self._thread is not None and self._bound_port is None
+        ):
+            # A filesystem call can outlive a close request on an offline share.
+            self._close_after_receive = True
+            self._stop_receiving()
+            event.ignore()
+            return
         if isinstance(active_worker, TransferWorker) and worker_running:
-            answer = update_message(
-                self,
-                "Cancel transfer and quit?",
-                "The current transfer has not finished. Closing BridgeZX will "
-                "cancel it. Files already confirmed remain on the SD card.",
-                title="BridgeZX",
-                icon=QMessageBox.Warning,
-                buttons=QMessageBox.Yes | QMessageBox.No,
-                default=QMessageBox.No,
-            )
+            self._confirming_close = True
+            try:
+                answer = update_message(
+                    self,
+                    "Cancel transfer and quit?",
+                    "The current transfer has not finished. Closing BridgeZX will "
+                    "cancel it. Files already confirmed remain on the SD card.",
+                    title="BridgeZX",
+                    icon=QMessageBox.Warning,
+                    buttons=QMessageBox.Yes | QMessageBox.No,
+                    default=QMessageBox.No,
+                )
+            finally:
+                self._confirming_close = False
             if answer != QMessageBox.Yes:
                 event.ignore()
                 return
+            active_worker = self._worker
+            worker_running = self._thread is not None and self._thread.isRunning()
+            if isinstance(active_worker, ClientInstallerWorker):
+                self._close_after_update = True
+                event.ignore()
+                return
+            if (
+                isinstance(active_worker, ReceiveWorker)
+                and self._thread is not None and self._bound_port is None
+            ):
+                self._close_after_receive = True
+                self._stop_receiving()
+                event.ignore()
+                return
         self._closing = True
+        self._pending_import_paths.clear()
         self._import_progress_timer.stop()
         cancel = getattr(active_worker, "cancel", None)
         if isinstance(active_worker, (UpdateWorker, ClientUpdateWorker)) and (
@@ -3674,18 +4745,31 @@ class MainWindow(QMainWindow):
             self._closing = False
             event.ignore()
             return
-        if callable(cancel):
+        if isinstance(active_worker, ReceiveWorker) and worker_running:
+            self._stop_receiving()
+        elif callable(cancel):
             cancel()
         if not self._cleanup_thread():
             self._closing = False
             event.ignore()
             return
+        if isinstance(active_worker, ReceiveWorker):
+            self._bound_port = None
         if isinstance(active_worker, ClientUpdateWorker):
             discard_staged_client(active_worker.staged)
         discard_staged_client(self._staged_client)
         self._staged_client = None
         self._cleanup_completed_client_updates()
         event.accept()
+
+
+def _cleanup_failed_update_async(notice) -> None:  # type: ignore[no-untyped-def]
+    threading.Thread(
+        target=cleanup_failed_update,
+        args=(notice,),
+        daemon=True,
+        name="bridgezx-failed-update-cleanup",
+    ).start()
 
 
 def main() -> None:
@@ -3710,15 +4794,21 @@ def main() -> None:
         win.setWindowIcon(icon)
     apply_dark_title_bar(win)
     win.show()
-    completed_update = acknowledge_client_update()
-    protected = (completed_update,) if completed_update is not None else ()
-    win._defer_completed_update_cleanup(
-        reconcile_client_update_artifacts(
-            protected=protected,
-            background_cleanup=True,
-        )
-    )
     app.aboutToQuit.connect(win._cleanup_completed_client_updates)
+
+    def _reconcile_startup_updates() -> None:
+        completed_update = acknowledge_client_update()
+        protected = (completed_update,) if completed_update is not None else ()
+        win._defer_completed_update_cleanup(
+            reconcile_client_update_artifacts(
+                protected=protected,
+                background_cleanup=True,
+            )
+        )
+        if win._closing:
+            win._cleanup_completed_client_updates()
+
+    QTimer.singleShot(0, _reconcile_startup_updates)
     failed_update = consume_client_update_error()
     if failed_update is not None:
         QTimer.singleShot(
@@ -3732,7 +4822,7 @@ def main() -> None:
         )
         QTimer.singleShot(
             3000,
-            lambda notice=failed_update: cleanup_failed_update(notice),
+            lambda notice=failed_update: _cleanup_failed_update_async(notice),
         )
     QTimer.singleShot(0, win._probe_initial_ip)
     sys.exit(app.exec())

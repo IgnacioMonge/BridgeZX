@@ -1,434 +1,576 @@
+<a id="top"></a>
+
 <p align="center">
-  <img src="assets/branding/bridgezx-logo.png" alt="BridgeZX" width="640">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/hero-light.svg">
+    <img src="assets/readme/hero-light.svg" alt="BridgeZX 1.3 Round Trip: transferencias de ficheros por Wi-Fi entre un ordenador y un ZX Spectrum, en ambos sentidos" width="100%">
+  </picture>
 </p>
 
 <p align="center">
-  <strong>Transferencias rápidas y fiables por Wi-Fi a ZX Spectrum.</strong><br>
-  Ficheros y carpetas desde Windows, macOS y Linux · ZX Spectrum Classic y Next
-</p>
-
-<p align="center">
-  <img src="https://img.shields.io/badge/versi%C3%B3n-1.2.0%20Blazing%20Star-0099cc" alt="Versión 1.2.0 Blazing Star">
-  <img src="https://img.shields.io/badge/transferencia-Wi--Fi%20%7C%20TCP-00a6a6" alt="Transferencia: Wi-Fi y TCP">
-  <img src="https://img.shields.io/badge/escritorio-Windows%20%7C%20macOS%20%7C%20Linux-41a657" alt="Escritorio: Windows, macOS y Linux">
-  <img src="https://img.shields.io/badge/Spectrum-Classic%20%7C%20Next-d52b1e" alt="Spectrum: Classic y Next">
-  <img src="https://img.shields.io/badge/licencia-MIT-555" alt="Licencia: MIT">
+  <a href="https://github.com/IgnacioMonge/BridgeZX/releases/latest"><img src="https://img.shields.io/badge/release-1.3.0%20%C2%B7%20Round%20Trip-00b4e6?style=flat-square&labelColor=1f2328" alt="Release 1.3.0, Round Trip"></a>
+  <img src="https://img.shields.io/badge/desktop-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2fbf45?style=flat-square&labelColor=1f2328" alt="Desktop: Windows, macOS and Linux">
+  <img src="https://img.shields.io/badge/Spectrum-Classic%20%C2%B7%20Next-e3242b?style=flat-square&labelColor=1f2328" alt="Spectrum: Classic and Next">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8b98ab?style=flat-square&labelColor=1f2328" alt="License: MIT"></a>
 </p>
 
 <p align="center">
   <a href="README.md">English</a> ·
-  <a href="https://github.com/IgnacioMonge/BridgeZX/releases/latest">Descargas</a> ·
-  <a href="CHANGELOG.md">Historial de cambios</a> ·
-  <a href="client/READMEsp.md">Guía del cliente</a>
+  <b>Español</b> ·
+  <a href="READMEfr.md">Français</a> ·
+  <a href="READMEde.md">Deutsch</a> ·
+  <a href="READMEzh.md">简体中文</a> ·
+  <a href="READMEja.md">日本語</a> ·
+  <a href="READMEpl.md">Polski</a>
 </p>
 
----
+<p align="center">
+  <a href="https://github.com/IgnacioMonge/BridgeZX/releases/latest"><b>Descargar</b></a> ·
+  <a href="#quick-start">Inicio rápido</a> ·
+  <a href="#spectrum-commands">Comandos del Spectrum</a> ·
+  <a href="client/READMEsp.md">Guía del cliente de escritorio</a> ·
+  <a href="CHANGELOG.md">Historial de cambios</a>
+</p>
 
-BridgeZX copia ficheros por Wi-Fi desde un ordenador a la tarjeta SD de
-un ZX Spectrum o un Spectrum Next. En el Spectrum se ejecuta un servidor
-pequeño; en el ordenador usas la aplicación de escritorio o el cliente
-de línea de comandos.
+<br>
 
-Esta página es la guía de uso. Los últimos apartados son para quien
-quiera compilar BridgeZX o cambiar cómo funciona.
+**BridgeZX** mueve ficheros por Wi-Fi entre un ordenador y la tarjeta SD de un
+ZX Spectrum: un Classic con divMMC o ZX-Uno y un módulo ESP, o un Spectrum
+Next. Sin cables y sin cambiar tarjetas: pon ficheros en la cola del ordenador
+y aparecen en el Spectrum, o elige ficheros en el Spectrum y llegan al
+ordenador. En el ordenador se usa una aplicación Qt para Windows, macOS y
+Linux, además de una línea de comandos en Python; en el Spectrum, un pequeño
+comando dot.
 
-### Novedades de la versión 1.2.0 — Blazing Star
+<a id="new-in-120--blazing-star"></a>
+<a id="novedades-de-la-versión-120--blazing-star"></a>
+<a id="new-in-13--round-trip"></a>
 
-- Las transferencias en Spectrum Next son ahora mucho más rápidas. BridgeZX
-  selecciona automáticamente el enlace de alta velocidad cuando supera la
-  verificación, vuelve de forma segura al modo alternativo cuando hace falta y
-  acelera también las transferencias en modo de compatibilidad. `-fast` y
-  `-safe` permiten fijar el modo si se prefiere.
-- Spectrum Next funciona ahora con el firmware Wi-Fi ESP original del KS2 sin
-  tener que flashearlo. BridgeZX detecta automáticamente el firmware antiguo y
-  el cliente de escritorio indica cuándo está activo el modo de compatibilidad.
-- BREAK durante la espera vuelve a NextZXOS sin reiniciar y restaura el prompt
-  y el estado del ESP para otras herramientas Wi-Fi. Durante una transferencia,
-  BREAK la cancela y el cliente de escritorio informa de la cancelación.
-- Next arranca más rápido y se recupera mejor después de un reinicio parcial,
-  otro programa de red o una sesión anterior de BridgeZX.
-- El comando de Next sigue ahora la convención de NextZXOS y se instala en
-  `/DOT`. Actualizar desde la 1.1 exige copiar manualmente los dos ficheros de
-  Next una sola vez; las actualizaciones posteriores vuelven a ser automáticas.
-- El indicador de espacio de la SD conserva ahora la misma escala al
-  actualizarse durante una transferencia.
+## Novedades de la versión 1.3 — Round Trip
 
-## Índice
+El puente ahora funciona en ambos sentidos. El Spectrum puede enviar ficheros
+y carpetas completas de vuelta al ordenador, con la misma pantalla, las mismas
+comprobaciones y la misma ventana de escritorio.
 
-1. [Si ya usas la 1.1.x](#1-si-ya-usas-la-11x)
-2. [Qué hace falta](#2-que-hace-falta)
-3. [Instalación](#3-instalacion)
-4. [Usar el cliente de escritorio](#4-usar-el-cliente-de-escritorio)
-5. [Nombres y carpetas](#5-nombres-y-carpetas)
-6. [Enviar muchos ficheros](#6-enviar-muchos-ficheros)
-7. [Velocidad y tiempo restante](#7-velocidad-y-tiempo-restante)
-8. [Si un fichero falla](#8-si-un-fichero-falla)
-9. [Actualizaciones](#9-actualizaciones)
-10. [Puerto y carpeta de destino](#10-puerto-y-carpeta-de-destino)
-11. [Línea de comandos](#11-linea-de-comandos)
-12. [Límites](#12-limites)
-13. [Cómo funciona](#13-como-funciona)
-14. [Compilar desde las fuentes](#14-compilar-desde-las-fuentes)
-15. [Créditos](#15-creditos)
+<p align="center">
+  <img src="assets/readme/round-trip.webp" alt="El cliente de escritorio Qt envía una cola a un Spectrum Next y después el Next devuelve ficheros con .brzxn -send" width="100%">
+</p>
+<p align="center"><sub>Captura real, en ambos sentidos, con el Spectrum en grande y el emisor a la izquierda: el cliente de escritorio envía a un Spectrum Next (emulado) y después el Next devuelve ficheros con <code>.brzxn -send</code>.</sub></p>
 
-<a id="1-si-ya-usas-la-11x"></a>
-## 1. Si ya usas la 1.1.x
+- **Envío desde el Spectrum.** `.brzx -send` en Classic y `.brzxn -send` en
+  Next abren la pantalla de BridgeZX con la tabla de ficheros y las barras de
+  progreso. Ambos recuerdan el último ordenador, así que en los envíos
+  siguientes basta con indicar el fichero o la carpeta.
+- **Integración con el navegador de Next.** En NextZXOS 2.07+, abre
+  `BRZXMENU.DOT` una vez: el navegador de ficheros gana **seNd to PC** para
+  ficheros y carpetas y **Filter...** para carpetas (máscara de nombre, con o
+  sin subcarpetas). El primer envío pide el ordenador y el puerto (6144 por
+  defecto).
+- **Carpetas completas.** Hasta 999 ficheros por envío, subcarpetas incluidas;
+  el ordenador recrea el árbol. Se omiten las carpetas vacías, las que empiezan
+  por punto, las ocultas y las de sistema.
+- **Recepción confirmada.** El CRC-16 y un acuse de recibo del ordenador
+  distinguen los resultados confirmados, rechazados e inciertos. Un fichero
+  enviado de nuevo sustituye a la copia del ordenador solo cuando su CRC es
+  correcto.
+- **Una ventana, ambos sentidos.** En el cliente Qt, elige
+  **Receive from Spectrum** y **Enable reception**; los ficheros van a
+  Descargas/BridgeZX o a una carpeta recordada, y **Open folder** los muestra.
+- **Más rápido.** Next envía a 2 Mbaudios cuando el ESP lo acepta, con
+  115200 baudios como alternativa. Classic envía bloques grandes con muchos
+  menos ciclos de CPU, y la comparación con máscaras de fichero es más rápida
+  en ambas máquinas.
+- **Driver UART.** Los dos modelos de Spectrum hablan ahora con el ESP a
+  través de [UartZX](https://github.com/IgnacioMonge/UartZX), nuestro driver
+  UART compartido en Z80 para divMMC/ZX-Uno y Next. El Next pide el siguiente
+  bloque de 2 KiB mientras escribe el actual en la SD, captura la respuesta con
+  la interrupción del UART y retiene los errores de trama y desbordamiento:
+  solo falla el fichero afectado, y un flujo dañado se recupera reiniciando el
+  ESP. Un Next enviando al ordenador alcanzó unos 96 KiB/s en hardware real.
+- **Nombres largos en Classic.** Con esxDOS 0.9.0 o posterior y los nombres
+  largos activados (`LFN=1`), el Classic conserva los nombres largos en ambos
+  sentidos y muestra `LFN SUPPORTED` al arrancar. Los nombres con letras
+  acentuadas Latin-1 se envían en ASCII (`Ñandú.txt` pasa a ser `Nandu.txt`).
+  Las versiones anteriores de esxDOS mantienen los alias 8.3.
+- **Actualizaciones emparejadas.** Qt y la CLI instalan juntos el cargador y
+  el binario por la red cuando el receptor instalado lo admite.
 
-La versión pública anterior a la 1.2.0 es la 1.1.2. La actualización depende de
-la máquina:
+La lista completa está en el [historial de cambios](CHANGELOG.md).
 
-- **Spectrum Next:** copia manualmente `BRZXN` y `BRZXN.BIN` en `/DOT` y elimina
-  después los antiguos `BRZXN`, `BRZXN.BIN`, `BRZXN.BAK` y `BRZXN.NEW` de
-  `/BIN`. La versión 1.2 admite firmware ESP moderno y antiguo, por lo que su
-  fichero `BRZXN.BIN` es mayor de lo que acepta el cargador 1.1. La
-  actualización automática solo sustituye `BRZXN.BIN`: no puede cambiar el
-  cargador `BRZXN` ni mover el comando de `/BIN` a `/DOT`. Por eso esta
-  actualización es manual una sola vez; las siguientes actualizaciones del
-  servidor Next vuelven a ser automáticas.
-- **Classic:** el cargador y su ubicación en `/BIN` no han cambiado. Actualiza
-  el servidor desde la aplicación de escritorio o sustituye `BRZX.BIN`
-  manualmente.
-- **Cliente de escritorio:** instala también la versión 1.2.0. Es necesaria
-  cuando un Next utiliza el nuevo modo compatible con firmware ESP antiguo.
+## Lo más destacado
 
-Si actualizas directamente desde la 1.0, sustituye manualmente los dos ficheros
-correspondientes del Spectrum, igual que en una primera instalación.
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>⇄ Ambos sentidos</h3>
+      Ordenador → Spectrum desde la cola del escritorio, Spectrum → ordenador
+      con <code>-send</code> o el navegador de Next.
+    </td>
+    <td width="33%" valign="top">
+      <h3>▦ Hasta 999 ficheros</h3>
+      Una operación, un contador, una barra de progreso, por muchos manifiestos
+      que necesite el cliente por detrás.
+    </td>
+    <td width="33%" valign="top">
+      <h3>✓ Verificado</h3>
+      Cada fichero se comprueba con CRC-16. Un fichero defectuoso se notifica y
+      se borra; el resto de la cola continúa.
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>Aa Nombres reales</h3>
+      Next conserva los nombres largos. Classic escribe alias 8.3, o nombres
+      largos con esxDOS 0.9.0 y posteriores.
+    </td>
+    <td width="33%" valign="top">
+      <h3>» Rápido donde importa</h3>
+      UART a 2 Mbaudios en Next, compresión automática en los envíos a Classic,
+      velocidad en vivo y un ETA para toda la cola.
+    </td>
+    <td width="33%" valign="top">
+      <h3>↻ Se actualiza solo</h3>
+      El cliente de escritorio se actualiza a sí mismo y al servidor del
+      Spectrum, y conserva el servidor anterior como <code>.BAK</code>.
+    </td>
+  </tr>
+</table>
 
-<a id="2-que-hace-falta"></a>
-## 2. Qué hace falta
+## Míralo en acción
 
-**En el Spectrum**
+Todas las pantallas siguientes son capturas reales de la compilación 1.3.0 en
+el emulador ZEsarUX, con un módulo ESP emulado y controlada por el cliente de
+escritorio real. Las velocidades en un emulador no son cifras de hardware.
 
-- Un ZX clásico (divMMC / ZX-Uno y su módulo Wi-Fi ESP) o un Spectrum
-  Next.
-- El ordenador y el Spectrum en la misma red. El puerto por defecto es
-  `6144`.
+<p align="center">
+  <img src="assets/readme/classic-round-trip.webp" alt="El cliente de escritorio Qt envía una cola de carpetas a un ZX Spectrum Classic y después el Classic la devuelve con .brzx -send" width="100%">
+</p>
+<p align="center"><sub>Ordenador ↔ Classic, con el Spectrum en grande y el emisor a la izquierda: la cola del escritorio llega al Classic y después <code>.brzx -send</code> devuelve el árbol de carpetas.</sub></p>
 
-**En el ordenador**
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/readme/classic-receive.webp" alt="ZX Spectrum Classic recibiendo una cola de 13 ficheros en carpetas" width="100%"><br>
+      <sub><b>Classic</b> recibiendo 13 ficheros en 7 carpetas (nombres 8.3)</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/readme/next-receive.webp" alt="Spectrum Next recibiendo una cola con nombres largos y un gráfico de velocidad" width="100%"><br>
+      <sub><b>Next</b> recibiendo con nombres largos y el gráfico de velocidad en vivo</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/readme/next-send.webp" alt="Spectrum Next enviando ocho ficheros TAP al ordenador" width="100%"><br>
+      <sub><b>Next → ordenador</b>: <code>.brzxn -send</code> con una máscara <code>*.TAP</code></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/readme/desktop-receive.png" alt="Cliente de escritorio Qt tras recibir ficheros del Spectrum" width="100%"><br>
+      <sub><b>Escritorio</b> en modo <i>Receive from Spectrum</i></sub>
+    </td>
+  </tr>
+</table>
 
-- El paquete de escritorio de tu sistema o Python 3.10+ para ejecutarlo
-  desde el código fuente. Consulta la [guía del cliente](client/READMEsp.md)
-  para ver la instalación, los requisitos de cada plataforma y el uso
-  desde la línea de comandos.
+<a id="2-what-you-need"></a>
 
-<a id="3-instalacion"></a>
-## 3. Instalación
+## Qué necesitas
 
-Cada versión publica paquetes de servidor Spectrum distintos para
-Classic y Next. No mezcles sus ficheros. Los paquetes de escritorio
-figuran en la [guía del cliente](client/READMEsp.md).
+| | Requisito |
+|---|---|
+| **Classic** | ZX Spectrum con divMMC o ZX-Uno y un módulo Wi-Fi ESP |
+| **Next** | Spectrum Next; NextZXOS 2.07+ para las acciones del navegador |
+| **Ordenador** | Paquete de escritorio para Windows, macOS o Linux, o Python 3.10+ para ejecutarlo desde el código fuente |
+| **Red** | Ordenador y Spectrum en la misma red de confianza; puerto TCP `6144` por defecto |
+
+Los detalles de instalación de cada plataforma de escritorio están en la
+[guía del cliente de escritorio](client/READMEsp.md).
+
+<a id="3-install"></a>
+<a id="quick-start"></a>
+
+## Inicio rápido
+
+**1 · Descarga** los paquetes para tus máquinas desde la
+[última versión](https://github.com/IgnacioMonge/BridgeZX/releases/latest).
+Los servidores Classic y Next son paquetes distintos; no mezcles sus ficheros.
 
 | Qué | Para | Fichero |
 |---|---|---|
 | Servidor Classic | ZX con divMMC / ZX-Uno | `BridgeZX-<version>-ZX.zip` |
 | Servidor Next | Spectrum Next | `BridgeZX-<version>-Next.zip` |
+| Cliente de escritorio | Windows, macOS, Linux | consulta la [guía del cliente](client/READMEsp.md) |
 
-### Spectrum
+**2 · Instala en el Spectrum.**
 
-Classic — copia a `/BIN` los dos ficheros del paquete `-ZX.zip`:
+<details open>
+<summary><b>Classic</b> — copia los dos ficheros a <code>/BIN</code></summary>
 
 ```text
 /BIN/BRZX
 /BIN/BRZX.BIN
 ```
 
-Después:
+Inicia el receptor desde BASIC:
 
 ```basic
 .brzx
 ```
 
-Next — extrae en la raíz de la SD la carpeta `DOT` del paquete `-Next.zip`,
-o copia los dos ficheros a `/DOT`:
+</details>
+
+<details open>
+<summary><b>Spectrum Next</b> — extrae el ZIP en la raíz de la SD</summary>
 
 ```text
 /DOT/BRZXN
 /DOT/BRZXN.BIN
+/BRZXMENU.DOT
 ```
 
-Después:
+En NextZXOS 2.07 o posterior, abre `BRZXMENU.DOT` una vez desde el navegador
+para añadir las acciones de envío. Inicia el receptor con:
 
 ```basic
 .brzxn
 ```
 
-Al migrar una instalación Next existente, elimina los antiguos
-`/BIN/BRZXN`, `/BIN/BRZXN.BIN`, `/BIN/BRZXN.BAK` y `/BIN/BRZXN.NEW`
-después de instalar el par en `/DOT`. Este traslado requiere una única copia
-manual en la SD; las actualizaciones posteriores vuelven a sustituir solo
-`BRZXN.BIN` automáticamente.
+</details>
 
-La primera instalación, el paso de la 1.0 a la 1.1, el traslado de Next a la
-1.2.0 y cualquier versión cuyas notas indiquen que ha cambiado el cargador
-requieren los dos ficheros. Las demás actualizaciones del servidor normalmente
-solo sustituyen el `.BIN`.
+**3 · Transfiere.**
 
-| ZX clásico | Spectrum Next |
-|---|---|
-| ![Servidor Classic esperando ficheros](assets/screenshots/release-1.1.2/classic/server-ready-sd-banner.png) | ![Servidor Next esperando ficheros](assets/screenshots/release-1.1.2/next/server-ready-sd-banner.png) |
+- **Ordenador → Spectrum:** en el cliente de escritorio, elige
+  **Send to Spectrum**, escribe la IP que muestra la pantalla del Spectrum,
+  añade ficheros o carpetas y pulsa **Send queue**.
+- **Spectrum → ordenador:** elige **Receive from Spectrum** y pulsa
+  **Enable reception**; después, en el Spectrum, ejecuta
+  `.brzx -send 192.168.1.10 "GAME.TAP"` (Classic) o
+  `.brzxn -send 192.168.1.10 "GAME.TAP"` (Next), con la dirección de tu
+  ordenador. En el Next también puedes elegir **seNd to PC** en el navegador.
 
-*Pantalla en espera. La cabecera muestra la IP y el puerto que escribirás en el
-ordenador. La banda de información identifica Classic o Next, su versión de
-DOS, y la capacidad y el uso actual de la SD.*
-
-<a id="4-usar-el-cliente-de-escritorio"></a>
-## 4. Usar el cliente de escritorio
-
-La instalación, el uso de la aplicación, la gestión de la cola, las
-actualizaciones y los ejemplos de la línea de comandos se explican en
-la [guía del cliente BridgeZX](client/READMEsp.md). La aplicación
-muestra antes del envío la ruta Spectrum adaptada exacta e informa por
-separado del resultado de cada fichero.
+La primera vez que activas la recepción, el cortafuegos de Windows Defender o
+el de macOS puede preguntar si BridgeZX puede aceptar conexiones entrantes.
+Permítelo en tu red privada; si no, el Spectrum indicará que no puede conectar.
 
 <p align="center">
-  <img src="assets/screenshots/release-1.1.2/desktop/windows-next-transfer-in-progress.png" alt="Cliente de escritorio Qt de BridgeZX transfiriendo ficheros a un Spectrum Next" width="840">
+  <img src="assets/readme/next-ready.png" alt="Pantalla de espera del Spectrum Next con la IP, el puerto, el destino y el uso de la SD" width="55%">
 </p>
+<p align="center"><sub>La pantalla de espera muestra la IP y el puerto que debes escribir en el ordenador, la carpeta de destino y el uso de la tarjeta SD.</sub></p>
 
-<p align="center"><em>El cliente de escritorio Qt durante una transferencia a Spectrum Next.</em></p>
+<a id="1-if-you-already-use-11x"></a>
+<a id="1-updating-to-121"></a>
 
-<a id="5-nombres-y-carpetas"></a>
-## 5. Nombres y carpetas
+## Actualizar a 1.3
 
-Las carpetas se crean en la tarjeta SD tal como aparecen en la cola.
-Classic acorta cada componente de la ruta a 8.3. Next conserva el
-nombre ASCII largo después de adaptar los caracteres no compatibles.
+Instala el cliente de escritorio 1.3.0 y sustituye **los dos ficheros del
+Spectrum** (el cargador y el binario) en cada máquina, también al actualizar
+desde 1.2.x:
+
+- **Classic:** `/BIN/BRZX` y `/BIN/BRZX.BIN` del paquete Classic.
+- **Spectrum Next:** `/DOT/BRZXN` y `/DOT/BRZXN.BIN` del paquete Next.
+  Si tienes una instalación antigua en `/BIN`, elimina allí `BRZXN`,
+  `BRZXN.BIN`, `BRZXN.BAK` y `BRZXN.NEW` después de instalar el par en `/DOT`.
+
+**Check Updates** en Qt instala por la red una pareja publicada; la CLI hace lo
+mismo con `bridgezx update --target classic IP` o
+`bridgezx update --target next IP` cuando la compilación correspondiente está
+en el ordenador. Para una primera instalación, o cuando un receptor Classic
+antiguo rechaza el binario más grande, copia la pareja a la tarjeta SD. El
+selector de máscaras de Next necesita el cargador de la misma compilación
+aunque el BIN ya esté al día.
+
+## Usar BridgeZX
+
+<a id="4-use-the-desktop-client"></a>
+
+### El cliente de escritorio
+
+La instalación, la cola, las actualizaciones y la línea de comandos se
+documentan en la [guía del cliente de escritorio](client/READMEsp.md). En los
+envíos del ordenador al Spectrum, la columna **On Spectrum** muestra la ruta
+adaptada exacta de cada fichero antes de enviar nada, y cada fila indica su
+propio resultado. Para recibir, selecciona **Receive from Spectrum** y
+**Enable reception** antes de enviar desde el Spectrum; la misma ventana lista
+los ficheros recibidos y los resultados.
+
+<a id="5-names-and-folders"></a>
+
+### Nombres y carpetas
+
+Las carpetas se crean en la tarjeta SD tal como aparecen en la cola, y las
+carpetas enviadas desde el Spectrum conservan sus subcarpetas en el ordenador.
+
+- **Next** conserva la grafía ASCII larga después de adaptar los caracteres no
+  compatibles, incluso en árboles profundos con nombres largos.
+- **Classic** acorta cada componente de la ruta a un alias 8.3 determinista,
+  salvo que detecte esxDOS 0.9.0 o posterior; entonces se comporta como Next.
+  Un nombre de más de 65 caracteres sigue recibiendo su alias 8.3, y una cola
+  con alguna ruta de más de 126 caracteres se envía entera con alias 8.3.
 
 Por ejemplo, `Rainbow Islands.tap` pasa a `RAINBOW_.TAP` en Classic y se
-mantiene como `Rainbow Islands.tap` en Next. Los títulos de carpeta siguen la
-misma regla. Next conserva árboles profundos con nombres largos; Classic
-muestra nombres acortados deterministas y pliega la puntuación en sus alias
-8.3.
+mantiene como `Rainbow Islands.tap` en Next. Si esxDOS rechaza un nombre, el
+receptor muestra el error de ese fichero.
 
-<a id="6-enviar-muchos-ficheros"></a>
-## 6. Enviar muchos ficheros
+<a id="6-sending-many-files"></a>
 
-Un envío de más de 99 ficheros sigue siendo una sola operación en
-pantalla. El cliente parte el trabajo por detrás; el Spectrum mantiene
-un único contador y una única barra. Entre las dos mitades puede
-aparecer un momento **Preparing next batch of files...**. Es el
-empalme, no un segundo envío.
+### Enviar muchos ficheros
 
-| Classic recibiendo | Next recibiendo | Classic completado |
-|---|---|---|
-| ![Classic recibiendo una cola con varios lotes](assets/screenshots/release-1.1.2/classic/server-transfer-in-progress.png) | ![Next recibiendo una cola con varios lotes](assets/screenshots/release-1.1.2/next/server-transfer-in-progress.png) | ![Transferencia Classic completada](assets/screenshots/release-1.1.2/classic/server-transfer-completed.png) |
+Un envío del ordenador al Spectrum de más de 99 ficheros sigue siendo una sola
+operación en pantalla. El cliente divide el trabajo por detrás; el Spectrum
+mantiene un único contador, un único total y una única barra de progreso.
+Entre las partes puede aparecer un momento
+**Preparing next batch of files...**: es el empalme, no una segunda
+transferencia.
 
-*Ambos servidores mantienen un contador, total y ETA únicos durante todos los
-lotes de manifiestos. La vista final conserva el resumen combinado de ficheros,
-directorios, errores, tamaño, tiempo y velocidad media.*
+<a id="7-speed-and-remaining-time"></a>
 
-<a id="7-velocidad-y-tiempo-restante"></a>
-## 7. Velocidad y tiempo restante
+### Velocidad y tiempo restante
 
-`VEL` es la velocidad actual. `ETA` es el tiempo que queda para **todo
-lo que sigue en la cola**, no para el fichero que está bajo el cursor.
-La barra de abajo es el fichero actual.
+`VEL` es la velocidad actual. `ETA` es el tiempo que queda para **todo lo que
+sigue en la cola**, no solo para el fichero actual. En Classic, si las
+compilaciones del servidor y del escritorio coinciden, los ficheros adecuados
+se comprimen durante la transferencia; el fichero de la SD no cambia, y los
+que no se comprimen lo suficiente viajan tal cual. Las cifras dependen del
+UART, del firmware del ESP, del Wi-Fi y de la tarjeta SD: son una lectura en
+vivo, no una promesa.
 
-Los números que ves dependen del UART, del firmware del ESP, del Wi-Fi
-y de la tarjeta SD. Son una lectura en vivo, no una promesa.
+<a id="8-when-a-file-fails"></a>
 
-<a id="8-si-un-fichero-falla"></a>
-## 8. Si un fichero falla
+### Si un fichero falla
 
-Cada fichero se comprueba después de escribirlo. Uno defectuoso se
-marca `FAIL` y se borra de la tarjeta SD. El resto de la cola sigue. El
-resumen final incluye el recuento de errores.
+Cada fichero se comprueba después de escribirlo. Un fichero defectuoso se marca
+`FAIL` y se borra de la tarjeta SD, el resto de la cola continúa y el resumen
+final cuenta los errores. Si cancelas desde el ordenador o se cae la red, el
+cliente lo indica; nunca presenta un envío a medias como un éxito.
 
-Si cancelas desde el ordenador, o se cae la red, el cliente lo dice. No
-trata un envío a medias como un éxito.
+- **Next:** BREAK cancela una transferencia activa. BREAK en espera vuelve al
+  menú de NextZXOS y deja el ESP a 115200 baudios, para que otros comandos dot
+  Wi-Fi funcionen de inmediato.
+- **Classic:** BREAK en espera detiene el servidor del ESP y vuelve a BASIC con
+  tu programa intacto. Si un programa grande o un `CLEAR` bajo llegan a la RAM
+  32128–65280, BREAK se ignora ahí; en ese caso, reinicia el Spectrum.
 
-En Next, BREAK cancela una transferencia activa. Si pulsas BREAK mientras el
-servidor espera, vuelve a NextZXOS, restaura el aspecto del prompt desde el que
-se inició y deja el enlace ESP a 115200 baudios para poder usar inmediatamente
-otros comandos dot Wi-Fi.
+<a id="10-port-and-destination-folder"></a>
+<a id="spectrum-commands"></a>
 
-<a id="9-actualizaciones"></a>
-## 9. Actualizaciones
-
-El cliente de escritorio puede actualizarse a sí mismo, actualizar el
-servidor Spectrum conectado o actualizar ambos. Consulta
-[Actualizaciones en la guía del cliente](client/READMEsp.md#3-actualizaciones)
-para ver la interfaz y el comportamiento de recuperación.
-
-Una actualización del servidor desde la aplicación solo sustituye el `.BIN`.
-El Spectrum guarda aparte el fichero nuevo, lo arranca y conserva una copia de
-seguridad por si no llega a iniciarse. Hace falta copiar los dos ficheros a mano
-durante la instalación inicial, al pasar de la 1.0 a la 1.1, al trasladar Next
-a la 1.2.0 y cuando las notas de la versión indiquen que ha cambiado el
-cargador.
-
-BRXQ v3 comprueba el destino de la actualización y la integridad del
-contenido, pero no autentica al remitente. Ejecuta el servidor del Spectrum
-solo en una LAN de confianza. Una autenticación real exige una futura revisión
-del protocolo y un aprovisionamiento seguro de claves; un token estático
-compartido no crearía una frontera de seguridad útil.
-
-<a id="10-puerto-y-carpeta-de-destino"></a>
-## 10. Puerto y carpeta de destino
-
-Los dos comandos del Spectrum aceptan un puerto y una carpeta
-opcionales:
+## Comandos del Spectrum
 
 ```text
-.brzx  [puerto] [directorio]
-.brzxn [-fast|-safe] [puerto] [directorio]
+.brzx  [-unsafe] [port] [directory]
+.brzxn [-fast|-safe] [-unsafe] [port] [directory]
+.brzx  -send [HOST [PORT]] "PATH|MASK"
+.brzxn -send [HOST [PORT]] "PATH|MASK"
+.brzx  -send -to HOST [PORT]
+.brzxn -send -to HOST [PORT]
+.brzxn -select "DIRECTORY"
+.brzxn -send HOST
 ```
 
 ```basic
 .brzx
-.brzx 7000
-.brzx /GAMES
 .brzx 7000 /GAMES
-.brzxn 6144 /DOWNLOADS
+.brzx -unsafe /SYS
 .brzxn -safe 6144 /DOWNLOADS
+.brzx -send 192.168.1.10 "GAME.TAP"
+.brzxn -send "**/*.tap"
 ```
 
-- Puerto por defecto: `6144`. Un número que no sea un puerto válido se
-  ignora y se conserva el valor por defecto.
-- En Next, el modo automático usa 2 Mbaudios si el enlace UART/ESP lo verifica
-  y, si no, vuelve a la velocidad segura. `SAFE MODE` aparece sobre la línea de
-  estado inicial sólo una vez cuando esa velocidad está activa; `-fast` y
-  `-safe` fuerzan cada modo.
-- La carpeta es una sola palabra, sin espacios, en la unidad actual.
-  Las rutas con letra de unidad y dos puntos se rechazan.
-- Una carpeta que ya existe, absoluta o relativa, se usa tal cual.
-- Si no existe, BridgeZX crea solo ese último nombre. El padre tiene
-  que estar ya.
-- Sin carpeta, los ficheros van al directorio actual.
-- Las carpetas de sistema, las temporales y el fichero vivo del
-  servidor (`/BIN/BRZX.BIN` o `/DOT/BRZXN.BIN`) no se pueden usar como
-  destino normal.
+### Enviar desde el Spectrum
 
-Configura el mismo puerto en el cliente. La sintaxis de la línea de
-comandos figura en la
-[guía del cliente](client/READMEsp.md#4-linea-de-comandos).
+| Origen tras `-send` | Ficheros copiados al ordenador |
+| --- | --- |
+| `"."` | Contenido del directorio actual y de sus subdirectorios |
+| `"*"` | Ficheros del directorio actual, incluidos los nombres sin extensión |
+| `"*.tap"` | Ficheros TAP del directorio actual |
+| `"**/*.tap"` | Ficheros TAP de aquí y de los subdirectorios, con rutas relativas |
+| `"GAMES/disk?.trd"` | Ficheros coincidentes directamente en GAMES, bajo GAMES en el PC |
+| `"GAMES/**/README"` | Ficheros llamados README en cualquier lugar bajo GAMES |
 
-El cliente también proporciona `--destination` para colocar un envío
-completo bajo una ruta relativa. Las reglas y los ejemplos están en la
-[guía de la línea de comandos](client/READMEsp.md#4-linea-de-comandos).
+<details>
+<summary><b>Todas las reglas de <code>-send</code></b></summary>
 
-<a id="11-linea-de-comandos"></a>
-## 11. Línea de comandos
+- El puerto por defecto es 6144. En una transferencia, un puerto explícito
+  (1–65535) va entre HOST y el origen. En `-send pc 1942`, el último token es
+  el nombre del fichero. En `-send -to pc 1942`, es el puerto que se guarda.
+- `-send -to HOST [PORT]` guarda la dirección del ordenador que escucha sin
+  hacer ninguna transferencia. Classic usa `/BIN/BRZX.CFG` y Next usa
+  `/DOT/BRZXN.CFG`. Next también acepta `.brzxn -send HOST`, que solo guarda.
+  Un destino explícito en un envío también actualiza el CFG en Next, y en
+  Classic tras un envío correcto.
+- Con un destino guardado, pon entre comillas un nombre simple como
+  `"GAME.TAP"` o `"GAMES"`. Un `.` o `..` solos, una ruta con barra o un patrón
+  con comodines pueden ir sin comillas. Usa comillas con espacios y con rutas
+  que incluyan la unidad.
+- Las letras ASCII coinciden sin distinguir mayúsculas de minúsculas, `*`
+  coincide con cero o más caracteres y `?` con un carácter dentro de un nombre
+  de fichero. Los patrones se aplican al último componente; un único `**/`
+  justo delante de él incluye los subdirectorios.
+- Un directorio con nombre, como `"GAMES"`, copia todo el árbol bajo `GAMES/`.
+  Usa un solo origen por comando. Una selección vacía muestra `No files to send`
+  y termina antes de conectar.
+- En Classic, `-send` se ejecuta desde `BRZX.BIN` y vuelve a BASIC al pulsar
+  una tecla, con el programa, las variables y los UDG intactos. Toma prestada
+  la memoria 32128–65280; si un programa, `CLEAR` o la pila la usan, muestra
+  `-send needs RAM 32128-65280 free` y no cambia nada. Con un `BRZX.BIN`
+  antiguo muestra `Update BRZX.BIN for -send`.
 
-La CLI de Python comparte el motor de transferencia de la aplicación
-de escritorio. Consulta la
-[guía de la línea de comandos](client/READMEsp.md#4-linea-de-comandos)
-para ver la instalación, los comandos y las reglas de las rutas de
-destino.
+</details>
 
-<a id="12-limites"></a>
-## 12. Límites
+### Recibir en el Spectrum
 
-- Como máximo 999 ficheros en un envío.
-- Como máximo 2 MiB por fichero.
-- Un fichero fallido no detiene los siguientes. El resultado final
-  lista todos los fallos.
-- El cliente distingue entre un tiempo de espera agotado, una conexión
-  cerrada, un error de socket, una cancelación y un envío cuyo resultado
-  no se pudo confirmar después de transmitir todos los bytes.
+<details>
+<summary><b>Puerto, carpeta de destino y modos</b></summary>
 
-<a id="13-como-funciona"></a>
-## 13. Cómo funciona
+- La carpeta de destino es una sola palabra en la unidad actual. Las rutas con
+  letra de unidad y dos puntos se rechazan. Para encadenar una sentencia BASIC
+  tras una carpeta de una sola letra, deja un espacio antes de los dos puntos
+  (`D :PRINT 1`).
+- Una carpeta existente, absoluta o relativa, se usa tal cual. Una carpeta que
+  no existe se crea (solo el último nombre; la carpeta padre debe existir). Sin
+  carpeta, los ficheros van al directorio actual.
+- Si BridgeZX no puede seleccionar o leer el destino, muestra `DIR ERR` y se
+  detiene antes de recibir. Para salir, reinicia el Classic o pulsa una tecla
+  en el Next.
+- `-unsafe` permite transferencias a `/SYS` y `/TMP` durante esta sesión; la
+  imagen estándar protege ambas carpetas. El fichero del servidor en uso
+  (`/BIN/BRZX.BIN` o `/DOT/BRZXN.BIN`) siempre pasa por el actualizador.
+- En Next, el modo automático por defecto usa 2 Mbaudios cuando el enlace
+  UART/ESP lo verifica y, si no, vuelve a la velocidad segura (aparece
+  `SAFE MODE` en pantalla). `-fast` y `-safe` fuerzan uno u otro modo.
 
-Este apartado es para quien quiera cambiar BridgeZX o entender el
-protocolo. No hace falta para enviar ficheros.
+</details>
+
+La opción `--destination` del cliente coloca un envío completo bajo una ruta
+relativa; consulta la [guía de la línea de comandos](client/READMEsp.md#4-linea-de-comandos).
+
+<a id="9-updates"></a>
+
+## Actualizaciones y seguridad
+
+El cliente de escritorio puede actualizarse a sí mismo, actualizar el servidor
+Spectrum conectado o ambos ([detalles](client/READMEsp.md#3-actualizaciones)).
+Qt actualiza o reinstala el cargador y el `.BIN` desde el ZIP de la máquina
+conectada; con manifiestos antiguos, la actualización es solo del binario. El
+Spectrum conserva el `.BIN` anterior como `.BAK`.
+
+> [!IMPORTANT]
+> BRXQ v3 comprueba el destino de la actualización y la integridad del binario,
+> pero no autentica al remitente. Ejecuta el servidor del Spectrum solo en una
+> LAN de confianza.
+
+<a id="12-limits"></a>
+
+## Límites
+
+- Como máximo 999 ficheros por envío y 2 MiB por fichero.
+- Un fichero fallido no detiene los siguientes; el resultado final lista todos
+  los fallos.
+- El cliente distingue entre un tiempo de espera agotado, una conexión cerrada,
+  un error de socket, una cancelación y un envío cuyo resultado quedó sin
+  confirmar cuando ya se habían transmitido todos los bytes.
+
+<a id="11-command-line"></a>
+<a id="13-how-it-works"></a>
+
+## Cómo funciona
+
+```mermaid
+flowchart LR
+  subgraph PC["Ordenador"]
+    direction TB
+    GUI["Aplicación de escritorio Qt"]
+    CLI["CLI bridgezx"]
+    ENG["Motor de transferencia compartido"]
+    GUI --> ENG
+    CLI --> ENG
+  end
+  ENG <-->|"TCP · puerto 6144"| ESP["Módulo Wi-Fi ESP<br/>(firmware AT de serie)"]
+  ESP <-->|"UART"| ZX["Servidor Spectrum<br/>BRZX · BRZXN"]
+  ZX <--> SD[("Tarjeta SD<br/>esxDOS · NextZXOS")]
+```
+
+- **Cliente de escritorio** — la ventana Qt y la línea de comandos de Python
+  llaman al mismo motor (`client/bridgezx/transfer.py`); la ventana es solo un
+  adaptador.
+- **Servidor Spectrum** — un cargador (`BRZX` / `BRZXN`) que carga un binario
+  en `#8000` (`BRZX.BIN` / `BRZXN.BIN`). El binario también contiene el emisor
+  de `-send`. Classic y Next son compilaciones distintas, cada una con su
+  propio controlador UART, sus reglas de nombres y su firma.
+- **Módulo ESP** — un puente de TCP a UART que usa el firmware AT que ya
+  tenga. En él no se ejecuta nada de BridgeZX.
+- **esxDOS / NextZXOS** — carga el servidor y escribe en la tarjeta SD.
+
+No hay cuenta ni nube, y no queda nada en ejecución en el ordenador cuando
+cierras la ventana.
+
+<details>
+<summary><b>Una transferencia, paso a paso</b></summary>
+
+1. El cliente monta la cola, comprueba tamaños y nombres, y calcula la ruta
+   Spectrum de cada entrada.
+2. Abre una conexión TCP al puerto `6144` (o al que hayas elegido) y envía un
+   manifiesto de hasta 99 ficheros.
+3. El Spectrum crea las carpetas, acepta cada fichero, lo escribe, comprueba un
+   CRC-16/CCITT y responde `OK` o `ER`.
+4. Si quedan más ficheros, el cliente envía el manifiesto siguiente en una
+   conexión nueva. El Spectrum trata todos los manifiestos como una sola
+   operación: la numeración, los totales y el resumen final no se reinician.
+5. Una cancelación desde el cliente queda asociada a su operación: el Spectrum
+   detiene esa misma operación, no lo que haya en ese momento en el socket.
+
+Para una actualización emparejada, el cliente envía el cargador como un fichero
+ordinario `BRZX.LDR` o `BRZXN.LDR` y después el binario. El Spectrum valida el
+fichero `.NEW`, conserva el `.BIN` antiguo como `.BAK`, instala el nuevo,
+confirma y se reinicia; el cliente consulta al servidor reiniciado para
+confirmar su versión.
+
+El formato de trama deriva de [LAIN](https://github.com/nihirash/Lain), de Alex
+Nihirash. La cola, los nombres, las actualizaciones y la separación
+Classic/Next son de BridgeZX.
+
+</details>
+
+<a id="14-build-from-source"></a>
+
+## Compilar desde el código fuente
 
 El desarrollo se realiza en
-[`BridgeZXadv`](https://github.com/IgnacioMonge/BridgeZXadv).
-Los paquetes públicos se publican desde
-[`BridgeZX`](https://github.com/IgnacioMonge/BridgeZX).
+[`BridgeZXadv`](https://github.com/IgnacioMonge/BridgeZXadv); los paquetes
+públicos se publican desde [`BridgeZX`](https://github.com/IgnacioMonge/BridgeZX).
+El servidor necesita GNU Make y `sjasmplus`:
 
-### Piezas
+```bash
+git submodule update --init vendor/UartZX
+make -C server brzx next-poc senders
+python3 -m pip install z80==1.2.0
+python3 -m unittest discover -s server/tests -v
+```
 
-- **Cliente de escritorio** — una aplicación Qt en Windows, macOS y
-  Linux, más una línea de comandos en Python. Las dos llaman al mismo
-  motor (`client/bridgezx/transfer.py`). La ventana es un adaptador;
-  no implementa un segundo protocolo.
-- **Servidor Spectrum** — un cargador (`BRZX` / `BRZXN`) que carga el
-  binario del servidor en `#8000` (`BRZX.BIN` / `BRZXN.BIN`). Classic y
-  Next son compilaciones distintas: otro controlador UART, otras
-  reglas de nombres, otra firma.
-- **Módulo ESP** — un puente TCP a UART. BridgeZX no se ejecuta en el ESP.
-  Habla con el Spectrum a través del firmware AT que ese módulo ya
-  tenga.
-- **esxDOS / NextZXOS** — carga el servidor y escribe la tarjeta SD.
-
-No hay cuenta, no hay nube y no hay ningún proceso que tenga que
-seguir en el ordenador cuando cierras la ventana.
-
-### Una transferencia
-
-1. El cliente monta la cola completa, comprueba tamaños y nombres, y
-   calcula la ruta Spectrum de cada entrada.
-2. Abre una conexión TCP al puerto `6144` (o al que hayas elegido) y
-   envía un manifiesto de hasta 99 ficheros.
-3. El Spectrum crea carpetas, acepta cada fichero, lo escribe,
-   comprueba un CRC-16/CCITT y responde `OK` o `ER`.
-4. Si quedan más de 99 ficheros, el cliente envía el manifiesto
-   siguiente en una conexión nueva. El Spectrum trata esos
-   manifiestos como una sola operación: la numeración, los totales y
-   el resumen final no se reinician.
-5. La cancelación queda asociada a la operación: el Spectrum detiene
-   ese envío, no «lo que haya en el socket».
-
-El cliente 1.2.0 y el servidor Next acuerdan automáticamente el modo de
-transferencia normal o compatible con firmware ESP antiguo. Un cliente anterior
-rechaza el modo de compatibilidad en vez de intentar una transferencia insegura.
-Los mecanismos antiguos de la 1.0 tampoco existen ya, por lo que los clientes
-actuales y los servidores 1.0 se rechazan de forma limpia.
-
-El formato de trama deriva de [LAIN](https://github.com/nihirash/Lain),
-de Alex Nihirash. La cola, los nombres, las actualizaciones y la
-separación Classic / Next son de BridgeZX.
-
-### Nombres
-
-Classic escribe un alias 8.3 determinista para cada fichero y cada
-carpeta. Next escribe el nombre ASCII aceptado. El cliente decide esos
-nombres antes de abrir el socket; por eso la columna **On Spectrum**
-se puede mostrar de antemano.
-
-### Actualización del servidor
-
-Una actualización remota es un envío de un solo fichero: el binario del
-servidor. El Spectrum lo guarda como `.NEW`, lo arranca en caliente y
-solo lo confirma tras el primer sondeo de disponibilidad. Conserva una
-copia `.BAK` por si necesita restaurar la versión anterior. El cargador
-no se sustituye por este procedimiento.
-
-### Árbol de este repositorio
+Las pruebas combinan comprobaciones del código fuente con la ejecución de los
+binarios compilados; si faltan los binarios, esas pruebas se omiten, y si están
+desactualizados fallan con `Stale server binaries`. No emulan la temporización
+del hardware, las interrupciones ni las tarjetas SD: las pruebas automáticas no
+sustituyen una pasada en un Spectrum real. El desarrollo, las pruebas y el
+empaquetado nativo del cliente están en la
+[guía del cliente](client/READMEsp.md).
 
 | Ruta | Qué es |
 |---|---|
 | `client/bridgezx/` | Motor de transferencia, protocolo, nombres, CRC, actualizaciones |
 | `client/bridgezx/gui/` | Ventana Qt |
 | `server/` | Cargador y binario Z80 (Classic por defecto) |
-| `server/build/next/` | Binario Next que produce `make -C server next-poc` |
+| `server/build/next/` | Compilación Next que genera `make -C server next-poc` |
 | `client/tests/`, `server/tests/` | Pruebas unitarias y guardas de código |
 
-Las pruebas automáticas no sustituyen una pasada en hardware Spectrum
-real.
+<a id="15-credits"></a>
 
-<a id="14-compilar-desde-las-fuentes"></a>
-## 14. Compilar desde las fuentes
-
-Servidor, GNU Make y `sjasmplus`:
-
-```bash
-make -C server
-make -C server next-poc
-```
-
-El desarrollo, las pruebas y el empaquetado nativo del cliente se
-explican en la [guía del cliente](client/READMEsp.md).
-
-GitHub Actions genera los cuatro ficheros Spectrum y los cuatro
-paquetes de escritorio. Una etiqueta de versión los publica usando
-[`RELEASE_NOTES.md`](RELEASE_NOTES.md).
-
-<a id="15-creditos"></a>
-## 15. Créditos
+## Créditos
 
 BridgeZX usa el protocolo de transferencia LAIN de
-[Alex Nihirash](https://github.com/nihirash/Lain).
+[Alex Nihirash](https://github.com/nihirash/Lain). La fuente de 64 columnas de
+la compilación Next procede de Bow Commander, de Shrek / MB Maniax.
 
-Copyright © 2025–2026 M. Ignacio Monge García. [Licencia MIT](LICENSE).
+<p align="center">
+  <img src="assets/readme/divider.svg" alt="" width="114"><br><br>
+  Copyright © 2025–2026 M. Ignacio Monge García · <a href="LICENSE">Licencia MIT</a><br>
+  <a href="#top">Volver arriba ↑</a>
+</p>
