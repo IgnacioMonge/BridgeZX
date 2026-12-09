@@ -604,7 +604,7 @@ class TestGuiShutdown(unittest.TestCase):
     def test_safe_folder_dialog_double_click_navigates_without_accepting(self) -> None:
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as td:
-            start = Path(td)
+            start = Path(td).resolve()  # Qt reports long, resolved paths
             child = start / "Dropbox"
             child.mkdir()
             dialog = gui.SafeDirectoryDialog(None, start)

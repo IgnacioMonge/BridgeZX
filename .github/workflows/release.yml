@@ -67,7 +67,7 @@ jobs:
         shell: bash
         run: |
           make -C server brzx next-poc senders
-          python -m pip install z80==1.2.0
+          python -m pip install z80==1.2.0 pillow==12.3.0
           python -m unittest discover -s server/tests -v
 
       - name: Package server files

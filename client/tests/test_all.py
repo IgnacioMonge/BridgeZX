@@ -425,7 +425,7 @@ class TestHierarchicalPaths(unittest.TestCase):
 
     def test_gui_planning_reports_unreadable_directories_and_cli_rejects_them(self):
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td) / "games"
+            root = Path(td).resolve() / "games"  # planning compares resolved paths
             blocked = root / "blocked"
             blocked.mkdir(parents=True)
             keep = root / "game.tap"

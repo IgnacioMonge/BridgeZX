@@ -686,7 +686,7 @@ class TestClientUpdateActivation(unittest.TestCase):
 
     def test_failed_windows_rollback_keeps_backup_and_reports_recovery_guidance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            stage, source, target = self._layout(Path(tmp))
+            stage, source, target = self._layout(Path(tmp).resolve())  # update resolves paths
             instruction = self._instruction(stage, source, target)
             backup = target.with_name("BridgeZX.previous-0123456789abcdef")
             nt_os = Mock(wraps=os)
