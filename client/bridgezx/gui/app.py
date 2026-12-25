@@ -457,10 +457,16 @@ def _fmt_bytes(n: int) -> str:
         return f"{locale.toString(n)} B"
     if n < 1024 * 1024:
         return f"{locale.toString(n / 1024, 'f', 1)} KB"
-    return f"{locale.toString(n / (1024 * 1024), 'f', 2)} MB"
+    if n < 1024 * 1024 * 1024:
+        return f"{locale.toString(n / (1024 * 1024), 'f', 2)} MB"
+    return f"{locale.toString(n / (1024 * 1024 * 1024), 'f', 2)} GB"
 
 
-def _fmt_speed(kbs: float) -> str:
+def _fmt_speed(kbs: float, rx_display: str | None = None) -> str:
+    if rx_display is not None:
+        return f"{rx_display} KB/s"
+    if kbs < 0:
+        return "-- KB/s"
     if 0.0 < kbs < 0.1:
         return "<0.1 KB/s"
     return f"{QLocale().toString(kbs, 'f', 1)} KB/s"
@@ -1522,6 +1528,7 @@ class MainWindow(QMainWindow):
         self._update_progress_active = False
         self._pending_update_action = ""
         self._pending_update_ip = ""
+        self._loader_receipt: str | None = None
         self._update_server_state = "none"
         self._close_after_update = False
         self._completed_update_cleanups: list[CompletedUpdateCleanup] = []
@@ -2010,16 +2017,23 @@ class MainWindow(QMainWindow):
                 self._server_target, tip
             )
             if self._legacy_flow:
-                tip += " · LEGACY"
+                tip += " · OLD ESP FIRMWARE"
         self.dot.setStyleSheet(
             f"color: {colors.get(level, TEXT_DIM)}; font-size: 14px; background: transparent;"
         )
-        self.conn_tip.setStyleSheet(
-            f"color: {TEXT if level in {'ready', 'connected'} else TEXT_DIM}; "
+        self.conn_tip.setStyleSheet(  # the selector keeps it off the tooltip
+            f"QLabel {{ color: {TEXT if level in {'ready', 'connected'} else TEXT_DIM}; "
             f"font-weight: {600 if level in {'ready', 'connected'} else 400}; "
-            "background: transparent;"
+            "background: transparent; }"
         )
         self.conn_tip.setText(tip)
+        self.conn_tip.setToolTip(
+            "This ESP firmware cannot hold received data until the Next asks for it. "
+            "BridgeZX sends a small block at a time and waits for each reply. "
+            "Nothing needs to be changed."
+            if tip.endswith("OLD ESP FIRMWARE")
+            else ""
+        )
 
     def _set_transfer_connection(self, phase: str) -> None:
         """Render only transport connectivity in the connection indicator."""
@@ -2478,7 +2492,7 @@ class MainWindow(QMainWindow):
             for reason in skipped:
                 if reason == "tooling":
                     tooling += 1
-                elif "empty or unavailable" in reason or " MB limit" in reason:
+                elif "empty or unavailable" in reason or "byte protocol limit" in reason:
                     local_limits.append(reason)
                 else:
                     other.append(reason)
@@ -2811,7 +2825,8 @@ class MainWindow(QMainWindow):
             self._set_receive_destination(directory)
             remember_receive_dir(directory)
             self.status.setText(
-                "Enable reception, then send from the Spectrum. Existing files are kept."
+                "Enable reception, then send from the Spectrum. "
+                "A file sent again replaces its copy in the destination."
             )
             self._update_send_enabled()
 
@@ -2949,6 +2964,12 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
         assert isinstance(snapshot, ProgressSnapshot)
+        if snapshot.phase == "listening":
+            if not self._receive_stopping and not self._receive_batch_active:
+                self._clear_progress_ui()
+                self._show_receive_ready()
+            self._update_queue_controls()
+            return
         if snapshot.phase == "queue":
             assert self._output_dir is not None
             if self._receive_last_ok:  # a new transfer replaces a completed list
@@ -3350,7 +3371,7 @@ class MainWindow(QMainWindow):
             self._send_locked = False
             self._set_conn("ready", "Ready")
             mode = (
-                " — legacy ESP firmware compatibility mode"
+                " — old ESP firmware: sending in small blocks"
                 if self._legacy_flow
                 else ""
             )
@@ -3558,7 +3579,7 @@ class MainWindow(QMainWindow):
             self.lbl_speed.setText("Checking")
             self.lbl_eta.setText("ETA --:--")
         else:
-            self.lbl_speed.setText(_fmt_speed(snap.speed_kbs))
+            self.lbl_speed.setText(_fmt_speed(snap.speed_kbs, snap.rx_display))
             self.lbl_eta.setText(f"ETA {_fmt_eta(snap.eta_s)}")
         visible_bytes = (
             snap.bytes_prepared if snap.phase == "planning" else snap.bytes_sent
@@ -3603,10 +3624,7 @@ class MainWindow(QMainWindow):
         self.lbl_bytes.setText(
             f"{_fmt_bytes(result.bytes_sent)} / {_fmt_bytes(result.bytes_sent)}"
         )
-        if result.elapsed_s > 0:
-            self.lbl_speed.setText(
-                _fmt_speed(result.bytes_sent / result.elapsed_s / 1024)
-            )
+        self.lbl_speed.setText(_fmt_speed(result.speed_kbs, result.rx_display))
         remember_ip(self._ip())
         self._load_history()
 
@@ -3628,10 +3646,7 @@ class MainWindow(QMainWindow):
         self.progress.setValue(100)
         self.lbl_eta.setText("ETA 00:00")
         # The final progress snapshot already shows the send-time byte totals.
-        if result.elapsed_s > 0:
-            self.lbl_speed.setText(
-                _fmt_speed(result.bytes_sent / result.elapsed_s / 1024)
-            )
+        self.lbl_speed.setText(_fmt_speed(result.speed_kbs, result.rx_display))
         self._update_send_enabled()
         remember_ip(self._ip())
         self._load_history()
@@ -3934,6 +3949,7 @@ class MainWindow(QMainWindow):
         self._update_client_manual = False
         self._update_force_server = False
         self._pending_update_action = ""
+        self._loader_receipt = None
         self._update_server_state = "none"
         self._set_updating(True)
         self._start_release_check()
@@ -3949,6 +3965,7 @@ class MainWindow(QMainWindow):
         self._update_client_manual = False
         self._update_force_server = False
         self._pending_update_action = ""
+        self._loader_receipt = None
         self._update_server_state = "none"
         self._set_updating(False)
 
@@ -4307,9 +4324,10 @@ class MainWindow(QMainWindow):
 
     def _expected_update_capabilities(self) -> frozenset[str]:
         release = self._update_release
-        if release is None:
-            return frozenset({WIRE_PROTOCOL})
-        return frozenset({release.protocol})
+        required = {release.protocol if release else WIRE_PROTOCOL}
+        if self._loader_receipt:
+            required.add(self._loader_receipt)
+        return frozenset(required)
 
     def _start_staged_server_verification(self) -> None:
         if (
@@ -4348,21 +4366,26 @@ class MainWindow(QMainWindow):
                 )
             except UpdateError:
                 version_matches = False
+        loader_matches = not self._loader_receipt or self._loader_receipt in result.capabilities
         if (
             result.status is ProbeStatus.READY
             and result.target == target
             and version_matches
+            and loader_matches
         ):
             self._update_server_state = "confirmed"
             self.status.setText("Server update confirmed; restarting the desktop client…")
             self._activate_staged_client()
             return
-        if result.target == target and result.version and not version_matches:
+        if result.target == target and result.version and not (version_matches and loader_matches):
             self._update_server_state = "failed"
+            reason = (
+                "The Spectrum did not confirm the loader installation."
+                if version_matches else "The Spectrum still reports its previous server version."
+            )
             message = (
-                "The Spectrum still reports its previous server version. The "
-                "verified client package was kept; check for updates again to "
-                "retry the server without downloading the client."
+                f"{reason} The verified client package was kept. Check for updates "
+                "again to retry the server without downloading the client."
             )
             self._retain_staged_update("retry-server", message)
             if not self._confirming_close:
@@ -4539,6 +4562,7 @@ class MainWindow(QMainWindow):
             if not closing_pending:
                 self._probe()
         elif result.outcome_unknown:
+            self._loader_receipt = result.loader_receipt
             self._update_server_state = "unknown"
             self._send_locked = True
             self._server_target = None

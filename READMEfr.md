@@ -4,12 +4,12 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/readme/hero-light.svg">
-    <img src="assets/readme/hero-light.svg" alt="BridgeZX 1.3 Round Trip : transferts de fichiers par Wi-Fi entre un ordinateur et un ZX Spectrum, dans les deux sens" width="100%">
+    <img src="assets/readme/hero-light.svg" alt="BridgeZX 1.4 Direct Link : transferts Wi-Fi entre ordinateur et ZX Spectrum et entre deux Spectrum" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  <a href="https://github.com/IgnacioMonge/BridgeZX/releases/latest"><img src="https://img.shields.io/badge/release-1.3.0%20%C2%B7%20Round%20Trip-00b4e6?style=flat-square&labelColor=1f2328" alt="Release 1.3.0, Round Trip"></a>
+  <a href="https://github.com/IgnacioMonge/BridgeZX/releases/latest"><img src="https://img.shields.io/badge/release-1.4.0%20%C2%B7%20Direct%20Link-00b4e6?style=flat-square&labelColor=1f2328" alt="Release 1.4.0, Direct Link"></a>
   <img src="https://img.shields.io/badge/desktop-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2fbf45?style=flat-square&labelColor=1f2328" alt="Desktop: Windows, macOS and Linux">
   <img src="https://img.shields.io/badge/Spectrum-Classic%20%C2%B7%20Next-e3242b?style=flat-square&labelColor=1f2328" alt="Spectrum: Classic and Next">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8b98ab?style=flat-square&labelColor=1f2328" alt="License: MIT"></a>
@@ -36,65 +36,91 @@
 <br>
 
 **BridgeZX** transfère des fichiers par Wi-Fi entre un ordinateur et la carte
-SD d'un ZX Spectrum : un Classic avec divMMC ou ZX-Uno et un module ESP, ou un
-Spectrum Next. Ni câbles ni échange de carte : placez des fichiers dans la file
-d'attente de l'ordinateur et ils apparaissent sur le Spectrum, ou choisissez
-des fichiers sur le Spectrum et ils arrivent sur l'ordinateur. Côté ordinateur,
-une application Qt pour Windows, macOS et Linux, ainsi qu'une ligne de commande
+SD d'un ZX Spectrum — ou directement entre deux Spectrum sans ordinateur —, sur
+un Classic (divMMC ou ZX-Uno et module ESP) ou un Spectrum Next. Ni câbles ni
+échange de carte : envoyez des files entre ordinateur et Spectrum ou directement
+d'un Spectrum à un autre depuis le BASIC ou le navigateur du Next. Côté
+ordinateur, une application Qt (Windows, macOS, Linux) et une ligne de commande
 Python ; côté Spectrum, une petite commande dot.
 
 <a id="new-in-120--blazing-star"></a>
 <a id="new-in-13--round-trip"></a>
+<a id="new-in-14--direct-link"></a>
 
-## Nouveautés de la version 1.3 — Round Trip
+## Nouveautés de 1.4 — Direct Link
 
-Le pont fonctionne désormais dans les deux sens. Le Spectrum peut renvoyer des
-fichiers et des dossiers entiers vers l'ordinateur, avec le même écran, les
-mêmes vérifications et la même fenêtre de bureau.
+**Direct Link** relie directement deux Spectrum par Wi-Fi sans PC
+intermédiaire. La version 1.4 relève aussi la limite à près de 4 Gio, ajoute le
+changement entre deux cartes SD, étend le graphique de vitesse en direct aux
+deux sens sur Classic, accélère la réception et le démarrage sur Next et
+rassemble toutes les améliorations accumulées depuis la 1.3.0.
 
 <p align="center">
-  <img src="assets/readme/round-trip.webp" alt="Le client de bureau Qt envoie une file à un Spectrum Next, puis le Next renvoie des fichiers avec .brzxn -send" width="100%">
+  <img src="assets/readme/p2p.webp" alt="Transfert direct Direct Link d'un Spectrum Next (.brzxn -send) vers un ZX Spectrum Classic (.brzx) affichant [NX]" width="100%">
 </p>
-<p align="center"><sub>Capture réelle, dans les deux sens, avec le Spectrum en grand et l'expéditeur à gauche : le client de bureau envoie vers un Spectrum Next (émulé), puis le Next renvoie des fichiers avec <code>.brzxn -send</code>.</sub></p>
+<p align="center"><sub>Capture réelle de Direct Link (émulateur ZEsarUX) : un Spectrum Next envoie <code>GAMES/*.TAP</code> via <code>.brzxn -send</code> directement vers un Classic, sans ordinateur.</sub></p>
 
-- **Envoi depuis le Spectrum.** `.brzx -send` sur Classic et `.brzxn -send`
-  sur Next ouvrent l'écran BridgeZX avec le tableau des fichiers et les barres
-  de progression. Les deux mémorisent le dernier ordinateur : les envois
-  suivants n'ont besoin que du fichier ou du dossier.
-- **Intégration au navigateur du Next.** Sous NextZXOS 2.07+, ouvrez une fois
-  `BRZXMENU.DOT` : le navigateur de fichiers gagne **seNd to PC** pour les
-  fichiers et les dossiers, et **Filter...** pour les dossiers (masque de nom,
-  avec ou sans sous-dossiers). Le premier envoi demande l'ordinateur et le port
-  (6144 par défaut).
-- **Dossiers entiers.** Jusqu'à 999 fichiers par envoi, sous-dossiers compris ;
-  l'ordinateur recrée l'arborescence. Les dossiers vides, cachés, système ou
-  dont le nom commence par un point sont ignorés.
-- **Réception confirmée.** Le CRC-16 et un accusé de réception de l'ordinateur
-  distinguent les résultats confirmés, rejetés et incertains. Un fichier
-  renvoyé ne remplace la copie de l'ordinateur qu'une fois son CRC validé.
-- **Une fenêtre, deux sens.** Dans le client Qt, choisissez
-  **Receive from Spectrum** puis **Enable reception** ; les fichiers arrivent
-  dans Téléchargements/BridgeZX ou dans un dossier mémorisé, et
-  **Open folder** les affiche.
-- **Plus rapide.** Le Next envoie à 2 Mbauds lorsque l'ESP l'accepte, avec un
-  repli à 115200 bauds. Le Classic envoie de gros blocs avec beaucoup moins de
-  cycles CPU, et la recherche par masque de fichier est plus rapide sur les
-  deux machines.
-- **Pilote UART.** Les deux modèles de Spectrum pilotent désormais l'ESP via
-  [UartZX](https://github.com/IgnacioMonge/UartZX), notre pilote UART Z80
-  partagé pour divMMC/ZX-Uno et Next. Le Next demande le bloc de 2 Kio suivant
-  pendant qu'il écrit le bloc courant sur la carte SD, capte la réponse grâce à
-  l'interruption de l'UART et mémorise les erreurs de trame et de débordement :
-  seul le fichier concerné échoue, et un flux endommagé est rétabli en
-  réinitialisant l'ESP. Un Next qui envoie vers l'ordinateur a atteint environ
-  96 Kio/s sur du matériel réel.
-- **Noms longs sur Classic.** Avec esxDOS 0.9.0 ou plus récent et les noms
-  longs activés (`LFN=1`), le Classic conserve les noms longs dans les deux
-  sens et affiche `LFN SUPPORTED` au démarrage. Les noms avec des lettres
-  accentuées Latin-1 sont envoyés en ASCII (`Ñandú.txt` devient `Nandu.txt`).
-  Les versions plus anciennes d'esxDOS gardent les alias 8.3.
-- **Mises à jour appariées.** Qt et la CLI installent ensemble le chargeur et
-  le binaire par le réseau lorsque le récepteur installé l'accepte.
+### Nouveautés majeures
+
+- **Transferts directs Spectrum ↔ Spectrum (sans PC).** `.brzx -send` et
+  `.brzxn -send` fonctionnent entre Classic ↔ Next, Classic ↔ Classic et
+  Next ↔ Next avec la `1.4` des deux côtés. Ils détectent automatiquement un
+  ordinateur (`[PC]`), un Classic (`[ZX]`) ou un Next (`[NX]`), affichent ce
+  badge devant l'IP, adaptent les noms longs ou les alias 8.3 sans collision sur
+  toute l'opération, prennent en charge les fichiers vides (`0` octet) entre
+  deux Spectrum 1.4 et s'interrompent aussitôt sur BREAK.
+- **Fichiers et files jusqu'à 4 Gio.** Un fichier isolé ou une file jusqu'à
+  999 fichiers peuvent désormais atteindre près de 4 Gio (`4 294 967 295`
+  octets) dans les deux sens avec les deux extrémités à jour, supprimant
+  l'ancienne limite de 2 Mio. Les fichiers compressibles de moins de 2 Gio
+  envoyés du PC vers Classic sont compressés à la volée.
+- **Deux cartes SD (touche `D`).** Sur Next KS3, KS1/KS2 avec seconde carte ou
+  divMMC double lecteur, appuyez sur `D` au repos pour basculer de lecteur
+  récepteur (`C:>`/`D:>` ou `hd0`/`hd1`). La destination, la capacité et la
+  barre d'occupation suivent automatiquement, et la sortie rétablit le lecteur
+  d'origine.
+- **Graphique de vitesse en direct sur Classic.** Remplace l'ancienne barre
+  globale par un graphique pointillé temps réel en réception comme en émission,
+  affichant la vitesse UART réelle partagée avec le client de bureau, sur
+  10 lignes par page avec l'en-tête de colonne `N`.
+
+### Plus rapide et plus fluide sur Spectrum Next
+
+- **Transferts nettement plus rapides, surtout sur ancien firmware ESP.**
+  L'écriture directe sur secteurs SD avec de plus grands tampons de réception
+  a atteint **122 Kio/s** (`2,0 Mio` en `16,8 s`) sur un KS2 réel avec ESP-AT
+  1.2.0.0. L'envoi depuis KS2 ou KS3 avec ancien firmware ESP passe désormais à
+  2 Mbauds avec contrôle de flux matériel (**93 Kio/s** sur 4 Mio ; les cartes
+  antérieures reviennent à 230400 bauds).
+- **Démarrage accéléré et finition visuelle.** Next démarre bien plus vite,
+  adopte le logo `bridgezx` à deux brillances et la colonne `N` comme Classic,
+  met à l'échelle son graphique en douceur jusqu'à 199 Ko/s sans palier initial
+  à zéro ni scintillement du pourcentage, et ne joue le signal de fin qu'à
+  l'issue de la file entière (les erreurs restent sonores).
+- **Corrections de fiabilité.** Les fichiers contenant de longues séries
+  d'octets `FF` (images flash ou ROM) ne se figent plus lors d'un envoi depuis
+  Next ; la réception à 2 Mbauds récupère sans retomber à ~10 Kio/s ; les
+  particularités de réponse des KS3 ne causent plus de délais dépassés ; et les
+  mises à jour Wi-Fi fonctionnent quelle que soit la carte SD active.
+
+### Classic plus rapide, contrôles sûrs et correctifs bureau
+
+- **Classic plus rapide dans les deux sens.** Lectures/écritures UART plus
+  rapides, écritures SD alignées, CRC accéléré, lecture anticipée à l'envoi et
+  raffraîchissement allégé raccourcissent les transferts réels.
+- **Contrôles plus sûrs et bilans complets.** Un premier appui sur BREAK au
+  repos demande désormais confirmation avant de quitter ; tous les fichiers en
+  échec d'une grande file multi-lots figurent dans le résumé final ; une
+  annulation conserve le dernier état visible pendant la reconnexion ; les
+  options `-option` inconnues sont rejetées au lieu d'être prises pour des
+  dossiers ; une mise à jour refusée nettoie son entrée ; et `.brzxn -fast` est
+  retiré (le mode automatique utilise déjà 2 Mbauds si possible ; `-safe` reste).
+- **Correctifs du client de bureau (dont macOS).** Corrige le plantage au
+  lancement sur les versions récentes de macOS (empaqueté avec Qt 6.11.3 ; les
+  versions 1.2.0/1.3.0 touchées doivent être remplacées à la main) ; réessaie
+  la vérification après mise à jour pendant le redémarrage du Spectrum ;
+  masque les pointes initiales du tampon TCP sans compression ; et formate les
+  grandes files en `GB`.
 
 La liste complète figure dans le [journal des modifications](CHANGELOG.md).
 
@@ -103,14 +129,14 @@ La liste complète figure dans le [journal des modifications](CHANGELOG.md).
 <table>
   <tr>
     <td width="33%" valign="top">
-      <h3>⇄ Dans les deux sens</h3>
-      Ordinateur → Spectrum depuis la file du bureau, Spectrum → ordinateur
-      avec <code>-send</code> ou le navigateur du Next.
+      <h3>⇄ PC ↔ ZX et ZX ↔ ZX</h3>
+      Ordinateur ↔ Spectrum depuis le bureau ou la CLI, et directement Spectrum ↔
+      Spectrum sans PC via <code>-send</code>.
     </td>
     <td width="33%" valign="top">
-      <h3>▦ Jusqu'à 999 fichiers</h3>
-      Une opération, un compteur, une barre de progression, quel que soit le
-      nombre de manifestes dont le client a besoin en coulisses.
+      <h3>▦ Jusqu'à 999 fichiers (&lt; 4 Gio)</h3>
+      Une opération, un compteur et un pourcentage, jusqu'à <code>4 Gio - 1 o</code>
+      par fichier ou par file.
     </td>
     <td width="33%" valign="top">
       <h3>✓ Vérifié</h3>
@@ -121,25 +147,25 @@ La liste complète figure dans le [journal des modifications](CHANGELOG.md).
   <tr>
     <td width="33%" valign="top">
       <h3>Aa Vrais noms</h3>
-      Le Next conserve les noms longs. Le Classic écrit des alias 8.3, ou des
-      noms longs avec esxDOS 0.9.0 et versions ultérieures.
+      Next et esxDOS 0.9.0+ conservent les noms longs ; Classic utilise des
+      alias 8.3 uniques sur toute l'opération.
     </td>
     <td width="33%" valign="top">
-      <h3>» Rapide là où ça compte</h3>
-      UART à 2 Mbauds sur Next, compression automatique des envois vers
-      Classic, vitesse en direct et ETA pour toute la file.
+      <h3>» Rapide sur chaque machine</h3>
+      Écriture SD directe et UART 2 Mbauds sur Next, compression automatique sur
+      Classic, graphique temps réel et ETA global sur les deux.
     </td>
     <td width="33%" valign="top">
       <h3>↻ Mise à jour automatique</h3>
-      Le client de bureau se met à jour lui-même ainsi que le serveur Spectrum,
-      en conservant le serveur précédent sous <code>.BAK</code>.
+      Le client de bureau se met à jour lui-même ainsi que le serveur Spectrum
+      dès la 1.4, en conservant <code>.BAK</code>.
     </td>
   </tr>
 </table>
 
 ## En action
 
-Tous les écrans ci-dessous sont des captures réelles du build 1.3.0 exécuté
+Tous les écrans ci-dessous sont des captures réelles du build 1.4.0 exécuté
 dans l'émulateur ZEsarUX avec un module ESP émulé, piloté par le vrai client
 de bureau. Les vitesses mesurées dans un émulateur ne sont pas des chiffres
 matériels.
@@ -171,6 +197,11 @@ matériels.
     </td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="assets/readme/round-trip.webp" alt="Le client de bureau Qt envoie une file à un Spectrum Next, puis le Next renvoie des fichiers avec .brzxn -send" width="100%">
+</p>
+<p align="center"><sub>Ordinateur ↔ Next, le Spectrum en grand et l'émetteur à gauche : le client de bureau envoie vers un Spectrum Next, puis <code>.brzxn -send</code> renvoie les fichiers.</sub></p>
 
 <a id="2-what-you-need"></a>
 
@@ -249,6 +280,9 @@ navigateur pour ajouter les actions d'envoi. Lancez le récepteur avec :
   `.brzxn -send 192.168.1.10 "GAME.TAP"` (Next), avec l'adresse de votre
   ordinateur. Sur le Next, vous pouvez aussi choisir **seNd to PC** dans le
   navigateur.
+- **Spectrum → Spectrum (`Direct Link`) :** lancez `.brzx` ou `.brzxn` sur le
+  Spectrum récepteur et exécutez `.brzx -send <IP_SPECTRUM> "GAME.TAP"` ou
+  `.brzxn -send <IP_SPECTRUM> "**/*.tap"` sur l'émetteur, sans PC.
 
 La première fois que vous activez la réception, le pare-feu Windows Defender ou
 celui de macOS peut demander si BridgeZX peut accepter des connexions
@@ -263,25 +297,25 @@ qu'il ne peut pas se connecter.
 <a id="1-if-you-already-use-11x"></a>
 <a id="1-updating-to-121"></a>
 
-## Mise à jour vers 1.3
+## Mise à jour vers 1.4
 
-Installez le client de bureau 1.3.0 et remplacez **les deux fichiers du
-Spectrum** — le chargeur et le binaire — sur chaque machine, y compris lors
-d'une mise à jour depuis 1.2.x :
+> [!IMPORTANT]
+> **Copie manuelle unique depuis 1.3.0 :** `1.4.0` adopte un nouveau format
+> compressé du serveur et ne peut pas être mis à jour directement par le réseau
+> depuis `1.3.0`. Installez le client de bureau `1.4.0`, puis copiez **les deux
+> fichiers du Spectrum** une fois sur la carte SD. À partir de `1.4.0`,
+> **Check Updates** et `bridgezx update` reprennent les mises à jour
+> appariées par Wi-Fi.
 
-- **Classic :** `/BIN/BRZX` et `/BIN/BRZX.BIN` du paquet Classic.
-- **Spectrum Next :** `/DOT/BRZXN` et `/DOT/BRZXN.BIN` du paquet Next.
+- **Classic :** `/BIN/BRZX` et `/BIN/BRZX.BIN` du paquet Classic `1.4.0`.
+- **Spectrum Next :** `/DOT/BRZXN` et `/DOT/BRZXN.BIN` du paquet Next `1.4.0`.
   Si une ancienne installation se trouve dans `/BIN`, supprimez-y `BRZXN`,
   `BRZXN.BIN`, `BRZXN.BAK` et `BRZXN.NEW` après avoir installé la paire dans
-  `/DOT`.
+  `/DOT`. Sous NextZXOS 2.07+, ouvrez une fois `BRZXMENU.DOT` après
+  l'extraction du ZIP.
 
-**Check Updates** dans Qt installe une paire publiée par le réseau ; la CLI
-fait de même avec `bridgezx update --target classic IP` ou
-`bridgezx update --target next IP` lorsque le build correspondant se trouve sur
-l'ordinateur. Pour une première installation, ou lorsqu'un ancien récepteur
-Classic refuse le binaire plus volumineux, copiez la paire sur la carte SD. Le
-sélecteur de masques du Next a besoin du chargeur du même build, même si le BIN
-est déjà à jour.
+Une fois sur `1.4.0`, **Check Updates** dans Qt et `bridgezx update --target classic|next IP`
+installent les futures paires publiées par le réseau.
 
 ## Utiliser BridgeZX
 
@@ -323,8 +357,8 @@ l'erreur pour ce fichier.
 
 Un envoi de plus de 99 fichiers de l'ordinateur vers le Spectrum reste une
 seule opération à l'écran. Le client découpe le travail en coulisses ; le
-Spectrum garde un seul compteur, un seul total et une seule barre de
-progression. Entre les parties, vous pouvez voir brièvement
+Spectrum garde un seul compteur, un seul total et un seul
+pourcentage. Entre les parties, vous pouvez voir brièvement
 **Preparing next batch of files...** : c'est la jonction, pas un second
 transfert.
 
@@ -340,6 +374,19 @@ inchangé, et les fichiers qui ne se compressent pas assez voyagent tels quels.
 Les chiffres dépendent de l'UART, du firmware de l'ESP, du Wi-Fi et de la carte
 SD : ce sont des mesures en direct, pas une promesse.
 
+Avec Classic 1.4 ou ultérieur, le PC utilise le même compteur de réception que le Classic pour
+`VEL` et la moyenne finale `AVG`. Il compte les octets reçus sur l'UART après
+compression. Avec compression, il reçoit une mesure par bloc ou groupe ; sans
+compression, à la fin du fichier. La décompression et les écritures sur SD
+restent comptées dans `TIME` et `ETA`. Avec des récepteurs plus anciens, le PC
+continue de calculer la moyenne sur le temps total.
+
+Sur Classic, le graphique sous ces chiffres trace chaque demi-seconde une ligne
+verticale aussi haute que la vitesse transmise (en réception comme en émission). Il défile une fois plein. Les
+lignes pointillées marquent le zéro, la moitié et le haut de l'échelle, qui suit
+la vitesse la plus élevée visible et s'affiche à droite. Le pourcentage à côté
+du compteur de fichiers porte sur toute la file.
+
 <a id="8-when-a-file-fails"></a>
 
 ### Quand un fichier échoue
@@ -350,10 +397,16 @@ final compte les erreurs. Si vous annulez depuis l'ordinateur ou si le réseau
 tombe, le client le signale ; il ne présente jamais un envoi inachevé comme une
 réussite.
 
-- **Next :** BREAK annule un transfert en cours. BREAK au repos revient au menu
-  NextZXOS et laisse l'ESP à 115200 bauds, pour que les autres commandes dot
+- **Deux cartes SD** (Next KS3, KS1/KS2 avec une seconde carte, ou divMMC à deux
+  emplacements) : appuyez sur D au repos pour recevoir sur l'autre carte. La
+  destination et la barre d'occupation changent avec elle. La barre indique
+  l'unité : `C:>` ou `D:>` sur Next, `hd0` ou `hd1` sur Classic. Les mises à
+  jour du serveur vont toujours sur la carte de démarrage de BridgeZX ou, sur
+  Next, sur C:. En quittant, BridgeZX rétablit l'unité de départ.
+- **Next :** BREAK annule un transfert en cours. Deux appuis sur BREAK au repos reviennent au menu
+  NextZXOS et laissent l'ESP à 115200 bauds, pour que les autres commandes dot
   Wi-Fi fonctionnent immédiatement.
-- **Classic :** BREAK au repos arrête le serveur de l'ESP et revient au BASIC
+- **Classic :** Deux appuis sur BREAK au repos arrêtent le serveur de l'ESP et reviennent au BASIC
   sans toucher à votre programme. Si un gros programme ou un `CLEAR` bas
   atteint la RAM 32128–65280, BREAK y est ignoré ; réinitialisez alors le
   Spectrum.
@@ -365,7 +418,7 @@ réussite.
 
 ```text
 .brzx  [-unsafe] [port] [directory]
-.brzxn [-fast|-safe] [-unsafe] [port] [directory]
+.brzxn [-safe] [-unsafe] [port] [directory]
 .brzx  -send [HOST [PORT]] "PATH|MASK"
 .brzxn -send [HOST [PORT]] "PATH|MASK"
 .brzx  -send -to HOST [PORT]
@@ -445,7 +498,8 @@ réussite.
   à jour.
 - Sur Next, le mode automatique par défaut utilise 2 Mbauds lorsque la liaison
   UART/ESP le valide, et revient sinon au débit sûr (`SAFE MODE` s'affiche à
-  l'écran). `-fast` et `-safe` forcent l'un ou l'autre mode.
+  l'écran). Si des fichiers échouent encore à 2 Mbauds, `-safe` force le
+  débit sûr ; il ne concerne que la réception.
 
 </details>
 
@@ -463,7 +517,7 @@ connectée ; les anciens manifestes ne permettent qu'une mise à jour du binaire
 Le Spectrum conserve le `.BIN` précédent sous `.BAK`.
 
 > [!IMPORTANT]
-> BRXQ v3 vérifie la cible de la mise à jour et l'intégrité du binaire, mais
+> BridgeZX vérifie la cible de la mise à jour et l'intégrité du binaire, mais
 > n'authentifie pas l'expéditeur. N'exécutez le serveur Spectrum que sur un
 > réseau local de confiance.
 
@@ -471,7 +525,13 @@ Le Spectrum conserve le `.BIN` précédent sous `.BAK`.
 
 ## Limites
 
-- Au maximum 999 fichiers par envoi et 2 Mio par fichier.
+- Jusqu’à 999 fichiers et moins de 4 Gio (`4 294 967 295` octets) au total par
+  envoi et par fichier (nécessite 1.4 ou ultérieur des deux côtés). Deux Spectrum
+  `1.4.0` transfèrent aussi les fichiers vides (`0` octet) en mode direct ; la
+  file du bureau omet les fichiers vides.
+- Vers un récepteur Spectrum `1.3.0` en direct, l'émetteur demande une mise à
+  jour avec `Update receiver to 1.4.0+`. Les options `-option` inconnues en
+  CLI sont rejetées au lieu d'être traitées comme des chemins.
 - Un fichier en échec n'arrête pas les suivants ; le résultat final liste
   chaque échec.
 - Le client distingue un délai dépassé, une connexion fermée, une erreur de
@@ -496,6 +556,7 @@ flowchart LR
   ENG <-->|"TCP · port 6144"| ESP["Module Wi-Fi ESP<br/>(firmware AT d'origine)"]
   ESP <-->|"UART"| ZX["Serveur Spectrum<br/>BRZX · BRZXN"]
   ZX <--> SD[("Carte SD<br/>esxDOS · NextZXOS")]
+  ESP <-.->|"Direct Link · TCP 6144<br/>Spectrum ↔ Spectrum"| PEER["Autre Spectrum<br/>ESP + BRZX / BRZXN"]
 ```
 
 - **Client de bureau** — la fenêtre Qt et la ligne de commande Python appellent
@@ -553,8 +614,12 @@ Le serveur nécessite GNU Make et `sjasmplus` :
 git submodule update --init vendor/UartZX
 make -C server brzx next-poc senders
 python3 -m pip install z80==1.2.0
-python3 -m unittest discover -s server/tests -v
+make -C server test
 ```
+
+(`python3 -m unittest discover -s server/tests -v` reste pris en charge pour
+lancer des tests ciblés ; `make -C server test` compile puis exécute toute la
+suite en parallèle via `server/run_tests.py`.)
 
 La suite combine des vérifications du code source et l'exécution des binaires
 compilés ; si les binaires manquent, ces tests sont ignorés, et s'ils sont

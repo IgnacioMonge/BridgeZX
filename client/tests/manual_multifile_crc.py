@@ -123,7 +123,7 @@ LARGE_SPECS = [
     ("LARGE1.BIN", 1_100_001, False),
     ("LARGE2.DAT", 1_300_001, False),
 ]
-LIMIT_SPECS = [("LIMIT2M.BIN", C.MAX_SINGLE_FILE_BYTES, False)]
+LIMIT_SPECS = [("OVER2M.BIN", 2 * 1048576 + 1, False)]
 CANCEL_SPECS = [("CANCEL.BIN", 1_100_001, False)]
 CANCEL_AFTER_BYTES = 128 * 1024
 MULTIBATCH_SIZES = (
@@ -351,8 +351,11 @@ def _run_batch(
     print(
         f"engine: ok={result.files_sent} failed={result.files_failed} "
         f"total={len(files)} manifests={manifest_count} "
-        f"dirs={directory_count} bytes={total_payload}"
+        f"dirs={directory_count} original_bytes={total_payload} "
+        f"payload_bytes={result.wire_bytes_sent}"
     )
+    if result.speed_kbs >= 0:
+        print(f"payload average: {result.speed_kbs:.3g} KiB/s")
     print(f"engine message: {result.message}")
     print(
         f"EXPECTED SPECTRUM SUMMARY: FILES {len(files):02d} "
@@ -520,7 +523,7 @@ def _run_limit(args: argparse.Namespace) -> int:
     print(f"post-limit result: {ready.status.value}: {ready.message}")
     if ready.status.value != "ready":
         return 9
-    print("PASS: exact 2 MiB file receives ACK and the server returns READY")
+    print("PASS: file above 2 MiB receives ACK and the server returns READY")
     return 0
 
 

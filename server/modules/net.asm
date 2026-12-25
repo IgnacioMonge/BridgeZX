@@ -1,16 +1,17 @@
     module Wifi
 
+    IFDEF BUILD_SEC_CORE
 ; =============================================================================
 ; IM2 TIMER — 50/60Hz tick counter independent of ROM/FRAMES
-; Vector table at #FE00-#FF00, ISR at #FCFC, 24-bit counter at #FC00
+; Vector table at #FE00-#FF00, ISR at #FCFC, 32-bit counter at #FC00
 ; =============================================================================
 IM2_TABLE  = #FE00            ; 257-byte vector table (#FE00-#FF00)
 IM2_VECTOR = #FC              ; table filled with #FC → ISR at #FCFC
 IM2_ISR    = #FCFC            ; ISR copied below the vector table
-IM2_TICKS  = #FC00            ; 24-bit tick counter; deadlines use low word
+IM2_TICKS  = #FC00            ; 32-bit tick counter; deadlines use low word
 
     IFNDEF NEXT_UART
-LFN_NOTICE_TICKS = IM2_TICKS + 3
+LFN_NOTICE_TICKS = IM2_TICKS + 4
 LFN_NOTICE_BYTE = @LFN_NOTICE_COL64 / 2
     ASSERT (@LFN_NOTICE_COL64 & 1) == 1
     ENDIF
@@ -50,12 +51,11 @@ setup_im2:
     ld de, IM2_ISR
     ld bc, .isr_end - .isr_data
     ldir
-    ; Zero 24-bit tick counter
     ld hl, 0
     ld (IM2_TICKS), hl
-    xor a
-    ld (IM2_TICKS + 2), a
+    ld (IM2_TICKS + 2), hl
     IFNDEF NEXT_UART
+    xor a
     ld (LFN_NOTICE_TICKS), a
     ENDIF
     ; Activate IM2
@@ -126,8 +126,11 @@ setup_im2:
 .isr_tick:
     ENDIF
     ; Bytewise increment makes the no-carry frame path cheaper than the old
-    ; 16-bit load/inc/store while retaining a 24-bit epoch for long statistics.
+    ; 16-bit load/inc/store while retaining a 32-bit epoch for long statistics.
     ld hl, IM2_TICKS
+    inc (hl)
+    jr nz, .isr_done
+    inc hl
     inc (hl)
     jr nz, .isr_done
     inc hl
@@ -177,35 +180,99 @@ ReadIm2Ticks:
     ld hl, (IM2_TICKS)
     ret
 
-; Stable 24-bit read for transfer statistics. Returns A:HL = ticks.
+; A large file at 115200 baud can take more than a full 24-bit tick cycle.
 ; Short deadlines deliberately keep using ReadIm2Ticks and its low word.
-ReadIm2Ticks24:
+ReadIm2Ticks32:
 .retry:
-    ld a, (IM2_TICKS + 2)
-    ld b, a
+    ld de, (IM2_TICKS + 2)
     ld hl, (IM2_TICKS)
-    ld de, (IM2_TICKS)
-    ld a, (IM2_TICKS + 2)
-    cp b
+    ld bc, (IM2_TICKS + 2)
+    ld a, d : cp b
     jr nz, .retry
-    ld a, h : cp d
+    ld a, e : cp c
     jr nz, .retry
-    ld a, l : cp e
-    jr nz, .retry
-    ld a, b
     ret
 
-; Return the current file's modular 24-bit elapsed ticks in A:HL.
-ReadXferElapsedTicks24:
-    call ReadIm2Ticks24
-    ld de, (UI.xfer_start_frames)
+    IFNDEF NEXT_UART
+; CF=1 if DEHL ticks are too few for a speed (under 100 ms).
+TooFewTicks:
+    ld a, d
+    or e
+    or h
+    ret nz
+    ld a, l
+    cp 5
+    ret
+
+rx_start_ticks: dd 0
+FinishReceiveTimer:
+    ; Sample after the last reply, including recoverable ERs and continuations.
+    call ReadIm2Ticks32
+    ld bc, (rx_start_ticks)
+    or a : sbc hl, bc
+    ex de, hl
+    ld bc, (rx_start_ticks + 2)
+    sbc hl, bc
+    ex de, hl
+    ld c, 50
+    call UI.Div32By8
+    ld (session_elapsed_sec), hl
+    ld (session_elapsed_sec_hi), de
+    ld (session_elapsed_ticks), a
+    ret
+    ENDIF
+
+StartFileTimer:
+    IFNDEF NEXT_UART
+    ; rx_ticks counts per file, but a chart sample can span several.
+    ld hl, (UI.chart_ticks)
+    ld de, (rx_ticks)
     or a
     sbc hl, de
-    ld e, a
-    ld a, (UI.xfer_start_frames_hi)
-    ld d, a
-    ld a, e
-    sbc a, d
+    ex de, hl
+    ld hl, 0
+    ld (rx_ticks), hl
+    ld (rx_ticks + 2), hl
+    ld a, (UI.chart_x)
+    inc a
+    jr nz, .chart
+    ld (UI.chart_x), a          ; first file of the operation
+    ex de, hl
+    ld hl, (operation_state_wire_bytes)
+    ld (UI.chart_bytes), hl
+.chart:
+    ld (UI.chart_ticks), de
+    ENDIF
+    call ReadIm2Ticks32
+    ld (UI.xfer_start_frames), hl
+    ld (UI.xfer_start_frames_hi), de
+    push hl
+    ; Reuse the normal 1-second gate without new state or any startup delay:
+    ; backdate only its first timestamp so it expires after ~100 ms. Once that
+    ; sample runs, UI.MaybeUpdateTransferInfo stores "now" and resumes 1 Hz.
+    ld de, UI.INFO_TICK_STEP - UI.INFO_FIRST_TICKS_50
+    IFDEF NEXT_UART
+    ld a, (stats_tick_hz)
+    cp 60
+    jr nz, .backdate
+    ld de, 60 - UI.INFO_FIRST_TICKS_60
+.backdate:
+    ENDIF
+    or a
+    sbc hl, de
+    ld (last_info_ticks), hl
+    pop hl
+    ret
+
+; Return the current file's modular 32-bit elapsed ticks in DEHL.
+ReadXferElapsedTicks32:
+    call ReadIm2Ticks32
+    ld bc, (UI.xfer_start_frames)
+    or a : sbc hl, bc
+    ex de, hl
+    ld bc, (UI.xfer_start_frames_hi)
+    sbc hl, bc
+    ex de, hl
     ret
 
 ; =============================================================================
@@ -225,13 +292,14 @@ GPIO_READY_TICKS    = 251     ; >=4.16s at 60Hz, >=5s at 50Hz
 GPIO_RESET_TRIES    = 2       ; one automatic retry replaces a second key press
 MANIFEST_IDLE_TICK_HI = 4    ; 1024 ticks: >=17s at 60Hz, >=20s at 50Hz
 AT_OK_TRIES      = 80        ; checkOkErr outer loops (was 200)
-AT_SHORT_POLLS   = 50        ; readByteShortTimeout (was 100)
 DRAIN_OK_TRIES   = 99        ; drainOK polls: 132 T Classic loop, window of the former 80 x 163 T (was 200)
 PASSIVE_RETRIES  = 3         ; recover a lost/interleaved passive +IPD notification
 PULL_IDLE       = 0
 PULL_PENDING    = 1
 PULL_CANCELLED  = 2         ; finish this pull, discard it, then send CA
 
+    ENDIF                       ; BUILD_SEC_CORE
+    IFDEF BUILD_SEC_RCV
 ; =============================================================================
 ; STARTUP — both targets use the dirty-state restore path. Next falls back to a
 ; physical reset when a machine soft reset left the ESP in another TAP's session.
@@ -245,10 +313,11 @@ init:
     jr nc, showListeningInfo
 
 .err:
+    call UI.showPressKey
     ld hl, .err_msg
-    ld c, UI.ATTR_STATUS_FAIL
-    call Display.showStatus
+    call Display.showStatusFail
     call UI.WaitKey
+    call UI.showReconnecting
     call UI.showStatusConnecting
     IFDEF NEXT_UART
     call Wifi_ResetInheritedEsp
@@ -258,11 +327,12 @@ init:
     jr Wifi.init
     ENDIF
 
-.err_msg: db "ESP error - press key", 0
+.err_msg: db "ESP error", 0
 
 showListeningInfo:
-    call UI.QueueDrawShell
-    jp UI.inkWhite
+    jp UI.QueueDrawShell
+    ENDIF                       ; BUILD_SEC_RCV
+    IFDEF BUILD_SEC_CORE
 
 ; =============================================================================
 ; Cerrar enlaces TCP heredados antes de abrir el servidor BridgeZX.
@@ -291,17 +361,6 @@ closeAllConnections:
 ; =============================================================================
 ; COMUNICACIÓN AT
 ; =============================================================================
-readByteShortTimeout:
-    ld b, AT_SHORT_POLLS
-.loop:
-    push bc
-    call @Uart.uartRead
-    pop bc
-    ret c
-    djnz .loop
-    or a
-    ret
-
 flushUartQuick:
     ld b, 10
 .loop:
@@ -357,7 +416,12 @@ readByteAtTimeout:
 ; intact because both UART drivers use it for their hardware ports.
 readByteDeadline:
 .loop:
-    call CheckDiscardLease
+    IFDEF NEXT_UART
+    ld a, (@Uart._rx_errors)
+    or a
+    ret nz                      ; CF=0: damaged RX fails AT/reply cleanly
+    ENDIF
+    call CheckDiscardLeaseOnly
     call XferTimeoutPending
     ret nc
     push bc
@@ -366,6 +430,12 @@ readByteDeadline:
     ret c
     jr .loop
 
+; matchSeq - Match incoming UART bytes against null-terminated string
+; Input: HL = pattern (null-terminated)
+; Output: ZF=1 if matched, ZF=0 if mismatch or timeout
+; Destroys: AF, C, HL
+matchSeq:
+    call StartAtTimeout
 ; +IPD matching shares one wall-clock deadline across the full prefix on both
 ; targets. Poll-count gaps are too short on Classic when ESP-AT is busy.
 matchSeqDeadline:
@@ -384,6 +454,8 @@ matchSeqDeadline:
 .timeout:
     or 1
     ret
+    ENDIF                       ; BUILD_SEC_CORE
+    IFDEF BUILD_SEC_RCV
 
 ; PING during a correlated inter-manifest wait must clear only parser scratch.
 ; It neither redraws the shell nor renews the absolute operation lease.
@@ -430,11 +502,10 @@ recv_no_ui:
 .waitIPD:
 .waitIPD_loop:
     call CheckDiscardLease
-    call CheckUserCancel   ; BREAK aborts active transfer/queue (no-op if idle)
+    call CheckUserCancel   ; BREAK aborts active transfer/queue; Z: idle BREAK
+    call z, AskIdleExit
     ; Elegir timeout según estado: rápido en espera, largo en transferencia
-    ld hl, manifest_mode
-    ld b, 4
-    call OrBytes
+    call HeaderOrFileActive
     jr nz, .waitIPD_slow        ; Transferencia, manifiesto o cabecera activa -> timeout largo
     ld a, (queue_manifest_loaded)
     or a
@@ -446,6 +517,10 @@ recv_no_ui:
     ; Modo espera: polling with small delay to reduce VRAM interference
     call @Uart.uartRead
     jr c, .waitIPD_gotByte
+    ld a, #FD                   ; A to G: D is the NextZXOS Browser's drive key
+    in a, (#FE)
+    and 4
+    call z, UI.ChangeDrive
 .waitIPD_delay_start:
     ld b, 20
 .waitIPD_delay:
@@ -515,31 +590,32 @@ recv_no_ui:
     cp 'r' : jr z, .maybeReady
     cp 'W' : jr z, .maybeWifiEvent
 
+.waitIPD_back:
     jp .waitIPD_loop
 
 .maybeReady:
-    ld hl, .seq_ready : call matchSeq : jp nz, .waitIPD_loop
+    ld hl, .seq_ready : call matchSeq : jr nz, .waitIPD_back
     ld d, 0                       ; wait for WIFI GOT IP before restoring
     jr .handleEspEvent
 .seq_ready: db "eady", 0
 
 .maybeWifiEvent:
     ld hl, .seq_wifi : call matchSeq
-    jp nz, .waitIPD_loop
-    call readByteShortTimeout : jp nc, .waitIPD_loop
+    jr nz, .waitIPD_back
+    call readByteAtTimeout : jr nc, .waitIPD_back
     cp 'G' : jr z, .maybeWifiGotIp
     cp 'D' : jr z, .maybeWifiDisconnect
-    jp .waitIPD_loop
+    jr .waitIPD_back
 .seq_wifi: db "IFI ", 0
 
 .maybeWifiGotIp:
-    ld hl, .seq_wifi_got_ip : call matchSeq : jp nz, .waitIPD_loop
+    ld hl, .seq_wifi_got_ip : call matchSeq : jr nz, .waitIPD_back
     ld d, 1                       ; association is ready: restore listener
     jr .handleEspEvent
 .seq_wifi_got_ip: db "OT IP", 0
 
 .maybeWifiDisconnect:
-    ld hl, .seq_wifi_disconnect : call matchSeq : jp nz, .waitIPD_loop
+    ld hl, .seq_wifi_disconnect : call matchSeq : jr nz, .waitIPD_back
     ld d, 0
 .handleEspEvent:
     call ResetActiveSocket
@@ -556,6 +632,9 @@ recv_no_ui:
     ; Wifi.init here: its success UI resets the global continuation state.
     jp c, .waitIPD
 .esp_event_restored:
+    IFDEF NEXT_UART
+    call RestoreSessionBaud
+    ENDIF
     call UI.QueueDrawListeningStatus
     jp .waitIPD
 .seq_wifi_disconnect: db "ISCONNECT", 0
@@ -678,9 +757,7 @@ recv_no_ui:
     jp c, .crc_fail
 
     ; --- ÉXITO (CRC OK) ---
-    ; Close file FIRST, then ACK immediately. Never beep/UI before ACK:
-    ; BeepSuccess runs DI and stalls for ~100ms+ while the PC is blocked on OK;
-    ; late/missing ACK collapses multi-file batches.
+    ; A positive ACK commits the file. Always close successfully first.
     call EsxDOS.closeOnly
     jr c, .finalize_close_fail
     xor a
@@ -692,6 +769,11 @@ recv_no_ui:
     ld a, (update_mode)
     or a
     jr z, .finalize_not_upd
+    IFNDEF NEXT_UART
+    ld a, SEC_UPD
+    call @LoadOverlay
+    jr c, .finalize_update_rejected
+    ENDIF
     call EsxDOS.installUpdate
     jr c, .finalize_update_rejected
     call flushUartQuick         ; clear ESP chatter before CIPSEND OK
@@ -714,8 +796,7 @@ recv_no_ui:
     ; running payload returns to its listener.
     call sendNak
     jp c, Wifi_ProtoAbort
-    call ResetActiveSocket
-    jp recv
+    jp WaitKeyResetToRecv.reset ; the next queue starts its own chart
 
 .finalize_close_fail:
     ld a, (update_mode)
@@ -731,28 +812,32 @@ recv_no_ui:
     jp Wifi_ProtoAbort
 
 .finalize_not_upd:
-    ; Short beep before ACK: the client cannot stream file N+1 yet, so DI cannot
-    ; overflow the UART. Beeping after ACK races the next +IPD frame.
-    call BeepSuccess
+    ; Signal only the last success of the operation on both targets.
+    ; The sender still awaits OK, keeping the quiet window before the next frame.
     call UI.LoadBatchProgress
     cp b
     jr nz, .finalize_reply_ready
     ld a, (operation_state_final_manifest)
     or a
-    jr nz, .finalize_reply_ready
+    jr z, .wait_next_manifest
+    call BeepSuccess
+    jr .finalize_reply_ready
+.wait_next_manifest:
     ld a, (active_socket_id)
     ld (operation_state_expected_socket), a
     ld a, 1
     ld (operation_state_expected_close), a
     ld hl, msg_status_wait_next
-    ld c, UI.ATTR_STATUS_NEUTRAL
-    call Display.showStatus
+    call Display.showStatusNeutral
     call maybeQueryAndRefreshDiskUsageBar
 .finalize_reply_ready:
-    call sendAck
+    call sendAckFile
     jp c, Wifi_ProtoAbort
 
     call QueueMarkCurrentOk
+    IFNDEF NEXT_UART
+    call DrawFileEndUnlessLast  ; before its bytes join the session totals
+    ENDIF
 
     ; Acumular bytes a la estadística de sesión
     call AddSessionBytes
@@ -760,34 +845,42 @@ recv_no_ui:
     ; --- LÓGICA DE FIN DE LOTE ---
     call UI.LoadBatchProgress
     cp b
-    jr nz, .more_files_pending
+    IFDEF NEXT_UART
+    jp nz, recv_keep_ui
+    ELSE
+    jr z, .check_batch_end
+.next_file:                     ; B = the finished file
+    ; Turn the page while the PC prepares the next file, not once it arrives.
+    ld a, b
+    inc a
+    call UI.QueueEnsurePage
+    jp recv_keep_ui
+    ENDIF
 
+.check_batch_end:
     ld a, (operation_state_final_manifest)
     or a
     jp z, .local_manifest_complete
     call OperationBytesComplete
     jp nz, Wifi_ProtoAbort
-    ld hl, (operation_state_failed)
-    ld a, h
-    or l
-    jr nz, .batch_complete_failed
     jr .batch_complete
-
-.more_files_pending:
-    ; Client streams file N+1 the instant it sees OK. No BeepSuccess here
-    ; (~160ms under DI = UART overflow) and no flushUartQuick (it could eat
-    ; the start of the next +IPD). Residual ESP chatter is drained by waitIPD.
-    jp recv_keep_ui
 
 .update_success:
     jp RestartInstalledPayload      ; never returns
 
 .batch_complete:
+    IFNDEF NEXT_UART
+    call FinishReceiveTimer      ; stop before repainting any failed rows
+    ENDIF
+    ld hl, (operation_state_failed)
+    ld a, h
+    or l
+    jr nz, .batch_complete_failed
     ld hl, UI.msg_status_ok
     ld c, UI.ATTR_STATUS_OK
     jr .batch_complete_status
 .batch_complete_failed:
-    ld hl, UI.msg_status_done_errors
+    call UI.QueueDrawFailures
     IFDEF NEXT_UART
     ld c, UI.ATTR_STATUS_WARN   ; amber; the failed count is red in the corner
     ELSE
@@ -796,7 +889,6 @@ recv_no_ui:
 .batch_complete_status:
     push hl
     push bc
-    ; Replace only the live lower panel; keep table, chrome and status untouched.
     call UI.QueueDrawCompletionInfo
     call queryAndRefreshDiskUsageBar
     call OperationStateInit
@@ -812,24 +904,23 @@ recv_no_ui:
 
     call WaitNetworkOrRecv
     ; Only a key returns; network wake jumps straight into the parser.
-    call Wifi_FlushSilence
-    jp WaitResetToRecv           ; empty table + zero xfer state + Waiting status
+    jp Wifi_RestoredWait.flush   ; empty table + zero xfer state + Waiting status
 
 .crc_fail:
     ; --- FALLO (CRC ERROR) ---
     ; Mark UI FAIL, delete bad file, tell PC with ER (not OK) so a multi-file
     ; batch can continue. Full stop only if this was the last file or NAK fails.
-    ; Close/delete + NAK first — BeepError is ~100ms under DI and would overflow UART
-    ; if the client is already streaming the next file.
-    call QueueMarkCurrentFail
+    IFNDEF NEXT_UART
+    call DrawFileEndUnlessLast
+    ENDIF
+    call QueueMarkReceiveFail
 
     ld a, (update_mode)
     or a
     jr z, .crc_fail_normal_del
     ; Never leave a bad update as final; only wipe temp
     ld hl, msg_status_del_upd
-    ld c, UI.ATTR_STATUS_FAIL
-    call Display.showStatus
+    call Display.showStatusFail
     call EsxDOS.deleteUpdateTemp
     jp c, Wifi_ProtoAbort
     ; Keep update_mode set through status selection so CRC rejection cannot be
@@ -838,7 +929,7 @@ recv_no_ui:
     jr .crc_fail_after_del
 
 .crc_fail_normal_del:
-    ; Status band (DH red), not the mid-screen printMsg cursor
+    ; Status band (DH red), independent of the text cursor
     call UI.showStatusDeleting
     call EsxDOS.deleteFile
     jp c, Wifi_ProtoAbort
@@ -850,8 +941,8 @@ recv_no_ui:
     ld (file_opened), a
 
 .file_fail_accounted:
-    ; ER\r\n — same length as OK\r\n (CIPSEND=4). Client advances queue on ER.
-    ; Count failed file toward batch total so global bar still fills
+    ; ER carries the same optional timing as OK. Client advances queue on ER.
+    ; Count failed file toward batch total so the percentage still advances
     call AddSessionBytes
 
     ; Continuation status work must finish while the client still waits for ER.
@@ -860,8 +951,7 @@ recv_no_ui:
     cp b
     jr z, .crc_fail_last_status
     ld hl, UI.msg_status_crc_cont
-    ld c, UI.ATTR_STATUS_FAIL
-    call Display.showStatus
+    call Display.showStatusFail
     jr .crc_fail_reply
 .crc_fail_last_status:
     ld a, (operation_state_final_manifest)
@@ -892,26 +982,23 @@ recv_no_ui:
 .crc_fail_reply:
     ; Beep before ER for the same reason as the OK path: client still waits.
     call BeepError
-    call sendNak
+    call sendNakFile
     jr c, .crc_fail_link_dead
 
     call UI.LoadBatchProgress
     cp b
     ; More files expected: keep queue UI, wait for next LAIN frame.
+    IFDEF NEXT_UART
     jp nz, recv_keep_ui
+    ELSE
+    jp nz, .next_file
+    ENDIF
 
 .crc_fail_batch_end:                 ; last file of batch
     ld a, (update_mode)
     or a
     jp nz, CleanupRejectedUpdate
-    ; ER is already on the wire. Finish the batch normally so its red markers,
-    ; counts and timing remain visible instead of falling into ABORTED.
-    ld a, (operation_state_final_manifest)
-    or a
-    jr z, .local_manifest_complete
-    call OperationBytesComplete
-    jp nz, Wifi_ProtoAbort
-    jp .batch_complete_failed
+    jp .check_batch_end          ; OK and ER share final byte checks and rendering
 .local_manifest_complete:
     ; The local batch is fully accounted once ACK/ER is on the wire. Release
     ; its parser/socket ownership immediately so a continuation +IPD may arrive
@@ -931,25 +1018,57 @@ recv_no_ui:
         ld a, (legacy_flow_mode)
         or a
         jr z, .passiveRequest
-        ld de, MAX_CHUNK
-        or a : sbc hl, de : jr c, .useRemaining
-        ld (data_avail), hl
+        push hl
+        ld de, (block_part)
+        call IsBank16Payload
+        jr nz, .legacySmallRoom
+        ld a, d
+        and #1F
+        ld d, a
+        ld hl, #2000
+        or a
+        sbc hl, de                  ; bytes left in current 8 KiB bank (1..8192)
+        call ClampToFileRemaining
+        ex de, hl
+        jr .legacyHaveRoom
+.legacySmallRoom:
         ld hl, MAX_CHUNK
-        jp .readChunk
-.useRemaining:
-        ld hl, (data_avail)
-        ld de, 0
-        ld (data_avail), de
+        or a
+        sbc hl, de                  ; MAX_CHUNK - block_part (1..2048)
+        ld a, (hdr_phase)
+        cp 4
+        jr nz, .legacySmallDone
+        ld a, (manifest_mode)
+        or a
+        call z, ClampToFileRemaining
+.legacySmallDone:
+        ex de, hl
+.legacyHaveRoom:
+        pop hl
+        or a : sbc hl, de : jr nc, .capped
+        add hl, de
+        ex de, hl
+        ld hl, 0
+.capped:
+        ld (data_avail), hl
+        ex de, hl
         jp .readChunk
         ELSE
     jr .passiveRequest
         ENDIF
     ELSE
-    ld de, MAX_CHUNK
+    ; Raw IPDs append behind unflushed data, including ignored sockets
+    ; whose bytes must never overwrite that prefix. z1/z2 own the upper 4 KiB.
+    ld de, #1000
     ld a, (compressed_mode)
     or a
-    jr z, .activeCap
-    ld d, #10                    ; keep compressed staging at #D000 untouched
+    jr nz, .activeCap
+    push hl
+    ld hl, MAX_CHUNK
+    ld de, (raw_pending)
+    sbc hl, de                   ; OR cleared carry
+    ex de, hl
+    pop hl
 .activeCap:
     or a : sbc hl, de : jr c, .useRemaining
     ld (data_avail), hl
@@ -1009,7 +1128,7 @@ recv_no_ui:
     jr c, .passiveMaybeClosed
     jr .passiveNext
 .passiveMaybeError:
-    ld hl, sendReplyCommand.errTail
+    ld hl, checkAtReply.errTail
     call .passiveMatchLong
     jr nz, .passiveNext
     jp .passiveRetryOrWait       ; retry before depending on another one-shot +IPD
@@ -1271,16 +1390,48 @@ recv_no_ui:
 ; TIGHT RECV LOOP - Inline UART polling, zero stack overhead per byte
 ; Registers during loop:
 ;   DE = destination pointer (buffer)
-;   HL = bytes remaining to read
-;   BC = ZXUNO ports in FAST_UART path
+;   FAST_UART: BC = UART port, H = DATA selector, L = status scratch
+;              BC' = bytes left, DE' = CRC, HL' = CRC table cursor
+;   Other paths: HL = bytes remaining to read
 ; =====================================================================
 .readChunk:
     call CheckDiscardLease
     push hl                     ; Save chunk size for consumeChunk later
-    ld de, buffer
+    IFDEF NEXT_UART
+    ld de, (block_part)         ; 0 with passive receive
+    IFDEF NEXT_DUAL_RECV
+    call IsBank16Payload
+    jr nz, .readChunkBuf
+    ld a, (rx_bank_pages)
+    bit 5, d
+    jr z, .readChunkMap
+    ld a, (rx_bank_pages + 1)
+.readChunkMap:
+    nextreg #52, a              ; map active 8 KiB RX bank into slot 2 (#4000-#5FFF)
+    ld a, d
+    and #1F
+    or #40
+    ld d, a
+    jr .readChunkDstOk
+.readChunkBuf:
+    ENDIF
+    ld a, d : add a, high buffer : ld d, a
+.readChunkDstOk:
+    ELSE
+    call ReadIm2Ticks
+    ld (rx_burst), hl
+    ld de, (raw_pending)
+    ld a, d : or high buffer : ld d, a
+    ENDIF
     ; Compute a provisional CRC while UART pacing leaves the Z80 idle.  It is
     ; committed only for chunks that began wholly inside the file payload.
     exx
+    IFDEF FAST_UART
+    ; Keep the count with the CRC. Reuse the saved length without growing
+    ; the stack so H in the port bank can hold the DATA selector.
+    pop bc
+    push bc
+    ENDIF
     ld de, (crc_cur)
     ld h, high crc16_table
     exx
@@ -1289,7 +1440,8 @@ recv_no_ui:
     ; === ZX-Uno/divTIesus optimized inline UART polling ===
     ; C stays #3B throughout, only B toggles between #FC (addr) and #FD (data)
     ; Hot path: after a byte, reselect STAT and try again without re-arming the
-    ; wall-clock idle timeout until the line goes idle. ADD A,A for RX.
+    ; wall-clock idle timeout until the line goes idle.
+    ld hl, @Uart.UART_DATA_REG * 256 + low xfer_poll_divider
     ld c, #3B
     ; A TX poll or uartReady may have cached the first payload byte.
     ld a, (@Uart._is_recv)
@@ -1298,7 +1450,7 @@ recv_no_ui:
     xor a
     ld (@Uart._is_recv), a
     ld a, (@Uart._rx_byte)
-    ld b, #FD
+    ld b, #FC
     jr .fast_recv_store_byte
 
 .fast_recv_select_stat:
@@ -1308,21 +1460,81 @@ recv_no_ui:
     inc b                       ; B=#FD
 
 .fast_recv_arm_timeout:
-    ; BC addresses the selected STAT register across the call and Classic IM2.
-    call StartXferTimeout
+    ; Bypass the JR in StartXferTimeout to keep the last of the three
+    ; STAT samples at +312 T from DATA without interrupts.
+    ld a, XFER_TIMEOUT_TICKS
+    call StartTimeout
 
 .fast_recv_poll:
-    ; Eight short polls amortize the idle counter without delaying DATA reads.
-    ; BREAK/lease/deadline checks remain bounded by 2048 empty polls.
-    DUP 8
+    call .fast_recv_three
+.fast_recv_result:
+    jp p, .fast_recv_late
+
+.fast_recv_store_byte:
+    ld (de), a
+    inc de
+    exx
+    xor d
+    ld l, a
+    ld a, e
+    ld e, (hl)
+    inc h
+    xor (hl)
+    ld d, a
+    dec h
+    dec bc
+    ld a, b
+    or c
+    exx
+    jp z, .fast_recv_done
+
+    ld a, @Uart.UART_STAT_REG
+    out (c), a
+    inc b
     in a, (c)
-    add a, a                    ; bit7 UART_BYTE_RECEIVED → CF (NetChess-style)
+    add a, a
+    jp c, .fast_recv_got_byte
+    jp .fast_recv_arm_timeout
+
+; A holds the high DATA port byte across all three polls. Return S clear
+; on a miss. On a hit DEC B sets S and OUT and IN A,(n) preserve it.
+.fast_recv_three:
+    ld a, b
+    DUP 2
+    in l, (c)
+    jp m, .fast_recv_read_data
+    EDUP
+    in l, (c)
+    ret p
+.fast_recv_read_data:
+    dec b
+    out (c), h
+    in a, (#3B)
+    ret
+
+.fast_recv_got_byte:
+    ld a, b
+.fast_recv_read_late:
+    dec b
+    out (c), h
+    in a, (#3B)
+    ; JP takes as long as RET. A shorter exit would advance the next poll.
+    jp .fast_recv_result
+
+.fast_recv_late:
+    ; A is still #FD. Five more polls complete this idle group of eight.
+    in l, (c)
+    jp m, .fast_recv_read_late
+    DUP 4
+    in a, (c)
+    add a, a
     jr c, .fast_recv_got_byte
     EDUP
 
-    ld a, (xfer_poll_divider)
-    dec a
-    ld (xfer_poll_divider), a
+    ; L was used for status.
+    ld hl, xfer_poll_divider
+    dec (hl)
+    ld h, @Uart.UART_DATA_REG
     jr nz, .fast_recv_poll
     ; low byte wrapped: cheap BREAK sample (~each 2048 idle polls)
     push bc
@@ -1342,45 +1554,6 @@ recv_no_ui:
 .fast_recv_user_cancel:
     pop bc                     ; chunk size saved at .readChunk
     jp Wifi_UserCancel
-
-.fast_recv_got_byte:
-    ; Select DATA register and read: B=#FC, write DATA_REG, B=#FD, read
-    ; Entry: B=#FD with STAT still selected (from poll or arm).
-    dec b                       ; B=#FC
-    ld a, @Uart.UART_DATA_REG
-    out (c), a
-    inc b                       ; B=#FD
-    in a, (c)
-
-.fast_recv_store_byte:
-    ld (de), a
-    exx
-    xor d
-    ld l, a
-    ld a, e
-    ld e, (hl)
-    inc h
-    xor (hl)
-    ld d, a
-    dec h
-    exx
-    inc de
-    dec hl
-    ld a, h
-    or l
-    jp z, .fast_recv_done
-
-    ; Reselect STAT and try an immediate next byte (streaming hot path).
-    ; If RX already pending, skip timeout re-arm (~26 T saved per byte).
-    dec b                       ; B=#FC
-    ld a, @Uart.UART_STAT_REG
-    out (c), a
-    inc b                       ; B=#FD
-    in a, (c)
-    add a, a
-    jr c, .fast_recv_got_byte
-    ; Line went idle — arm full gap timeout, then continue polling
-    jr .fast_recv_arm_timeout
 
     ELSE
     ; === Generic recv loop (portable, any UART driver) ===
@@ -1433,7 +1606,7 @@ recv_no_ui:
     jr nz, .capTake                 ; more may have been captured meanwhile
     ld a, (@Uart.uart_rx_errors)
     or a
-    jp nz, Wifi_ProtoAbort
+    jp nz, .gen_recv_abort
     jp .fast_recv_done
 .capDirect:
     ld hl, (.capWanted + 1)
@@ -1463,6 +1636,9 @@ recv_no_ui:
     call XferTimeoutPending
     jr c, .gen_recv_poll
 .gen_recv_timeout:
+    IFDEF NEXT_DUAL_RECV
+    nextreg #52, L2_DRV_MMU2
+    ENDIF
     pop bc
     jp Wifi_PayloadTimeoutAbort
 
@@ -1475,9 +1651,12 @@ recv_no_ui:
     ld (pull_ahead), a
     call CheckDiscardLease
     call XferTimeoutPending
-    jp nc, .gen_recv_timeout
-    jp .gen_recv_poll            ; finish this pull within its existing deadline
+    jr nc, .gen_recv_timeout
+    jr .gen_recv_poll            ; finish this pull within its existing deadline
 .gen_recv_cancel_now:
+    IFDEF NEXT_DUAL_RECV
+    nextreg #52, L2_DRV_MMU2
+    ENDIF
     ENDIF
     pop bc
     jp Wifi_UserCancel
@@ -1515,18 +1694,62 @@ recv_no_ui:
 
     ; Keep draining a UART burst before re-arming the idle timeout.
     IFDEF NEXT_UART
+.gen_recv_status:
     ; BC stays on RX across storage/CRC; EXX and the ISR preserve it.
     dec b                       ; RX #143B -> STATUS #133B
+.gen_recv_status_tx:            ; entry with BC already on STATUS #133B
     in a, (c)
-    ; One combined test on the byte path: RX present and no framing/overflow.
-    ; Error handling belongs off the streaming path at 2 Mbaud.
-    and @Uart.UART_ERROR_MASK + @Uart.UART_RX_READY
+    ; One combined test on the single-byte path (0 extra cycles when RX=1):
+    ; bit 0 = RX ready, bit 3 = near-full (>=384 B), bits 2,6 = errors.
+    and @Uart.UART_ERROR_MASK + @Uart.UART_RX_NEAR_FULL + @Uart.UART_RX_READY
     dec a
-    jr z, .gen_recv_hw_byte
-    inc a
-    jp z, .gen_recv_rearm
+    jr z, .gen_recv_hw_byte     ; only RX_READY: fast single-byte drain
+    inc a                       ; recover masked status
+    jr z, .gen_recv_rearm       ; idle (0x00)
+    cp @Uart.UART_RX_NEAR_FULL
+    jr z, .gen_recv_rearm       ; 0x08: synthetic idle status in tests
+    cp @Uart.UART_RX_NEAR_FULL + @Uart.UART_RX_READY
+    jr z, .gen_recv_near_full
+.gen_recv_err:
     call @Uart.uart_latch_rx_error
+.gen_recv_abort:
     jp Wifi_ProtoAbort
+
+.gen_recv_near_full:
+    ; Single RX reader invariant: .capDirect already disarmed IM2 capture (cap_on = 0).
+    push hl                     ; save original remaining bytes
+    push de                     ; save slice start for CRC or clean refusal
+    ld b, 0                     ; room = 256 when H != 0
+    ld a, h
+    or a
+    jr nz, .near_full_go
+    ld b, l                     ; < 256 bytes left: drain exact tail L (1..255)
+.near_full_go:
+    ex de, hl                   ; HL = buffer destination
+    ld e, b                     ; E = room (preserved by uart_read_near_full)
+    call @Uart.uart_read_near_full
+    jr c, .near_full_ok         ; CF=1: clean burst, HL=dst+N, BC=0x133B
+    pop de                      ; restore destination
+    pop hl                      ; restore remaining bytes
+    jr nz, .gen_recv_abort      ; CF=0, NZ: error already latched in uart_rx_errors
+    jp .gen_recv_rearm          ; CF=0, Z: clean <384 B refusal; resume single-byte poll
+.near_full_ok:
+    ex (sp), hl                 ; HL = slice start, stack = [dst+N, orig_rem]
+    ld a, e                     ; A = drained count (0 = 256, or 1..255)
+    call CrcUpdateBurst         ; updates DE', H'=high crc16_table; preserves BC (0x133B)
+    pop de                      ; DE = dst+N
+    pop hl                      ; HL = orig_rem
+    ld a, h
+    or a
+    jr nz, .near_full_dec
+    ld l, a                     ; H==0: drained all L bytes -> HL=0
+    jr .fast_recv_done
+.near_full_dec:
+    dec h                       ; H!=0: drained 256 bytes
+    ld a, h
+    or l
+    jr nz, .gen_recv_status_tx  ; BC is already UART_TX (#133B)
+    ; fall through to .fast_recv_done with HL = 0
     ELSE
     push de
     push hl
@@ -1540,7 +1763,17 @@ recv_no_ui:
     ENDIF
 
 .fast_recv_done:
+    IFNDEF NEXT_UART
+    call ReadIm2Ticks
+    ld bc, (rx_burst)
+    or a
+    sbc hl, bc
+    ld (rx_burst), hl
+    ENDIF
     pop bc
+    IFDEF NEXT_DUAL_RECV
+    nextreg #52, L2_DRV_MMU2
+    ENDIF
     IFDEF NEXT_UART
     call FinishPassivePull      ; discard this block before CRC/SD/another pull
     ENDIF
@@ -1578,10 +1811,56 @@ recv_no_ui:
     exx
     ld (crc_cur), de
     exx
+    IFDEF NEXT_DUAL_RECV
+    ld a, (legacy_flow_mode)
+    or a
+    jr z, .block_ready
+    ; The ESP cuts a block at each TCP segment. Read all of it before the SD
+    ; write: nothing else can arrive then, as the desktop waits for its credit.
+    ld hl, (block_part)
+    add hl, bc
+    ld b, h
+    ld c, l
+    ld (block_part), hl
+    ld a, (fn_buf + 1)
+    cp 'C'
+    jr nz, .small_block_check
+    ld a, b
+    cp #40                      ; 16 KiB banked block full (#4000)
+    jr z, .block_end
+    jr .file_end
+.small_block_check:
+    ld a, c
+    or a
+    jr nz, .file_end
+    ld a, b
+    and ((LEGACY_FLOW_1K_BLOCK_BYTES >> 8) - 1)
+    jr nz, .file_end
+    bit 2, b
+    jr z, .block_end            ; 2 KiB: the buffer is full
+    ld a, (fn_buf + 1)
+    cp 'B'                      ; FB: blocks of 2 KiB, so 1 KiB is half of one
+    jr nz, .block_end
+.file_end:
+    ld hl, (xfer_rem_hi)
+    ld a, h
+    or l
+    jr nz, .block_gathering
+    ld hl, (xfer_rem_lo)
+    or a
+    sbc hl, bc
+    jr z, .block_end
+    jr nc, .block_gathering
+.block_end:
+    ld hl, 0
+    ld (block_part), hl
+.block_ready:
+    ENDIF
     ld a, 1
     ld (xfer_poll_divider), a
 .recv_crc_ready:
     call consumeChunk
+.block_gathering:
     call CheckUserCancel
     IFDEF NEXT_PASSIVE_RECV
         IFDEF NEXT_DUAL_RECV
@@ -1725,6 +2004,9 @@ generic_abort_status:
     ; Do NOT hold DI across esxDOS/ESP — freezes the machine (divMMC needs IF).
     ld sp, stack_top
     ei
+    IFDEF NEXT_DUAL_RECV
+    nextreg #52, L2_DRV_MMU2
+    ENDIF
     push af
     push hl
     push bc
@@ -1761,6 +2043,7 @@ generic_abort_status:
     ld (update_mode), a
 
     ; 3) Restore listen while keeping the final reason visible.
+    call UI.showReconnecting
     pop af
     jr nc, Wifi_FullRestoreWait
     IFDEF NEXT_UART
@@ -1772,14 +2055,29 @@ generic_abort_status:
     jr nc, Wifi_RestoredWait
 Wifi_FullRestoreWait:
     call Wifi_RestoreListen
-    call c, Wifi.init            ; SP was reset: preserve a valid return address
+    ; Same automatic retry as init, without clearing the result on success.
+    IFDEF NEXT_UART
+    call c, Wifi_StartupListen
+    ELSE
+    call c, Wifi_RestoreListen
+    ENDIF
+    jr nc, Wifi_RestoredWait
+    call Wifi.init.err
+    IFDEF NEXT_UART
+    call RestoreSessionBaud
+    ENDIF
+    jp recv                      ; the retry key acknowledged the result
 Wifi_RestoredWait:
+    IFDEF NEXT_UART
+    call RestoreSessionBaud
+    ENDIF
+    call UI.QueueDrawReadyStatus
     call WaitNetworkOrRecv
     ; Only a key returns; network wake jumps straight into the parser.
     call Wifi_FlushSilence
+.flush:
     call Wifi_FlushSilence
-    call UI.QueueDrawShell
-    jp recv
+    jp WaitResetToRecv
 
 ; --- Entry points for abort ---
 
@@ -1801,10 +2099,10 @@ Wifi_PayloadTimeoutAbort:
 Wifi_EnvelopeAbort:
     ld a, (discard_mode)
     cp 4
-    jp z, DropUnrelatedSocket
+    jr z, DropUnrelatedSocket
     call PendingSocketUnrelated
-    jp c, DropUnrelatedSocket
-    jp generic_abort
+    jr c, DropUnrelatedSocket
+    jr Wifi_ProtoAbort
 
 ; CF=1 only for an unattributable socket during WAIT_NEXT. Parser mode/name
 ; alone is insufficient: a BRXQ header must identify the active operation.
@@ -1832,12 +2130,19 @@ PendingSocketUnrelated:
 
 ; Foreign payloads never gain a fresh lease by keeping the UART busy.
 ; Preserve the live receive loop's BC/DE/HL; only AF is scratch.
+; Active receive loops abort immediately on a latched Next UART RX error.
+; Non-receive AT/reply deadlines call CheckDiscardLeaseOnly directly so RX
+; errors fail their caller cleanly instead of unwinding into Wifi_ProtoAbort.
 CheckDiscardLease:
     IFDEF NEXT_UART
     ld a, (@Uart._rx_errors)
     or a
     jr nz, Wifi_ProtoAbort
     ENDIF
+    jp CheckDiscardLeaseOnly
+    ENDIF                       ; BUILD_SEC_RCV
+    IFDEF BUILD_SEC_CORE
+CheckDiscardLeaseOnly:
     ld a, (discard_mode)
     cp 4
     ret nz
@@ -1856,13 +2161,19 @@ CheckDiscardLease:
     pop hl
     jp nc, Wifi_ManifestIdleAbort
     ret
+    ENDIF                       ; BUILD_SEC_CORE
+    IFDEF BUILD_SEC_RCV
 
-; All uncorrelated discard entries share the ordinary per-file size ceiling.
+; Bound a foreign drain to 2 MiB independently of the active queue's budget.
 StartDiscardUnrelated:
-    ld hl, (xfer_rem_lo)
+    ld hl, 0
+    ld de, (xfer_rem_lo)
+    or a
+    sbc hl, de
+    ld hl, #20
     ld de, (xfer_rem_hi)
-    call EsxDOS.checkFileSizeLimit
-    jp c, DropUnrelatedSocket
+    sbc hl, de
+    jr c, DropUnrelatedSocket
     ld a, 4
     ld (discard_mode), a
     ld (hdr_phase), a
@@ -1883,16 +2194,13 @@ DropUnrelatedSocket:
     call ResetActiveSocket
     jp recv_keep_ui_preserve_lease
 
-; BREAK cancels active work; idle BREAK returns to NextZXOS or BASIC.
+; BREAK cancels active work. Returns Z only for BREAK while idle: just the main
+; loop asks then, since elsewhere a reply may be arriving.
 CheckUserCancel:
     call UI.CheckBreak
     ret nz
     call TransferStateActive
-    IFDEF NEXT_UART
-    jp z, ExitToNextZXOS
-    ELSE
-    jp z, ExitToBasic
-    ENDIF
+    ret z
     IFDEF NEXT_UART
     ld a, (pull_ahead)
     or a
@@ -1903,6 +2211,13 @@ CheckUserCancel:
 .cancel_now:
     ENDIF
     jp Wifi_UserCancel
+    ENDIF                       ; BUILD_SEC_RCV
+    IFDEF BUILD_SEC_CORE
+
+AskIdleExit:
+    call UI.AskExit
+    ret c                        ; the next operation draws its own status
+    jp UI.showWaiting
 
     IFDEF NEXT_UART
 ExitToNextZXOS:
@@ -1910,9 +2225,6 @@ ExitToNextZXOS:
     call @Uart.capDisarmSafe    ; NextZXOS gets the pulse interrupt mode back
     ELSE
 ExitToBasic:
-    ld a, (caller_sp + 1)        ; a kept caller's SP is at least #FF01
-    or a
-    ret z                        ; BASIC overlaps this payload: keep listening
     ld sp, stack_top
     ENDIF
     ei
@@ -1970,7 +2282,11 @@ ExitToBasic:
     halt
     djnz .release_wait
 .return:
+    call EsxDOS.homeDrive
     IFDEF NEXT_UART
+    IFDEF NEXT_DUAL_RECV
+    call RxBankFree
+    ENDIF
     call @L2.Free
     jp NEXTZXOS_RETURN_ADDR
     ELSE
@@ -1989,35 +2305,29 @@ ExitToBasic:
     ret
 
     IFDEF NEXT_UART
-msg_status_exit: db "Returning to NextZXOS...", 0
+msg_status_exit: db "Returning to NextZXOS", 0
     ELSE
-msg_status_exit: db "Returning to BASIC...", 0
+msg_status_exit: db "Returning to BASIC", 0
     ENDIF
+    ENDIF                       ; BUILD_SEC_CORE
+    IFDEF BUILD_SEC_RCV
 
 ; Z=0 when local socket/header/manifest state is active; destroys A/B.
 TransferSocketStateActive:
-    ld a, (file_opened)
-    ld b, a
-    ld a, (manifest_mode)
-    or b
-    ld b, a
-    ld a, (hdr_phase)
-    or b
-    ld b, a
-    ld a, (hdr_pos)
-    or b
-    ld b, a
+    push hl
+    call HeaderOrFileActive
+    pop hl
+    ret nz
     ld a, (queue_manifest_loaded)
-    or b
+    or a
     ret
 
 ; Z=0 when any local or global operation state is active; destroys A/B.
 TransferStateActive:
     call TransferSocketStateActive
     ret nz
-    ld b, a
     ld a, (operation_state_active)
-    or b
+    or a
     ret
 
 ResetActiveSocket:
@@ -2036,12 +2346,15 @@ ResetActiveSocket:
 WaitNetworkOrRecv:
     call UI.WaitKeyOrNetwork
     ret nc
+.listen:
     call QueueResetShellState
+    call UI.QueueDrawListeningStatus
     jp recv_keep_ui
 
 WaitKeyResetToRecv:
     call UI.showPressKey
     call UI.WaitKey
+.reset:
     call ResetActiveSocket
     jr WaitResetToRecv
 
@@ -2054,7 +2367,16 @@ WaitResetToRecv:
     call UI.QueueDrawShell
     call UI.ResetTransferStats
     jp recv
+    ENDIF                       ; BUILD_SEC_RCV
+    IFDEF BUILD_SEC_CORE
 
+HeaderOrFileActive:
+    ld hl, manifest_mode        ; four contiguous flags, asserted below
+    jr OrFourBytes
+PayloadRemaining:
+    ld hl, xfer_rem_lo
+OrFourBytes:
+    ld b, 4
 ; HL = start, B = count (> 0). Returns A = bitwise OR of bytes, Z iff all zero, CF = 0.
 ; Destroys HL, B, A. Preserves C, DE.
 OrBytes:
@@ -2064,6 +2386,8 @@ OrBytes:
     inc hl
     djnz .loop
     ret
+    ENDIF                       ; BUILD_SEC_CORE
+    IFDEF BUILD_SEC_RCV
 
 ; =============================================================================
 ; RUTINA GENÉRICA DE ACUMULACIÓN DE FASE
@@ -2074,6 +2398,10 @@ OrBytes:
 ; Modifica: buf_ptr, chunk_work, la variable de posición
 ; Salida: Z=1 si fase completa, Z=0 si faltan datos (ret al caller)
 ; =============================================================================
+accumulate_hdr_pos:
+    ld hl, hdr_pos
+accumulate_hdr:
+    ld de, hdr_buf
 accumulate_phase:
     ld c, (hl)
     ; Calcular bytes restantes = expected - current
@@ -2128,23 +2456,25 @@ accumulate_phase:
 
     IFDEF NEXT_UART
 ; Request the next block before the SD write so it arrives while F_WRITE runs.
-; Only inside a queued file with more payload to come: the sender stops at each
-; file end until it has its reply. HL = data, BC = length; both preserved.
+; Only for passive receive inside a queued file with more payload to come: the
+; sender stops at each file end until it has its reply. Not during a direct SD
+; write, which lost data every time it was tried, and not in active q3f1k mode,
+; where an early credit can leave Recv/SEND OK/+IPD racing the 512 B FIFO.
+; HL = data, BC = length; both preserved.
 PullAhead:
-    ld a, (@Uart.cap_off)
-    ld e, a
-    ld a, (@Uart.cap_on)
-    or e
-    ld e, a
-    ld a, (update_mode)
-    or e
-    IFDEF NEXT_DUAL_RECV
-    ld e, a
-    ld a, (legacy_flow_mode)
-    or e
-    ENDIF
-    ret nz
     push hl
+    ld a, (@Uart.cap_on)
+    ld hl, @Uart.cap_off
+    or (hl)
+    ld hl, @EsxDOS.direct
+    or (hl)
+    ld hl, update_mode
+    or (hl)
+    IFDEF NEXT_DUAL_RECV
+    ld hl, legacy_flow_mode
+    or (hl)
+    ENDIF
+    jr nz, .done
     ld hl, (xfer_rem_hi)
     ld a, h
     or l
@@ -2195,7 +2525,12 @@ OverlapAbort:
 ; LÓGICA DE FASES
 ; =============================================================================
 consumeChunk:
+    IFDEF NEXT_UART
     ld hl, buffer
+    ELSE
+    ld hl, (raw_pending)
+    ld a, h : or high buffer : ld h, a
+    ENDIF
     ld (buf_ptr), hl
     ld (chunk_work), bc
     ld a, (xfer_done) : or a : ret nz
@@ -2205,38 +2540,123 @@ consumeChunk:
     ld a, (hdr_phase)
     or a : jr z, .phase0
     dec a : jr z, .phase1
-    dec a : jr z, .phase2
+    dec a : jp z, .phase2
     dec a : jp z, .phase3
-    jp .payload
+    dec a : jp z, .payload
+    ; Phase 5: 2-byte trailing CRC16 (LE) for T*/X* queued files.
+    ld b, 2
+    ld de, expected_crc
+    ld hl, hdr_pos
+    call accumulate_phase
+    ret nz
+    jp .mark_done
 
 .phase0: ; HEADER (10 bytes -> hdr_buf)
     ld b, 10
-    ld de, hdr_buf
-    ld hl, hdr_pos
-    call accumulate_phase
+    call accumulate_hdr_pos
     ret nz                  ; Faltan datos, volver a esperar chunk
     ; Fase completa
     call validateHeader : jp c, Wifi_EnvelopeAbort
-    ld hl, (xfer_rem_lo) : ld (total_size_lo), hl
-    ld hl, (xfer_rem_hi) : ld (total_size_hi), hl
-    ld a, 1 : ld (hdr_phase), a : jr .loop
+    ld a, 1 : jp .set_phase
 
-.phase1: ; FN MARKER (2 bytes -> fn_buf)
+.phase1: ; FILE MARKER (2 bytes -> fn_buf)
     ld b, 2
     ld de, fn_buf
     ld hl, fn_pos
     call accumulate_phase
     ret nz
+    IFDEF NEXT_UART
+    xor a
+    ld (mask_phase), a
+    ENDIF
+    ld a, (fn_buf) : cp 'F'
+    jr z, .file_marker
+    IFNDEF NEXT_UART
+    cp 'R' : jr z, .queued_marker ; rx1: RN/RL only for a queued file
+    cp 'T' : jp nz, .badFn        ; P2P: TN trailing-CRC only for a queued file
+    ELSE
+    cp 'T' : jr z, .queued_marker ; P2P: TN/TB/TC trailing-CRC queued file
+    cp 'X' : jp nz, .badFn        ; P2P: XN/XB/XC masked trailing-CRC queued file
+    ENDIF
+.queued_marker:
+    ld a, (queue_manifest_loaded)
+    or a : jp z, .badFn
+.file_marker:
+    ld a, (fn_buf+1) : cp 'N'
+    IFDEF NEXT_DUAL_RECV
+    jr z, .marker_ok
+    cp 'B'                       ; b2: a file in blocks of 2 KiB
+    jr z, .marker_ok
+    cp 'C'                       ; b16: a queued file in banked 16 KiB blocks
+    jr z, .marker_b16
+    ; Legacy/PC FT and FX aliases -> normalize to TN / XN (queued files only).
+    ld b, a
+    ld a, (fn_buf)
+    cp 'F'
+    jp nz, .badFn
+    ld a, (queue_manifest_loaded)
+    or a
+    jp z, .badFn
+    ld a, b
+    cp 'T'
+    jr z, .norm_tx
+    cp 'X'
+    jp nz, .badFn
+.norm_tx:
+    ld (fn_buf), a
+    ld a, 'N'
+    ld (fn_buf + 1), a
+    jr .marker_ok
+.marker_b16:
+    ld a, (legacy_flow_mode)
+    or a
+    jp z, .badFn
+    ld a, (rx_bank_pages + 1)
+    or a
+    jp z, .badFn
+    ld a, (queue_manifest_loaded)
+    or a
+    jp z, .badFn
+    jr .marker_ok
+    ENDIF
+    IFNDEF NEXT_UART
+    jr z, .classic_n
+    cp 'T'                       ; FT alias -> normalize to TN (queued files only)
+    jr z, .classic_ft
+    ; FL/RL restores bit 31 as raw length, only for a queued high-bit header.
+    cp 'L' : jp nz, .badFn
+    ld a, (fn_buf) : cp 'T' : jp z, .badFn
+    ld a, (compressed_mode)
+    or a : jp z, .badFn
+    jr .classic_raw_u32
+.classic_ft:
     ld a, (fn_buf) : cp 'F' : jp nz, .badFn
-    ld a, (fn_buf+1) : cp 'N' : jp nz, .badFn
-    ld a, 2 : ld (hdr_phase), a
-    jr .loop
+    ld a, (queue_manifest_loaded) : or a : jp z, .badFn
+    ld hl, 'T' | ('N' << 8)
+    ld (fn_buf), hl
+    jr .classic_raw_u32
+.classic_n:
+    ld a, (fn_buf) : cp 'T' : jr nz, .marker_ok
+.classic_raw_u32:
+    xor a
+    ld (compressed_mode), a
+    ld (probe_mode), a
+    ld hl, (hdr_buf+6) : ld (xfer_rem_hi), hl
+    ELSE
+        IFNDEF NEXT_DUAL_RECV
+        jp nz, .badFn
+        ENDIF
+    ENDIF
+.marker_ok:
+    ld hl, (xfer_rem_lo) : ld (total_size_lo), hl
+    ld hl, (xfer_rem_hi) : ld (total_size_hi), hl
+    ld a, 2
+    jp .set_phase
 
 .phase2: ; META (3 bytes -> hdr_buf reutilizado)
     ld b, 3
-    ld de, hdr_buf
     ld hl, meta_pos
-    call accumulate_phase
+    call accumulate_hdr
     ret nz
     ; Extraer y validar valores. Un manifiesto fija secuencia y total del lote.
     ld a, (hdr_buf)
@@ -2312,6 +2732,7 @@ consumeChunk:
     xor a
     ld (name_pos), a
     ld a, 3
+.set_phase:
     ld (hdr_phase), a
     jp .loop
 
@@ -2332,7 +2753,7 @@ consumeChunk:
     ld a, (probe_mode) : or a : jr z, .p3_normal
 .p3_probe_ack:
     call sendProbeAck
-    jp c, Wifi_ProtoAbort
+    jp c, Wifi_EnvelopeAbort
     call ResetActiveSocket
     ld a, (operation_state_active)
     or a
@@ -2369,13 +2790,15 @@ consumeChunk:
     jp nz, Wifi_ProtoAbort       ; BRZX autoupdate must be a 1/1 transfer
     ld a, 1
     ld (update_mode), a
+    ld (UI.drive_unseen), a      ; no time to read the card with the payload coming
+    call EsxDOS.homeDrive
+    call EsxDOS.getCurrentDir
     call UI.QueueDrawListeningStatus
     xor a
     ld (hdr_pos), a              ; reuse hdr_buf for the payload prefix
     ; UI: show update banner in status
     ld hl, msg_status_updating
-    ld c, UI.ATTR_STATUS_NEUTRAL
-    call Display.showStatus
+    call Display.showStatusNeutral
 .p3_not_upd:
     call IsCancelFrame
     jr nz, .p3_not_cancel
@@ -2398,7 +2821,7 @@ consumeChunk:
     call StartQueueManifest
     IFDEF NEXT_DUAL_RECV
     call SendLegacyFlowCredit
-    jp c, Wifi_ProtoAbort
+    jp c, Wifi_EnvelopeAbort
     ENDIF
     jp .loop
 
@@ -2427,15 +2850,7 @@ consumeChunk:
 .p3_file_checked:
     call ValidateManifestBudget
     jp c, Wifi_ProtoAbort
-    call UI.inkWhite
     call UI.QueueDrawCurrentFile
-    call UI.inkWhite
-
-    ; --- 1. COMPROBACIÓN DE LÍMITE ABSOLUTO (2MB) ---
-    ld hl, (xfer_rem_lo)
-    ld de, (xfer_rem_hi)
-    call EsxDOS.checkFileSizeLimit
-    jr c, .err_size_limit       ; Si Carry=1, saltamos a error de tamaño
 
     ; Manifest queues pre-check their full byte budget while the client is
     ; idle. Checked FWRITE still owns any late disk-full error.
@@ -2451,10 +2866,6 @@ consumeChunk:
     jr .space_ok
 
 ; --- MANEJADORES DE ERROR ---
-
-.err_size_limit:
-    ld hl, msg_err_size
-    jr .diskAbortUnsynced
 
 .err_update_invalid:
     ld hl, msg_err_update
@@ -2481,8 +2892,7 @@ consumeChunk:
     call UI.QueueMarkCurrentError
     call UI.Wifi_UiClearTransferArea
     pop hl
-    ld c, UI.ATTR_STATUS_FAIL
-    call Display.showStatus
+    call Display.showStatusFail
     call BeepError
 
     ; Sin ACK: el PC debe detener la cola igual que en un fallo de CRC.
@@ -2490,10 +2900,10 @@ consumeChunk:
     ; close/re-arm the TCP server before accepting another LAIN header.
     xor a
     ld (update_mode), a
-    call UI.inkWhite
     pop af
     jp c, WaitNetworkResetToRecv
     call ResetActiveSocket
+    call UI.showReconnecting
     jp Wifi_FullRestoreWait
 
 .space_ok:
@@ -2501,7 +2911,7 @@ consumeChunk:
     or a
     jr z, .space_normal_file
     ; --- AUTOUPDATE: always /BIN/BRZX.NEW (never overwrite live until CRC OK) ---
-    ; Accept only a complete target payload within its compiled size limit.
+    ; Accept any 16-bit BRX2/BRN2 container length (>= PAYLOAD_HEADER_LEN, <= #FFFF).
     ld hl, (xfer_rem_hi)
     ld a, h
     or l
@@ -2510,9 +2920,6 @@ consumeChunk:
     ld bc, PAYLOAD_HEADER_LEN
     sbc hl, bc                  ; CF=0 from OR L
     jr c, .err_update_invalid
-    ld bc, PAYLOAD_MAX - PAYLOAD_HEADER_LEN + 1
-    sbc hl, bc                  ; borrow iff size <= PAYLOAD_MAX
-    jr nc, .err_update_size
 .upd_size_ok:
     call EsxDOS.prepareUpdateFile
     jp c, .fileCreateFail
@@ -2525,27 +2932,21 @@ consumeChunk:
     call OpenHierarchicalFile
     jp c, .hierCreateFail
     ld a, 1 : ld (file_opened), a
+    IFDEF NEXT_UART
+    ld a, (@EsxDOS.fhandle)
+    ld hl, (IM2_TICKS)
+    ld ix, @L2.Esx
+    ld c, 0
+    or a
+    call @L2.Far : db L2E_DISK_OPEN
+    ld l, a
+    ld h, c
+    ld (@EsxDOS.fhandle), hl
+    jp c, Wifi_ProtoAbort
+    ENDIF
 .space_opened:
     ; Opened or recoverably rejected: start the same payload timer/credits.
-    call ReadIm2Ticks24
-    ld (UI.xfer_start_frames), hl
-    ld (UI.xfer_start_frames_hi), a
-    ; Reuse the normal 1-second gate without new state or any startup delay:
-    ; backdate only its first timestamp so it expires after ~100 ms. Once that
-    ; sample runs, UI.MaybeUpdateTransferInfo stores "now" and resumes 1 Hz.
-    IFDEF NEXT_UART
-    ld de, UI.INFO_TICK_STEP - UI.INFO_FIRST_TICKS_50
-    ld a, (stats_tick_hz)
-    cp 60
-    jr nz, .first_info_backdate_ready
-    ld de, 60 - UI.INFO_FIRST_TICKS_60
-.first_info_backdate_ready:
-    ELSE
-    ld de, UI.INFO_TICK_STEP - UI.INFO_FIRST_TICKS_50
-    ENDIF
-    or a
-    sbc hl, de
-    ld (last_info_ticks), hl
+    call StartFileTimer
     ld a, (batch_curr)
     cp 1
     jr nz, .session_tick_ready
@@ -2569,20 +2970,46 @@ consumeChunk:
     jp nz, Wifi_ProtoAbort       ; client must wait for the initial credit
     xor a
     ld (hdr_pos), a
-    call sendAck
+    call sendAckFile
     jp c, Wifi_ProtoAbort
 .compression_ready:
     ENDIF
+    ; Zero-byte queued files carry no payload bytes (and no q3f1k block credit).
+    ; Trailing-CRC files (T*/X*) still read their 2-byte CRC in phase 5.
+    call PayloadRemaining
+    jr nz, .enter_payload
+    call EnterTrailingCrcIfNeeded
+    jp c, .loop
+    jp .mark_done
+.enter_payload:
     ; Fase 4: Payload
-    ld a, 4 : ld (hdr_phase), a
     IFDEF NEXT_DUAL_RECV
+    ld a, 4 : ld (hdr_phase), a
     call SendLegacyFlowCredit
     jp c, Wifi_ProtoAbort
-    ENDIF
     jp .loop
+    ELSE
+    jp .payload_phase
+    ENDIF
 
 .payload:
     IFNDEF NEXT_UART
+    ; The speed counts the time that file data takes on the UART, once per
+    ; burst: the decoder comes back here with each block.
+    ld a, (manifest_mode)
+    or a
+    jr nz, .burst_counted
+    ld hl, (rx_burst)
+    ld (rx_burst), a
+    ld (rx_burst + 1), a
+    ld de, (rx_ticks)
+    add hl, de
+    ld (rx_ticks), hl
+    jr nc, .burst_counted
+    ld hl, (rx_ticks + 2)
+    inc hl
+    ld (rx_ticks + 2), hl
+.burst_counted:
     ld a, (compressed_mode)
     or a
     jp nz, CompressedPayload
@@ -2615,6 +3042,16 @@ consumeChunk:
     or a
     jr nz, .discard_only
 
+    IFDEF NEXT_DUAL_RECV
+    ld a, (fn_buf + 1)
+    cp 'C'
+    jr nz, .plain_payload
+    call WriteBankedPayload
+    jp c, Wifi_ProtoAbort
+    jr .update_counters
+.plain_payload:
+    ENDIF
+
     ; Modo normal: CRC + escribir
     ld hl, (buf_ptr)
     ld a, (xfer_poll_divider)
@@ -2623,10 +3060,14 @@ consumeChunk:
     call CrcUpdateBuf
 .payload_crc_ready:
     IFDEF NEXT_UART
+    call UnmaskPayloadIfX
     call PullAhead
-    ENDIF
     call EsxDOS.writeChunkPtr
     jp c, Wifi_ProtoAbort
+    ELSE
+    call WritePayload
+    jp c, Wifi_ProtoAbort
+    ENDIF
 
 .discard_only:
     ; Solo actualizar contadores, no escribir ni CRC
@@ -2634,25 +3075,44 @@ consumeChunk:
 .update_counters:
     call UpdateCountersBC
 
+    ; UpdateCountersBC returns Z for an empty high word. The final render
+    ; already paints the progress and the rate, even for one-chunk files.
+    jr nz, .pending
+    ld hl, (xfer_rem_lo)
+    ld a, h : or l
+    jr nz, .pending
+    call EnterTrailingCrcIfNeeded
+    jr nc, .mark_done
+    ld hl, (chunk_work)
+    or a
+    sbc hl, bc
+    ld (chunk_work), hl
+    jp .loop
+.pending:
     ; Skip progress bar en modo discard
     ld a, (discard_mode)
     or a
     jr nz, .skip_progress
 
     ; BC must be chunk size for UI.MaybeUpdateProgressBar (gate subtract).
-    ; Progress bars share the byte gate; TransferInfo remains about 1 Hz.
+    ; The percentage and file bar share the byte gate. TransferInfo is about
+    ; 1 Hz; on Classic it also adds the due chart columns.
     call UI.MaybeUpdateProgressBar
     call UI.MaybeUpdateTransferInfo  ; Vel/ETA ~1Hz; no VRAM if digits same
 
 .skip_progress:
+    IFNDEF NEXT_UART
+    ret
+    ENDIF
     IFDEF NEXT_DUAL_RECV
+    ld a, (discard_mode)
+    cp 4
+    jr z, .check_xfer_done      ; never credit a rejected foreign socket
     call MaybeLegacyFlowAck
-    jp c, Wifi_ProtoAbort
+    jp c, Wifi_EnvelopeAbort
     ENDIF
 .check_xfer_done:
-    ld hl, xfer_rem_lo
-    ld b, 4
-    call OrBytes
+    call PayloadRemaining
     ret nz
 
 .mark_done:
@@ -2665,8 +3125,17 @@ consumeChunk:
     or a
     jr nz, .discard_complete
 
+    IFDEF NEXT_UART
+    call UI.UpdateTransferInfo  ; first: a small file has no speed until now
     call UI.UpdateProgressBar
-    call UI.UpdateTransferInfo
+    ELSE
+    call ReadXferElapsedTicks32 ; for DrawFileEnd: without the close and reply
+    ld (UI.eta_product), hl
+    ld (UI.eta_product + 2), de
+    call UI.LoadBatchProgress
+    cp b
+    call z, DrawFileEnd         ; the other files draw it after their reply
+    ENDIF
     ; Complete the cached minibar without rebuilding its fixed bitmap.
     call UI.QueueDrawMiniBarCached
 
@@ -2682,8 +3151,7 @@ consumeChunk:
     call EsxDOS.deleteUpdateTemp
     jp c, Wifi_ProtoAbort
     ld hl, msg_err_update
-    ld c, UI.ATTR_STATUS_FAIL
-    call Display.showStatus
+    call Display.showStatusFail
     call BeepError
     call sendNak
     jp c, Wifi_ProtoAbort
@@ -2705,7 +3173,7 @@ consumeChunk:
 .discard_file_er:
     ; No file was opened. Reuse CRC failure accounting and continuation,
     ; without attempting to unlink the manifest's existing destination.
-    call QueueMarkCurrentFail
+    call QueueMarkReceiveFail
     jp recv_no_ui.file_fail_accounted
 .discard_soft_er:
     ; Invalid manifest: an attributable continuation remains fatal.
@@ -2718,8 +3186,7 @@ consumeChunk:
     call BeepError
 
     ld hl, msg_protected_error
-    ld c, UI.ATTR_STATUS_FAIL
-    call Display.showStatus
+    call Display.showStatusFail
     jp WaitKeyResetToRecv
 
 .manifest_payload:
@@ -2733,7 +3200,7 @@ consumeChunk:
     call UpdateCountersBC
     IFDEF NEXT_DUAL_RECV
     call MaybeLegacyFlowAck
-    jp c, Wifi_ProtoAbort
+    jp c, Wifi_EnvelopeAbort
     ENDIF
     jp .check_xfer_done
 
@@ -2784,14 +3251,14 @@ consumeChunk:
     or l
     jr nz, .manifest_folder_status_done
     ld hl, msg_status_preparing_transfer
-    ld c, UI.ATTR_STATUS_NEUTRAL
-    call Display.showStatus
+    call Display.showStatusNeutral
 .manifest_folder_status_done:
     call PrecreateManifestDirs
     jr c, .manifest_invalid
     ; Publish only after SD preparation succeeds. The previous manifest stays
     ; visible until this point; global chrome/footer/bar remain intact.
     call UI.QueueCommitManifestView
+    call UI.QueueDrawListeningStatus
     ; Paint the first Receiving counter while the client is still blocked on
     ; the manifest ACK. Restore batch_curr so the first file metadata remains
     ; sequence 1; its later status call becomes the fast unchanged-state path.
@@ -2800,7 +3267,7 @@ consumeChunk:
     call UI.showStatusReceivingFile
     xor a
     ld (batch_curr), a
-    call sendAck
+    call sendManifestAck
     jp c, Wifi_ProtoAbort
     jp recv_keep_ui
 
@@ -2856,8 +3323,8 @@ consumeChunk:
 
     ; 2. Seguir recibiendo datos pero sin escribir
     ;    Reutilizamos el loop de payload pero sin llamar a writeChunkPtr
-    ld a, 4 : ld (hdr_phase), a     ; Fase payload
-    jp .loop
+.payload_phase:
+    ld a, 4 : jp .set_phase         ; Fase payload
 
 .hier_soft_er:
 
@@ -2866,18 +3333,30 @@ consumeChunk:
     ld (discard_mode), a
     jp .space_opened
 
+    IFNDEF NEXT_UART
+; A finished file's last chart columns, percentage, speed and ETA.
+DrawFileEndUnlessLast:
+    call UI.LoadBatchProgress
+    cp b
+    ret z
+DrawFileEnd:
+    call UI.ChartSample         ; first: UpdateProgressBar completes the chart
+    call UI.UpdateProgressBar
+    ld hl, (UI.eta_product)
+    ld de, (UI.eta_product + 2)
+    jp UI.UpdateTransferInfoAtTicks
+    ENDIF
+
 CleanupRejectedUpdate:
     xor a
     ld (update_mode), a
-    ld (last_bar_blocks), a
+    ld (last_progress), a
+    call UI.QueueMarkCurrentError
     IFDEF NEXT_UART
     call @L2.Far : db L2E_DONE
     ENDIF
     call UI.QueueClearLowerPanel
-    call UI.QueueDrawListeningStatus
-    call QueueResetLocalManifest
-    call ResetActiveSocket
-    jp recv_keep_ui
+    jp WaitNetworkResetToRecv   ; keypress returns to waiting; probe keeps listening
 
 ; Select storage for the LAIN FN currently being parsed. Manifest-backed file
 ; leaves may be 127 bytes and use path_buf temporarily; control-transfer
@@ -2898,16 +3377,19 @@ IsAutoUpdate:
     ld hl, fname_buf
 IsAutoUpdateAtHL:
     ld de, msg_autoupdate_name
-    jr CompareAsciiz
+    jp CompareAsciiz
 
 IsQueueManifest:
     ld hl, fname_buf
     ld de, msg_manifest_name
-    jr CompareAsciiz
+    jp CompareAsciiz
 
 IsCancelFrame:
     ld hl, fname_buf
     ld de, msg_cancel_name
+    jp CompareAsciiz
+    ENDIF                       ; BUILD_SEC_RCV
+    IFDEF BUILD_SEC_CORE
 CompareAsciiz:
 .loop:
     ld a, (de)
@@ -2922,6 +3404,8 @@ CompareAsciiz:
     ld a, (hl)
     or a
     ret
+    ENDIF                       ; BUILD_SEC_CORE
+    IFDEF BUILD_SEC_RCV
 
 ; Carry rejects bad magic, no active operation, or a foreign op_id.
 ValidateCancelPayload:
@@ -2942,23 +3426,31 @@ ValidateCancelPayload:
     scf
     ret
 
-; CF=0 only when the buffered BRXQ body can be attributed to the active op_id.
-; Rejection never accepts these bytes; it only decides whether a setup error is
-; allowed to abort the existing operation or must be isolated as unrelated.
-ManifestMatchesActiveOperation:
+; CF=0 when manifest_ptr >= queue_buf+40 and queue_buf starts with "BRXQ" + v3.
+; Leaves HL = queue_buf + 5 on match.
+CheckBrxqHeader:
     ld hl, (manifest_ptr)
     ld de, queue_buf + QUEUE_MANIFEST_HEADER_BYTES
     or a
     sbc hl, de
-    jr c, .foreign
+    ret c
     ld hl, queue_buf
-    ld de, .magic
+    ld de, ManifestMatchesActiveOperation.magic
     ld b, 5
     call CompareDeHl
-    jr nz, .foreign
+    ret z
+    scf
+    ret
+
+; CF=0 only when the buffered BRXQ body can be attributed to the active op_id.
+; Rejection never accepts these bytes; it only decides whether a setup error is
+; allowed to abort the existing operation or must be isolated as unrelated.
+ManifestMatchesActiveOperation:
+    call CheckBrxqHeader
+    ret c
     ld hl, queue_buf + 18
     jr ValidateCancelPayload.op_id
-.magic: db "BRXQ", QUEUE_MANIFEST_VERSION
+.magic = brxq_magic
 .foreign = ValidateCancelPayload.bad
 
 ; BRXQ v3: resolve manifest path for batch_curr.
@@ -3015,6 +3507,8 @@ OpenHierarchicalFile:
     ld a, @EsxDOS.ESXDOS_INTERNAL_LEAF_MISMATCH
     scf
     ret
+    ENDIF                       ; BUILD_SEC_RCV
+    IFDEF BUILD_SEC_CORE
 
 ; Compare B bytes at DE with HL: Z=1/CF=0 when all match, NZ at the first mismatch.
 ; Shared by the leaf check and the BRXQ/BRXCANCEL magic and op_id checks.
@@ -3026,6 +3520,33 @@ CompareDeHl:
     inc de
     djnz CompareDeHl
     ret
+
+; HL = upper 4 bytes of op_id (queue_buf+22 or operation_state_op_id+4).
+; Returns A = 0 (PC, Z=1), 1 (Classic "P2PT", Z=0), or 5 (Next "P2PX", Z=0),
+; and HL = 2-char ASCII badge ("PC", "ZX", or "NX").
+ClassifySenderTag:
+    ld de, .p2p
+    ld b, 3
+    call CompareDeHl
+    jr nz, .pc
+    ld a, (hl)
+    ld hl, 'Z' | ('X' << 8)
+    sub 'T'
+    jr z, .classic
+    cp 'X' - 'T'
+    jr nz, .pc
+    ld l, 'N'
+.classic:
+    inc a
+    ret
+.pc:
+    ld hl, 'P' | ('C' << 8)
+    xor a
+    ret
+.p2p: db "P2P"
+brxq_magic: db "BRXQ", QUEUE_MANIFEST_VERSION
+    ENDIF                       ; BUILD_SEC_CORE
+    IFDEF BUILD_SEC_RCV
 
 ; Create every directory the accepted manifest needs, while the client is idle
 ; waiting for the manifest ACK. Doing it at file-open time instead drops UART
@@ -3084,9 +3605,14 @@ StartQueueManifest:
     ld a, (operation_state_active)
     or a
     jr nz, .status_done
+    IFNDEF NEXT_UART
+    ; The first manifest starts one clock across opens, all files and gaps.
+    call ReadIm2Ticks32
+    ld (rx_start_ticks), hl
+    ld (rx_start_ticks + 2), de
+    ENDIF
     ld hl, msg_status_manifest
-    ld c, UI.ATTR_STATUS_NEUTRAL
-    call Display.showStatus
+    call Display.showStatusNeutral
 .status_done:
     ld a, 4
     ld (hdr_phase), a
@@ -3128,9 +3654,7 @@ StartCancelFrame:
     ld a, 1
     ld (manifest_mode), a
     ld (cancel_mode), a
-    ld a, 4
-    ld (hdr_phase), a
-    ret
+    jr StartQueueManifest.status_done
 .invalid:
     jp StartDiscardUnrelated
 
@@ -3141,60 +3665,43 @@ ValidateManifestBudget:
     or a
     ret z
 
+    call UI.LoadBatchProgress
+    sub b                        ; A=0 iff this is the last file
     ld hl, (session_bytes_lo)
     ld de, (operation_state_batch_base)
     or a
     sbc hl, de
-    push hl
+    ex de, hl
     ld hl, (session_bytes_hi)
-    ld de, (operation_state_batch_base + 2)
-    sbc hl, de
-    ld b, h
-    ld c, l
-    pop hl
-    ld de, (total_size_lo)
-    add hl, de
-    push hl
-    ld h, b
-    ld l, c
-    ld de, (total_size_hi)
-    adc hl, de
-    jr c, .bad_pop
+    ld bc, (operation_state_batch_base + 2)
+    sbc hl, bc
 
-    ld de, (queue_buf + 8)
-    or a
-    sbc hl, de
-    jr c, .less_high
-    jr nz, .bad_pop
+    ex de, hl
+    ld bc, (total_size_lo)
+    add hl, bc
+    ex de, hl
+    ld bc, (total_size_hi)
+    adc hl, bc
+    jr c, .invalid
 
-    pop hl
-    ld de, (queue_buf + 6)
-    or a
-    sbc hl, de
-    jr c, .less
-    jr nz, .bad
+    ld bc, (queue_buf + 8)
+    sbc hl, bc
+    jr nz, .different
+    ex de, hl
+    ld bc, (queue_buf + 6)
+    sbc hl, bc
+    jr nz, .different
+    ret                         ; exact sum allowed before trailing 0-byte files (CF=0)
 
-    ; Igualdad exacta sólo es válida para el último fichero.
-    call UI.LoadBatchProgress
-    cp b
-    ret z
-    jr .bad
-
-.less_high:
-    pop hl
-.less:
-    ; Antes del último debe quedar presupuesto; el último debe agotarlo.
-    call UI.LoadBatchProgress
-    cp b
-    jr z, .bad
-    or a
+.different:
+    jr nc, .invalid
+    sub 1                        ; smaller sum requires another file
     ret
 
-.bad_pop:
-    pop hl
-.bad:
+.invalid:
     scf
     ret
+
 
 
 ; =============================================================================
@@ -3202,7 +3709,7 @@ ValidateManifestBudget:
 ; =============================================================================
 ValidateUpdatePrefix:
     ld a, (hdr_pos)
-    cp PAYLOAD_HEADER_LEN
+    cp PAYLOAD_PREFIX_LEN
     jr z, .check
 
     push bc
@@ -3211,10 +3718,8 @@ ValidateUpdatePrefix:
     ld hl, (chunk_work)
     push hl
 
-    ld b, PAYLOAD_HEADER_LEN
-    ld de, hdr_buf
-    ld hl, hdr_pos
-    call accumulate_phase
+    ld b, PAYLOAD_PREFIX_LEN
+    call accumulate_hdr_pos
 
     pop hl
     ld (chunk_work), hl
@@ -3223,21 +3728,18 @@ ValidateUpdatePrefix:
     pop bc
 
     ld a, (hdr_pos)
-    cp PAYLOAD_HEADER_LEN
+    cp PAYLOAD_PREFIX_LEN
     jr nz, .ok
 .check:
     ld a, (hdr_buf)
     cp PAYLOAD_JP_OPCODE
     jr nz, .bad
     ld hl, (hdr_buf + PAYLOAD_ENTRY_OFF)
-    ld de, PAYLOAD_ADDR + PAYLOAD_HEADER_LEN
+    ld de, PAYLOAD_CORE_ADDR
     or a
     sbc hl, de
     jr c, .bad
-    ld hl, (total_size_lo)
-    ld de, PAYLOAD_ADDR
-    add hl, de
-    dec hl
+    ld hl, PAYLOAD_ADDR + PAYLOAD_RAM_MAX - 1
     ld de, (hdr_buf + PAYLOAD_ENTRY_OFF)
     or a
     sbc hl, de
@@ -3249,9 +3751,9 @@ ValidateUpdatePrefix:
     jr nz, .bad
     ld hl, (hdr_buf + PAYLOAD_SIG_OFF + 2)
     IFDEF NEXT_UART
-    ld de, 'N' | ('1' << 8)
+    ld de, 'N' | ('2' << 8)
     ELSE
-    ld de, 'X' | ('1' << 8)
+    ld de, 'X' | ('2' << 8)
     ENDIF
     or a
     sbc hl, de
@@ -3296,36 +3798,241 @@ validateHeader:
     ld (xfer_rem_hi), hl
     ld hl, (hdr_buf+8) : ld (expected_crc), hl
     ld hl, #FFFF : ld (crc_cur), hl
-    ld hl, xfer_rem_lo
-    ld b, 4
-    call OrBytes
+    inc hl : ld (done_lo), hl : ld (done_hi), hl
+    call PayloadRemaining
+    ld a, 0
     jr nz, .notProbe
-    ld a, 1 : ld (probe_mode), a : ret
+    ld a, (queue_manifest_loaded)
+    or a
+    ld a, 0
+    jr nz, .notProbe            ; inside a loaded manifest, size==0 is a 0-byte file
+    inc a
 .notProbe:
-    ; BRIDGEZX: SIN CHEQUEO DE TAMAÑO - CONFIAMOS EN ESXDOS
-    xor a : ld (probe_mode), a
-    ld l, a : ld h, a : ld (done_lo), hl : ld (done_hi), hl
+    ld (probe_mode), a
     ret
 
 .badHdr:
     scf : ret
 
+; Set hdr_phase=5, hdr_pos=0 and CF=1 if the active file carries trailing CRC (T*/X*).
+; Preserves BC.
+EnterTrailingCrcIfNeeded:
+    ld a, (manifest_mode)
+    or a
+    ret nz                      ; CF=0 (manifests never carry trailing CRC)
+    ld a, (fn_buf)
+    cp 'T'
+    jr z, .yes
+    IFDEF NEXT_UART
+    cp 'X'
+    jr z, .yes
+    ENDIF
+    or a                        ; CF=0
+    ret
+.yes:
+    xor a
+    ld (hdr_pos), a
+    ld a, 5
+    ld (hdr_phase), a
+    scf
+    ret
+
+    IFDEF NEXT_UART
+; Undo FX/XN/XB/XC wire mask in place using crc16_table low bytes (#E000..#E0FF)
+; after CRC verification and before SD write. Preserves HL and BC.
+UnmaskPayloadIfX:
+    ld a, (fn_buf)
+    cp 'X'
+    ret nz
+    push hl
+    push bc
+    ld a, (mask_phase)
+    ld e, a
+    ld d, high crc16_table
+.loop:
+    ld a, (de)
+    xor (hl)
+    ld (hl), a
+    inc hl
+    inc e
+    dec bc
+    ld a, b
+    or c
+    jr nz, .loop
+    ld a, e
+    ld (mask_phase), a
+    pop bc
+    pop hl
+    ret
+    ENDIF
+
     IFDEF NEXT_DUAL_RECV
-; q3f1k acknowledges each complete non-final 1024-byte block after its consumer
-; has finished, so the sender cannot outrun SD/UI or manifest processing.
-MaybeLegacyFlowAck:
-    ld a, (legacy_flow_mode)
+; Z=1 iff active b16 (FC) file payload (never manifest/cancel/update).
+IsBank16Payload:
+    ld a, (hdr_phase)
+    cp 4
+    ret nz
+    ld a, (manifest_mode)
+    or a
+    ret nz
+    ld a, (fn_buf + 1)
+    cp 'C'
+    ret
+
+; HL = bank_room (1..8192). Clamp HL to xfer_rem - block_part when xfer_rem_hi == 0.
+ClampToFileRemaining:
+    ld de, (xfer_rem_hi)
+    ld a, d
+    or e
+    ret nz
+    push hl
+    ld hl, (xfer_rem_lo)
+    ld de, (block_part)
+    or a
+    sbc hl, de
+    jr c, .keep
+    ld a, h
+    or l
+    jr z, .keep
+    pop de                      ; DE = bank_room
+    push hl
+    or a
+    sbc hl, de
+    pop hl
+    ret c                       ; remaining < bank_room
+    ex de, hl
+    ret
+.keep:
+    pop hl
+    ret
+
+; Flush BC bytes (1..16384) from rx_bank_pages[0..1] to SD in <= MAX_CHUNK
+; (2 KiB) slices via buffer. Always restores MMU2 = L2_DRV_MMU2 before any SD
+; write or return, and preserves BC (total flushed bytes) for UpdateCountersBC.
+WriteBankedPayload:
+    push bc
+    ld hl, #4000
+    ld a, (rx_bank_pages)
+    ld (.cur_page), a
+.slice:
+    ld a, b
+    or c
+    jr z, .done
+    push bc
+    ld a, b
+    cp high MAX_CHUNK
+    jr c, .have_len
+    ld bc, MAX_CHUNK
+.have_len:
+    push bc
+.cur_page = $ + 1
+    ld a, 0
+    nextreg #52, a
+    ld de, buffer
+    ldir
+    nextreg #52, L2_DRV_MMU2
+    pop bc
+    push hl
+    push bc
+    ld hl, buffer
+    ld a, (xfer_poll_divider)
+    or a
+    call z, CrcUpdateBuf
+    call UnmaskPayloadIfX
+    call EsxDOS.writeChunkPtr
+    pop de
+    pop hl
+    pop bc
+    jr c, .fail
+    push hl
+    ld h, b
+    ld l, c
+    or a
+    sbc hl, de
+    ld b, h
+    ld c, l
+    pop hl
+    ld a, h
+    cp #60
+    jr nz, .slice
+    ld h, #40
+    ld a, (rx_bank_pages + 1)
+    ld (.cur_page), a
+    jr .slice
+.done:
+    pop bc
+    ret
+.fail:
+    pop bc
+    ret
+
+; Allocate two 8 KiB NextZXOS pages for b16 (FC) active receive.
+; On success patches probe_b16_suffix to ",b16". On failure frees any partial
+; page and keeps b16 unadvertised (falling back to b2/FB).
+RxBankAlloc:
+    ld a, (rx_bank_pages)
+    or a
+    ret nz
+    call .alloc_one
+    ret nc
+    ld (rx_bank_pages), a
+    call .alloc_one
+    jp nc, RxBankFree
+    ld (rx_bank_pages + 1), a
+    ld hl, ',' | ('b' << 8)
+    ld (probe_b16_suffix), hl
+    ld hl, '1' | ('6' << 8)
+    ld (probe_b16_suffix + 2), hl
+    ret
+.alloc_one:
+    exx
+    ld hl, #0001
+    exx
+    call @L2.Bank
+    ld a, e
+    ret
+    ENDIF                       ; NEXT_DUAL_RECV
+    ENDIF                       ; BUILD_SEC_RCV
+    IFDEF BUILD_SEC_CORE
+    IFDEF NEXT_DUAL_RECV
+
+; Free both b16 pages if allocated. Idempotent and safe when unallocated.
+RxBankFree:
+    ld hl, rx_bank_pages
+    call .free_one
+    ld hl, rx_bank_pages + 1
+.free_one:
+    ld a, (hl)
     or a
     ret z
-    ld hl, xfer_rem_lo
-    ld b, 4
-    call OrBytes
+    ld (hl), 0
+    exx
+    ld e, a
+    ld hl, #0003
+    exx
+    jp @L2.Bank
+    ENDIF                       ; NEXT_DUAL_RECV
+    ENDIF                       ; BUILD_SEC_CORE
+    IFDEF BUILD_SEC_RCV
+    IFDEF NEXT_DUAL_RECV
+
+; q3f1k acknowledges each complete non-final block after its consumer has
+; finished, so the sender cannot outrun SD/UI or manifest processing.
+MaybeLegacyFlowAck:
+    call PayloadRemaining
     ret z
     ld hl, (done_lo)
     ld a, l
     or a
     ret nz
+    ld a, (fn_buf + 1)
+    cp 'C'
     ld a, h
+    jr nz, .small_ack
+    and #3F                     ; 16 KiB boundary (#4000)
+    ret nz
+    jr SendLegacyFlowCredit
+.small_ack:
     and ((LEGACY_FLOW_1K_BLOCK_BYTES >> 8) - 1)
     ret nz
     ; q3f1k is receiver-driven: the client cannot send the next block until
@@ -3340,21 +4047,104 @@ SendLegacyFlowCredit:
     jp sendAck
     ENDIF
 
+    IFNDEF NEXT_UART
+; CRC has covered just this fragment. Keep BC at that size for the counters.
+; Drain the entire pending prefix on a full buffer or the last file byte.
+; Decoded segments and update validation keep their existing write boundaries.
+WritePayload:
+    ld a, (update_mode)
+    or a
+    jp nz, EsxDOS.writeChunkPtr
+    ld a, (compressed_end + 1)
+    or a
+    jp nz, EsxDOS.writeChunkPtr
+    ld de, (xfer_rem_hi)
+    ld a, d : or e
+    jr nz, .more
+    ld de, (xfer_rem_lo)
+    ld a, d : cp b
+    jr nz, .more
+    ld a, e : cp c
+    jr nz, .more
+    ld de, (raw_pending)
+    ld a, d : or e
+    jp z, EsxDOS.writeChunkPtr
+    ex de, hl
+    add hl, bc
+    jr .flush
+.more:
+    ld de, (raw_pending)
+    ld a, d : or e
+    jr nz, .append
+    ; Only the first IPD can contain both a header and some file data.
+    ld a, h : sub high buffer : or l
+    jr z, .append
+    push bc
+    ld de, buffer
+    ldir
+    pop bc
+    ld de, 0
+.append:
+    ex de, hl
+    add hl, bc
+    ld (raw_pending), hl
+    ld a, h : cp high MAX_CHUNK
+    jr z, .flush
+    or a
+    ret
+.flush:
+    push bc
+    ld b, h : ld c, l
+    ld hl, 0 : ld (raw_pending), hl
+    ld hl, buffer
+    call EsxDOS.writeChunkPtr
+    pop bc
+    ret
+    ENDIF
+
 UpdateCountersBC:
     ld de, 0
     IFNDEF NEXT_UART
     ld a, (compressed_end + 1)
     or a
-    jr nz, .wire_done
-    ENDIF
+    call z, AddWireBytes
+    ELSE
     ld hl, (done_lo) : add hl, bc : ld (done_lo), hl
     ld hl, (done_hi) : adc hl, de : ld (done_hi), hl
-.wire_done:
+    ENDIF
     ld hl, (buf_ptr) : add hl, bc : ld (buf_ptr), hl
     ld hl, (xfer_rem_lo) : or a : sbc hl, bc : ld (xfer_rem_lo), hl
     ; DE is still zero from the high-word done update above.
     ld hl, (xfer_rem_hi) : sbc hl, de : ld (xfer_rem_hi), hl
     ret
+
+    IFNDEF NEXT_UART
+; done += BC, with DE = 0 for the carry into the high word.
+AddWireBytes:
+    ld hl, (done_lo) : add hl, bc : ld (done_lo), hl
+    ld hl, (done_hi) : adc hl, de : ld (done_hi), hl
+    ret
+    ENDIF
+
+; Manifest ACK: answer OT/OX for P2P Spectrum senders carrying "P2PT"/"P2PX"
+; in the upper 32 bits of op_id (queue_buf+22..25); PC peers always get OK.
+sendManifestAck:
+    ld hl, queue_buf + 22
+    call ClassifySenderTag
+    jr z, sendAck
+    IFDEF NEXT_UART
+    dec a
+    jr z, .ot
+    ld hl, ox_payload
+    jr sendReply4
+    ENDIF
+.ot:
+    ld hl, ot_payload
+    jr sendReply4
+ot_payload: db "OT", 13, 10, 0
+    IFDEF NEXT_UART
+ox_payload: db "OX", 13, 10, 0
+    ENDIF
 
 sendAck:
     ld hl, ack_payload
@@ -3405,12 +4195,42 @@ WaitUpdateClientClose:
     jp readByteDeadline
 .closed_tail: db ",CLOSED", 0
 
+    IFNDEF NEXT_UART
+sendAckFile:
+    ld a, (fn_buf) : cp 'R' : jr nz, sendAck
+    ld hl, ack_payload
+    jr sendTimedReply
+sendNakFile:
+    ld a, (fn_buf) : cp 'R' : jr nz, sendNak
+    ld hl, nak_payload
+sendTimedReply:
+    ; Between frames hdr_buf is free. Keep the four binary bytes out of ASCIIZ.
+    ld de, hdr_buf
+    ld bc, 4
+    ldir
+    ld hl, rx_ticks
+    ld c, 4
+    ldir
+    ld hl, hdr_buf
+    ld b, 8
+    jr sendReplyN
+    ENDIF
+
 ; Per-file failure but ready for next frame (CRC / recoverable).
 sendNak:
+    IFDEF NEXT_UART
+sendAckFile = sendAck
+sendNakFile = sendNak
+    ENDIF
     ld hl, nak_payload
     ; fall through
 
 sendReply4:
+    IFNDEF NEXT_UART
+    ld b, 4
+sendReplyN:
+    ld a, b : add a, '0' : ld (ack_cipsend_id + 2), a
+    ENDIF
     push hl
     ld a, (socket_id) : ld (ack_cipsend_id), a
     ld hl, ack_cipsend
@@ -3422,7 +4242,13 @@ sendProbeAck:
     push hl
     ld a, (socket_id) : ld (probe_cipsend_id), a
     ld hl, probe_cipsend
+    IFNDEF NEXT_UART
+    ld b, PROBE_REPLY_LEN
+    ENDIF
 sendReplyCommand:
+    IFNDEF NEXT_UART
+    push bc                      ; keep the exact payload count across the prompt
+    ENDIF
     call espSendZ
     jr c, .fail
     ; ESP-AT returns OK then '>'. Use the patient wall-clock transfer deadline:
@@ -3433,7 +4259,7 @@ sendReplyCommand:
     ld c, 1                     ; track start-of-line for ERROR/FAIL/link checks
 .waitPrompt:
     call readByteDeadline
-    jr nc, .fail
+    jr nc, .noPrompt
 .dispatch:
     cp '>' : jr z, .sendPayload
     cp 13 : jr z, .sol
@@ -3446,16 +4272,37 @@ sendReplyCommand:
 .mid:
     ld c, 0
     djnz .waitPrompt
-    jr .fail
+    jr .noPrompt
 .sol:
     ld c, 1
     djnz .waitPrompt
+    IFDEF NEXT_UART
     jr .fail
+    ELSE
+.noPrompt:
+    ; A live +IPD can hide the BREAK prompt beyond the normal reply budget.
+    ; Only CA may drain to the original deadline. If the prompt was lost,
+    ; finish the four-byte reservation before any AT recovery command.
+    pop bc
+    pop hl
+    ld de, cancel_payload
+    or a
+    sbc hl, de
+    scf
+    ret nz
+    ex de, hl
+.cancelPrompt:
+    call readByteDeadline
+    jr nc, espSendReply
+    cp '>'
+    jr nz, .cancelPrompt
+    jr espSendReply
+    ENDIF
 .tryErr:
-    ld hl, .errTail
+    ld hl, checkAtReply.errTail
     jr .trySeq
 .tryFail:
-    ld hl, .failTail
+    ld hl, checkAtReply.failTail
     jr .trySeq
 .tryLink:
     ld hl, .linkTail
@@ -3469,15 +4316,76 @@ sendReplyCommand:
     ld c, 0
     jr .dispatch
 .fail:
+    IFDEF NEXT_UART
+.noPrompt:
+    ELSE
+    pop bc
+    ENDIF
     pop hl
     scf
     ret
 .sendPayload:
+    IFDEF NEXT_UART
     pop hl
     jp espSendZ                  ; no firmware-specific post-send receipt
-.errTail: db "RROR", 0
-.failTail: db "AIL", 0
+    ELSE
+    pop bc
+    pop hl
+    jr espSendReply
+    ENDIF
 .linkTail: db "ink is", 0
+
+    IFNDEF NEXT_UART
+; The ESP may deliver RX while the last reply byte is waiting for TX.
+; Reuse the one-byte cache. With C=0 the UART holds the next byte via CTS.
+espSendReply:
+    push de
+    ld de, @Uart._rx_byte
+    ld c, 1
+    ld a, 64                     ; up to 64 x 16 polls per byte if IM2 stops
+.retry:
+    push af
+    push bc                      ; remember B to detect forward progress
+    call @Uart.duplexSend
+    jr nc, .accepted
+    ld a, (@Uart.uart_tx_failed)
+    or a
+    jr nz, .failed
+    call XferTimeoutPending      ; same absolute deadline as the prompt
+    jr nc, .failed
+    pop af                       ; A = previous B, leave both new cursors intact
+    cp b
+    jr z, .sameByte
+    pop af
+    ld a, 63                     ; first busy window of a different byte
+    jr .retry
+.sameByte:
+    pop af
+    dec a
+    jr nz, .retry
+    scf
+    jr .restore_cache
+.failed:
+    pop af
+    pop af
+    scf
+    jr .restore_cache
+.accepted:
+    pop af
+    pop af
+    or a
+.restore_cache:
+    ld a, c
+    dec a                        ; preserve carry on both exits
+    jr z, .empty
+    ld a, 1
+.empty:
+    ld (@Uart._is_recv), a
+    pop de
+    ret
+    ENDIF
+    ENDIF                       ; BUILD_SEC_RCV
+    IFDEF BUILD_SEC_CORE
 
 ack_cipsend: db "AT+CIPSEND="
     IFNDEF NEXT_UART
@@ -3501,21 +4409,27 @@ probe_payload:
     ENDIF
 probe_version_text:
     include "probe_version.inc"
+    db " q3"
     IFDEF NEXT_DUAL_RECV
-        db " q3"
 probe_flow_suffix: db ',', ',', ','
-    ELSE
-        db " q3"
-        IFNDEF NEXT_UART
-        db ",z1,z2,"
+    db ",b2"
+probe_b16_suffix: db ',', ',', ',', ','
+    ENDIF
+    db ",u32"
+    db ",pair"
+probe_receipt: db "inactive"
+    ASSERT $ - probe_receipt = PAIR_TICKET_LEN
+    IFNDEF NEXT_UART
+    db ",z1,z2,rx1,"
 probe_lfn: db "sfn"                 ; startup selects "lfn" on esxDOS 0.9.0+
-        ENDIF
     ENDIF
     db 13, 10
 probe_payload_end:
 PROBE_REPLY_LEN = probe_payload_end - probe_payload
     ASSERT PROBE_REPLY_LEN <= 64, "Probe metadata reply exceeds the client receive bound"
     db 0
+    ENDIF                       ; BUILD_SEC_CORE
+    IFDEF BUILD_SEC_RCV
 
 ; =============================================================================
 ; GET IP (CIFSR)
@@ -3528,13 +4442,11 @@ getMyIp:
     jr c, .err
     ld b, 255                   ; scan the complete bounded CIFSR response
 .scan:
-    push bc
     call Wifi.readByteAtTimeout
-    pop bc
     jr nc, .timeout_err
     cp '+' : jr nz, .next
     ld hl, .seq_staip          ; '+' already consumed; match the exact tail
-    push bc                    ; matchSeq/readByteShortTimeout uses B for polling
+    push bc                    ; matchSeqDeadline uses C for matching
     call matchSeq
     pop bc
     jr z, .infoStart
@@ -3545,11 +4457,7 @@ getMyIp:
     ld hl, ipAddr
     ld b, 16                    ; 15 chars plus the closing quote
 .copyIpLoop:
-    push bc
-    push hl
-    call Wifi.readByteAtTimeout
-    pop hl
-    pop bc
+    call Wifi.readByteAtTimeout   ; preserves BC and HL on both targets
     jr nc, .timeout_err
     cp '"' : jr z, .finish
     ld (hl), a
@@ -3574,6 +4482,8 @@ getMyIp:
     scf
     ret
 .seq_staip: db "CIFSR:STAIP,\"", 0
+    ENDIF                       ; BUILD_SEC_RCV
+    IFDEF BUILD_SEC_CORE
 
 ; =============================================================================
 ; HELPERS AT/UART
@@ -3587,12 +4497,8 @@ espSendZ:
     IFNDEF NEXT_UART
     ld b, 4
 .es_try:
-    push bc
-    push hl
     ld a, (hl)
-    call @Uart.write
-    pop hl
-    pop bc
+    call @Uart.write            ; Classic preserves BC and HL
     jr nc, .es_ok
     djnz .es_try
     scf                         ; give up this string (caller usually ignores)
@@ -3623,22 +4529,6 @@ espSendCmdZ:
     jr espSendZ
 .crlf = ack_payload + 2
 at_prefix: db "AT", 0
-
-; matchSeq - Match incoming UART bytes against null-terminated string
-; Input: HL = pattern (null-terminated)
-; Output: ZF=1 if matched, ZF=0 if mismatch or timeout
-; Destroys: AF, HL
-matchSeq:
-    ld a, (hl) : or a : ret z    ; end of pattern = match (ZF=1)
-    push hl
-    ld c, a
-    call readByteShortTimeout
-    pop hl
-    jr c, .ms_got
-    or 1 : ret                    ; timeout → force NZ
-.ms_got:
-    cp c : ret nz                 ; mismatch → ZF=0
-    inc hl : jr matchSeq
 
 ; Command acceptance and post-payload delivery are different AT responses.
 checkSendOkErr:
@@ -3691,11 +4581,11 @@ checkAtReply:
     jr .lineEnd
 
 .errStart:
-    ld hl, sendReplyCommand.errTail
+    ld hl, checkAtReply.errTail
     ld b, 4
     jr .matchTail
 .failStart:
-    ld hl, sendReplyCommand.failTail
+    ld hl, checkAtReply.failTail
     ld b, 3
 .matchTail:
     call .readByte
@@ -3742,6 +4632,8 @@ checkAtReply:
     ret
 
 .sendPrefix: db "END "
+.errTail: db "RROR", 0
+.failTail: db "AIL", 0
 ; =============================================================================
 ; UART drain until silence — NetManZX flushInput pattern
 ; =============================================================================
@@ -3754,8 +4646,11 @@ Wifi_FlushSilence:
     IFDEF NEXT_PASSIVE_RECV
     xor a
     ld (passive_ok_owed), a
+    ld d, a
+    ld e, a                     ; 65536 samples: drain 115200 chatter before resetting errors
+    ELSE
+    ld de, 0
     ENDIF
-    ld de, 0                    ; 65536 samples: drain 115200 chatter before resetting errors
     call @Uart.flushBudget
     ret nc
     call @Uart.clearRxErrors
@@ -3763,18 +4658,16 @@ Wifi_FlushSilence:
     ret
     ELSE
     ld bc, 2048            ; hard byte cap (bail if continuous garbage)
+.restartQuiet:
     ld de, 10000           ; silence poll budget (tight loop, no HALTs)
 .flushLoop:
     push bc
-    push de
-    call @Uart.uartRead
-    pop de
+    call @Uart.uartRead    ; Classic preserves DE
     pop bc
     jr nc, .flushQuiet
-    ld de, 10000           ; byte seen → reset silence streak
     dec bc
     ld a, b : or c
-    jr nz, .flushLoop
+    jr nz, .restartQuiet
     ret                    ; cap exhausted
 .flushQuiet:
     dec de
@@ -3824,6 +4717,8 @@ Wifi_EnsureCommandMode:
     ret
 
 .escape: db "+++", 0
+    ENDIF                       ; BUILD_SEC_CORE
+    IFDEF BUILD_SEC_RCV
 
     IFDEF NEXT_UART
 ; Next cold start. A machine soft reset does not reset the ESP, so another
@@ -3979,6 +4874,7 @@ Wifi_RearmServer:
     ld (probe_flow_suffix), hl
     ld a, 'k'
     ld (probe_flow_suffix + 2), a
+    call RxBankAlloc
 .receive_mode_ready:
     ENDIF
     ld hl, msg_at_server_on
@@ -4036,12 +4932,12 @@ Wifi_VerifyServer:
     jr .fail
 
 .maybe_error:
-    ld hl, .error_tail
+    ld hl, checkAtReply.errTail
     call matchSeqDeadline
     jr z, .reply_end
     jr .mismatch
 .maybe_fail:
-    ld hl, .fail_tail
+    ld hl, checkAtReply.failTail
     call matchSeqDeadline
     jr nz, .mismatch
 .reply_end:
@@ -4081,8 +4977,6 @@ Wifi_VerifyServer:
 .fail:
     scf
     ret
-.error_tail: db "RROR", 0
-.fail_tail: db "AIL", 0
     ENDIF
 
 ; =============================================================================
@@ -4196,6 +5090,8 @@ Wifi_ConfigureListen:
     scf
     ret
     ENDIF
+    ENDIF                       ; BUILD_SEC_RCV
+    IFDEF BUILD_SEC_CORE
 
     IFDEF NEXT_UART
 ; Match the complete ESP reset banner under one wall-clock deadline.
@@ -4209,7 +5105,7 @@ Wifi_WaitReady:
     jr nc, .timeout
     cp 'r'
     jr nz, .wait
-    ld hl, recv_no_ui.seq_ready
+    ld hl, seq_ready_core
 .match_tail:
     ld a, (hl)
     or a
@@ -4382,24 +5278,39 @@ WaitTwoFrames:
     halt
     djnz .waitFrame
     ret
+
+; Recover fast baud after an unexpected runtime reset back to 115200.
+RestoreSessionBaud:
+    ld a, (fast_baud_active)
+    or a
+    ret nz
+    ld a, (baud_preference)
+    or a
+    jr nz, .safe
+    call Enable2000000
+    ret c
+    or a
+    ret nz
+.safe:
+    jp Enable230400
     ENDIF
 
 ; =============================================================================
 ; AT COMMAND STRINGS + TABLES
 ; =============================================================================
-seq_closed_tail = WaitUpdateClientClose.closed_tail + 2
+    IFDEF NEXT_UART
+seq_ready_core: db "eady", 0
+    ENDIF
 ; AT-prefixed strings: "AT" sent by espSendAtCmdZ helper, only tail stored here
     IFNDEF NEXT_UART
 msg_at_rst: db "+RST", 0
     ENDIF
-    IFNDEF NEXT_UART
 msg_ate0: db "E0", 0
 msg_cipmode0: db "+CIPMODE=0", 0
 msg_cipmux0: db "+CIPMUX=0", 0
 msg_at_ciprecvmode0: db "+CIPRECVMODE=0", 0
 msg_at_server_off: db "+CIPSERVER=0", 0
 msg_at_cipdinfo: db "+CIPDINFO=0", 0
-    ENDIF
 msg_cipmux: db "+CIPMUX=1", 0
     IFDEF NEXT_PASSIVE_RECV
 msg_at_ciprecvmode1: db "+CIPRECVMODE=1", 0
@@ -4425,6 +5336,20 @@ msg_at_ciprecvdata: db "AT+CIPRECVDATA="
 passive_recv_id: db '0', ",2048", 0
     ENDIF
 
+drainOK:
+    ld e, DRAIN_OK_TRIES        ; uartRead preserves DE; the sole caller ignores DE/flags
+.loop:
+    call @Uart.uartRead
+    jr nc, .no
+    cp 'K' : ret z
+.no:
+    dec e
+    jr nz, .loop
+    ret
+    ENDIF                       ; BUILD_SEC_CORE
+
+    IFDEF BUILD_SEC_RCV
+seq_closed_tail = WaitUpdateClientClose.closed_tail + 2
 ; Command list tables
 cmd_list_basic:
     IFDEF NEXT_DUAL_RECV
@@ -4451,18 +5376,18 @@ SendCmdListCheck:
     pop hl
     jr nc, .loop                  ; OK → next command
     ret                           ; C=1 (error)
+    ENDIF                       ; BUILD_SEC_RCV
 
-drainOK:
-    ld e, DRAIN_OK_TRIES        ; uartRead preserves DE; the sole caller ignores DE/flags
-.loop:
-    call @Uart.uartRead
-    jr nc, .no
-    cp 'K' : ret z
-.no:
-    dec e
-    jr nz, .loop
-    ret
-
+    IFDEF NEXT_UART
+        IFDEF BUILD_SEC_RCV
+            DEFINE NET_UPD_HERE
+        ENDIF
+    ELSE
+        IFDEF BUILD_SEC_UPD
+            DEFINE NET_UPD_HERE
+        ENDIF
+    ENDIF
+    IFDEF NET_UPD_HERE
 ; Reload the installed FINAL without invoking another dot-command. If FINAL
 ; cannot be opened, fall back to BAK before declaring the update unrecoverable.
 ; The copied blob executes from queue_buf while replacing the payload at #8000.
@@ -4474,6 +5399,9 @@ RestartInstalledPayload:
     call @L2.Free
     xor a
     ld (@L2.PAGE_PARK), a
+    ENDIF
+    IFDEF NEXT_DUAL_RECV
+    call RxBankFree
     ENDIF
     IFNDEF NEXT_UART
     ; The reloaded payload keeps returning to this BASIC caller.
@@ -4493,11 +5421,7 @@ RestartInstalledPayload:
     ld a, (baud_preference)
     or a
     jr z, .copy_port
-    ld hl, .fast
-    cp BAUD_PREF_FAST
-    jr z, .copy_option
     ld hl, .safe
-.copy_option:
     ld bc, 6
     ldir
 .copy_port:
@@ -4509,28 +5433,11 @@ RestartInstalledPayload:
     ld de, queue_buf
     ld bc, restart_blob_end - restart_blob_src
     ldir
-    ; Cache the existing message's glyphs beside the relocated code before
-    ; any payload byte (including the font/renderer) can be replaced.
-    ld hl, EsxDOS.msg_upd_ren
+    ; Cache all glyphs before F_READ can replace the renderer.
     ld de, restart_blob_src.error_glyphs
-    ld b, EsxDOS.msg_upd_ren_length
-.cache_error:
-    ld a, (hl)
-    inc hl
-    push hl
-    push bc
-    push de
-    call Display.decompressChar
-    pop de
-    ld hl, Display.glyph_buf
-    ld bc, 8
-    ldir
-    pop bc
-    pop hl
-    djnz .cache_error
+    call EsxDOS.expandReloadMessage
     jp queue_buf
     IFDEF NEXT_UART
-.fast: db "-fast "
 .safe: db "-safe "
     ENDIF
 
@@ -4551,7 +5458,7 @@ restart_blob_src:
     jr nc, .opened
     ld hl, @EsxDOS.path_update_bak
     call .open
-    jr c, .fatal
+    jp c, .fatal
 .opened:
     ld (.handle), a
 
@@ -4559,50 +5466,304 @@ restart_blob_src:
     ld (.read_ptr), hl
     ld bc, PAYLOAD_HEADER_LEN
     call .read_exact
-    jr c, .fatal
+    jp c, .fatal
 
     ld a, (PAYLOAD_ADDR)
     cp PAYLOAD_JP_OPCODE
-    jr nz, .fatal
+    jp nz, .fatal
     ld hl, PAYLOAD_ADDR + PAYLOAD_SIG_OFF
     ld de, .signature
     ld b, 4
 .sig_loop:
     ld a, (de)
     cp (hl)
-    jr nz, .fatal
+    jp nz, .fatal
     inc hl
     inc de
     djnz .sig_loop
 
+    ld a, (PAYLOAD_ADDR + SEC_COUNT_OFF)
+    or a
+    jp z, .fatal
+    cp MAX_SECTIONS + 1
+    jp nc, .fatal
+    ld (.sec_left), a
+    ; table_bytes = sec_count * 12 (max 96), hdr_end = 27 + table_bytes (max 123)
+    add a, a
+    add a, a
+    ld c, a
+    add a, a
+    add a, c
+    ld b, 0
+    ld c, a                       ; BC = table_bytes
+    add a, PAYLOAD_HEADER_LEN
+    ld (.hdr_end), a
+    ld e, a
+    ld d, 0
     ld hl, (PAYLOAD_ADDR + PAYLOAD_LEN_OFF)
-    push hl
-    ld de, PAYLOAD_MAX
-    scf
-    sbc hl, de                     ; borrow iff length <= PAYLOAD_MAX
-    pop hl
-    jr nc, .fatal
-    push hl
-    ld de, PAYLOAD_ADDR
-    add hl, de                     ; no carry: PAYLOAD_ADDR + PAYLOAD_MAX < #10000
-    dec hl
-    ld de, (PAYLOAD_ADDR + PAYLOAD_ENTRY_OFF)
+    or a
     sbc hl, de
-    jr c, .fatal                   ; .fatal never returns: the pushed length is moot
-    ex de, hl
-    ld de, PAYLOAD_ADDR + PAYLOAD_HEADER_LEN
-    sbc hl, de                     ; CF=0 from the previous SBC
-    jr c, .fatal
-    pop hl
-    ld de, PAYLOAD_HEADER_LEN
-    sbc hl, de                     ; CF=0 from the previous SBC
-    jr c, .fatal
-    jr z, .loaded
-    push hl : pop bc
-    ld hl, PAYLOAD_ADDR + PAYLOAD_HEADER_LEN
+    jp c, .fatal                  ; total_file_size < hdr_end
+
+    ld hl, PAYLOAD_ADDR + SEC_TABLE_OFF
     ld (.read_ptr), hl
     call .read_exact
-    jr c, .fatal
+    jp c, .fatal
+
+    xor a
+    ld (.loaded_mask), a
+    ld (.loaded_span_cnt), a
+    ld hl, PAYLOAD_ADDR + SEC_TABLE_OFF
+    ld (.sec_ptr), hl
+
+.sec_loop:
+    ld hl, (.sec_ptr)
+    ld a, (hl)
+    ld (.sec_id), a
+    inc hl
+    ld a, (hl)
+    ld (.sec_flags), a
+    inc hl
+    and SEC_FLAG_BOOT + SEC_FLAG_RECV
+    jp z, .sec_next
+
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    ld (.sec_off), de
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    ld (.sec_disk), de
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    ld (.sec_addr), de
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    ld (.sec_raw), de
+    ld e, (hl) : inc hl : ld d, (hl)
+    ld (.sec_crc), de
+
+    ; Validate canonical section ID, non-ZX0 flags, mode allow-mask, and no duplicate ID.
+    ld a, (.sec_id)
+    cp 6
+    jp nc, .fatal
+    ld e, a
+    ld d, 0
+    ld hl, .sec_expected_flags
+    add hl, de
+    ld a, (.sec_flags)
+    and ~SEC_FLAG_ZX0
+    cp (hl)
+    jp nz, .fatal
+    ld a, (.sec_id)
+    inc a
+    ld b, a
+    xor a
+    scf
+.calc_bit:
+    rla
+    djnz .calc_bit
+    ld (.sec_bit), a
+    IFDEF NEXT_UART
+    and SEC_BIT_CORE | SEC_BIT_UART_HI | SEC_BIT_RCV
+    ELSE
+    and SEC_BIT_CORE | SEC_BIT_RCV | SEC_BIT_INIT
+    ENDIF
+    jp z, .fatal
+    ld a, (.loaded_mask)
+    ld hl, .sec_bit
+    and (hl)
+    jp nz, .fatal
+
+    ; Validate disk_size vs raw_size (exact for raw, 0 < disk < raw for ZX0)
+    ld hl, (.sec_disk)
+    ld de, (.sec_raw)
+    ld a, (.sec_flags)
+    and SEC_FLAG_ZX0
+    jr nz, .chk_zx0
+    or a
+    sbc hl, de
+    jp nz, .fatal
+    jr .chk_file
+.chk_zx0:
+    ld a, h
+    or l
+    jp z, .fatal
+    or a
+    sbc hl, de
+    jp nc, .fatal
+.chk_file:
+    ; File bounds: file_off >= hdr_end and file_off + disk_size <= total_len
+    ld hl, (.sec_off)
+    ld a, (.hdr_end)
+    ld e, a
+    ld d, 0
+    or a
+    sbc hl, de
+    jp c, .fatal
+    ld hl, (.sec_off)
+    ld de, (.sec_disk)
+    add hl, de
+    jp c, .fatal
+    ex de, hl
+    ld hl, (PAYLOAD_ADDR + PAYLOAD_LEN_OFF)
+    or a
+    sbc hl, de
+    jp c, .fatal
+
+    ; RAM bounds: PAYLOAD_CORE_ADDR <= load_addr and end_bound <= PAYLOAD_ADDR + PAYLOAD_RAM_MAX
+    ld hl, (.sec_addr)
+    ld de, PAYLOAD_CORE_ADDR
+    or a
+    sbc hl, de
+    jp c, .fatal
+    ld hl, (.sec_addr)
+    ld de, (.sec_raw)
+    add hl, de
+    jp c, .fatal
+    ld (.sec_raw_end), hl
+    ld a, (.sec_flags)
+    and SEC_FLAG_ZX0
+    jr z, .chk_ram_ceil
+    ld de, ZX0_INPLACE_DELTA
+    add hl, de
+    jp c, .fatal
+.chk_ram_ceil:
+    ld (.sec_span_end), hl
+    ex de, hl
+    ld hl, PAYLOAD_ADDR + PAYLOAD_RAM_MAX
+    or a
+    sbc hl, de
+    jp c, .fatal
+    ex de, hl
+    ld de, (.sec_disk)
+    or a
+    sbc hl, de
+    ld (.sec_stage), hl
+
+    ; Reject overlap between [sec_addr, sec_span_end) and prior active [start, raw_end).
+    ld a, (.loaded_span_cnt)
+    cp 4
+    jp nc, .fatal
+    or a
+    jr z, .span_append
+    ld b, a
+    ld hl, .loaded_spans
+.span_chk:
+    push bc
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    push hl
+    ld hl, (.sec_span_end)
+    or a
+    sbc hl, de
+    pop hl
+    jr c, .span_next_skip
+    jr z, .span_next_skip
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    push hl
+    ex de, hl
+    ld de, (.sec_addr)
+    or a
+    sbc hl, de
+    pop hl
+    jr c, .span_ok
+    jr z, .span_ok
+    pop bc
+    jp .fatal
+.span_next_skip:
+    inc hl
+    inc hl
+.span_ok:
+    pop bc
+    djnz .span_chk
+.span_append:
+    ld a, (.loaded_span_cnt)
+    add a, a
+    add a, a
+    ld e, a
+    ld d, 0
+    ld hl, .loaded_spans
+    add hl, de
+    ld de, (.sec_addr)
+    ld (hl), e : inc hl : ld (hl), d : inc hl
+    ld de, (.sec_raw_end)
+    ld (hl), e : inc hl : ld (hl), d
+    ld hl, .loaded_span_cnt
+    inc (hl)
+
+    ; CORE must contain entry point (#8001..#8002)
+    ld a, (.sec_id)
+    cp SEC_CORE
+    jr nz, .sec_seek
+    ld hl, (PAYLOAD_ADDR + PAYLOAD_ENTRY_OFF)
+    ld de, (.sec_addr)
+    or a
+    sbc hl, de
+    jp c, .fatal
+    ld de, (.sec_raw)
+    or a
+    sbc hl, de
+    jp nc, .fatal
+
+.sec_seek:
+    ld bc, (.sec_disk)
+    ld a, b
+    or c
+    jr z, .sec_crc_check
+    ld a, (.handle)
+    ld bc, 0
+    ld de, (.sec_off)
+    ld l, b
+    ld ix, 0
+    ld iy, #5C3A
+    rst #8 : db #9F               ; ESX_FSEEK from start (L + IXL = 0)
+    jp c, .fatal
+    ld hl, (.sec_stage)
+    ld (.read_ptr), hl
+    ld bc, (.sec_disk)
+    call .read_exact
+    jp c, .fatal
+
+.sec_crc_check:
+    ld hl, (.sec_stage)
+    ld bc, (.sec_disk)
+    call .crc16_buf
+    ld hl, (.sec_crc)
+    or a
+    sbc hl, de
+    jp nz, .fatal
+    ld a, (.sec_flags)
+    and SEC_FLAG_ZX0
+    jr z, .sec_mark
+    ld hl, (.sec_stage)
+    ld de, (.sec_addr)
+    call .dzx0_v2
+    ld hl, (.sec_addr)
+    ld bc, (.sec_raw)
+    add hl, bc
+    or a
+    sbc hl, de
+    jp nz, .fatal
+
+.sec_mark:
+    ld a, (.sec_bit)
+    ld hl, .loaded_mask
+    or (hl)
+    ld (hl), a
+
+.sec_next:
+    ld hl, (.sec_ptr)
+    ld de, SEC_ENTRY_SIZE
+    add hl, de
+    ld (.sec_ptr), hl
+    ld hl, .sec_left
+    dec (hl)
+    jp nz, .sec_loop
+
+    ld a, (.loaded_mask)
+    IFDEF NEXT_UART
+    and SEC_BIT_CORE | SEC_BIT_UART_HI | SEC_BIT_RCV
+    cp SEC_BIT_CORE | SEC_BIT_UART_HI | SEC_BIT_RCV
+    ELSE
+    and SEC_BIT_CORE | SEC_BIT_RCV | SEC_BIT_INIT
+    cp SEC_BIT_CORE | SEC_BIT_RCV | SEC_BIT_INIT
+    ENDIF
+    jp nz, .fatal
 
 .loaded:
     ld a, (.handle)
@@ -4645,9 +5806,7 @@ restart_blob_src:
     ld e, #C0 + (32 - EsxDOS.msg_upd_ren_length) / 2
     ld c, EsxDOS.msg_upd_ren_length
 .draw_char:
-    ld d, #50
     call .draw_half
-    ld d, #50
     set 5, e
     call .draw_half
     res 5, e
@@ -4673,6 +5832,7 @@ restart_blob_src:
     jr .stop
     ENDIF
 .draw_half:
+    ld d, #50
     ld b, 4
 .draw_scan:
     ld a, (hl)
@@ -4723,15 +5883,39 @@ restart_blob_src:
     rst #8 : db #9A               ; ESX_FOPEN
     ret
 
+.crc16_buf:
+    include "crc16_fast.inc"
+.dzx0_v2:
+    include "dzx0_v2.inc"
+
 .signature:
     IFDEF NEXT_UART
-    db "BRN1"
+    db "BRN2"
     ELSE
-    db "BRX1"
+    db "BRX2"
     ENDIF
 .handle: db 255
 .read_ptr: dw 0
-.args:                           ; "!-fast 65535" + NUL, outside the copied blob
+.sec_ptr: dw 0
+.sec_left: db 0
+.sec_id: db 0
+.sec_flags: db 0
+.hdr_end: db 0
+.loaded_mask: db 0
+.sec_bit: db 0
+.loaded_span_cnt: db 0
+.loaded_spans: ds 16
+.sec_raw_end: dw 0
+.sec_span_end: dw 0
+.sec_expected_flags:
+    db SEC_FLAG_BOOT, SEC_FLAG_RECV, SEC_FLAG_SEND, SEC_FLAG_RECV, SEC_FLAG_ONDEMAND, SEC_FLAG_BOOT
+.sec_off: dw 0
+.sec_disk: dw 0
+.sec_addr: dw 0
+.sec_raw: dw 0
+.sec_crc: dw 0
+.sec_stage: dw 0
+.args:                           ; "!-safe 65535" + NUL, outside the copied blob
 .error_glyphs = .args + 13
     ENT
 restart_blob_end:
@@ -4742,7 +5926,12 @@ restart_blob_end:
     ASSERT restart_blob_src.error_glyphs + EsxDOS.msg_upd_ren_length * 8 <= CALLER_PARK, "Reload glyphs overlap the parked caller!"
     ASSERT CALLER_PARK + 1 + CALLER_CTX_SIZE <= queue_buf + QUEUE_BUF_SIZE, "Parked caller exceeds queue buffer!"
     ENDIF
+    ENDIF                       ; NET_UPD_HERE
+    IFDEF NET_UPD_HERE
+        UNDEFINE NET_UPD_HERE
+    ENDIF
 
+    IFDEF BUILD_SEC_CORE
 ; =============================================================================
 ; MENSAJES DE ERROR DE PROTOCOLO / DISCO
 ; =============================================================================
@@ -4758,7 +5947,6 @@ msg_status_cancel: db "Cancelled", 0
 msg_err_full: db "SD full", 0
 msg_err_disk_query: db "SD check err", 0
 msg_status_updating: db "UPDATING SERVER...", 0
-msg_err_size: db "File >2MB", 0
 msg_err_update: db "Bad BRZX image", 0
 msg_err_update_size: db "BRZX too large", 0
 msg_protected_error: db "Protected dir", 0
@@ -4800,26 +5988,28 @@ passive_retry_count = manifest_ptr + 2
 passive_recovery_used = passive_retry_count + 1
 passive_ok_owed     = passive_recovery_used + 1
 pull_ahead          = passive_ok_owed + 1       ; PULL_IDLE/PENDING/CANCELLED
-recv_zero_end       = pull_ahead + 1
+block_part          = pull_ahead + 1            ; bytes of an unfinished q3f1k block
+recv_zero_end       = block_part + 2
     ELSE
 compressed_mode    = manifest_ptr + 2
 compressed_left    = compressed_mode + 1
 compressed_ptr     = compressed_left + 2
 compressed_end     = compressed_ptr + 2
-recv_zero_end      = compressed_end + 2
+raw_pending        = compressed_end + 2
+recv_zero_end      = raw_pending + 2
     ENDIF
     ASSERT file_opened == manifest_mode + 1 && hdr_phase == file_opened + 1 && hdr_pos == hdr_phase + 1
     ASSERT fn_pos == hdr_pos + 1 && name_pos == fn_pos + 1
     ASSERT xfer_rem_hi == xfer_rem_lo + 2
 
 ; --- Variables NOT cleared on recv ---
-; last_bar_blocks MUST survive recv_keep_ui between queue files (else full bar
-; redraw via slow font decompress floods UART and aborts the next transfer).
-last_bar_blocks: db 0
+; Percentage in the Classic status. It survives recv_keep_ui between queue files.
+last_progress: db 0
 batch_curr: db 0
 batch_total: db 0
     IFDEF NEXT_DUAL_RECV
 legacy_flow_mode: db 0
+rx_bank_pages: db 0, 0
     ENDIF
     IFDEF NEXT_PASSIVE_RECV
 passive_line_start: db 1
@@ -4835,9 +6025,19 @@ fname_buf = #7F14      ; 13 bytes
 ipAddr    = #7F21      ; 16 bytes
 
 ; --- Variables en RAM no inicializada (#7F80+) ---
+    IFNDEF NEXT_UART
+; Ticks of the current file behind every speed on Classic: only while the UART
+; transfers file data (receive and send). TIME and ETA keep elapsed time.
+rx_ticks          = #7F82   ; 4 bytes
+rx_burst          = #7F7E   ; 2 bytes: start of the block being transferred, then its ticks
+    ENDIF
 tmp_take          = #7F81   ; 1 byte (reserved; accumulate_phase now keeps take in A)
 total_size_lo     = #7F8A   ; 2 bytes
 total_size_hi      = #7F8C   ; 2 bytes
+    IFDEF NEXT_UART
+mask_phase        = #7F8E   ; 1 byte: mod-256 wire unmask offset for X* files
+    ENDIF
 xfer_poll_divider  = #7F8F   ; sample BREAK/tick timeout every 256 polls
+    ENDIF                       ; BUILD_SEC_CORE
 
     endmodule

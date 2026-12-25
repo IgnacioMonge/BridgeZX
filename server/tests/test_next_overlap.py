@@ -7,6 +7,7 @@ Run `make -C server next-poc` first.
 """
 
 import re
+import sys
 import unittest
 from collections import deque
 from pathlib import Path
@@ -16,7 +17,10 @@ try:
 except ImportError:  # the cycle-level CPU model is optional
     z80 = None
 
-BUILD = Path(__file__).resolve().parents[1] / "build/next"
+SERVER = Path(__file__).resolve().parents[1]
+if str(SERVER) not in sys.path:
+    sys.path.insert(0, str(SERVER))
+BUILD = SERVER / "build/next"
 MS = 28_000  # T-states per millisecond at 28 MHz
 FRAME = 20 * MS
 BYTE = 140  # 2 Mbaud, ten bits per byte
@@ -52,7 +56,7 @@ def payload(count: int) -> bytes:
 
 
 class Receiver:
-    def __init__(self, data: bytes, **faults):
+    def __init__(self, data: bytes, *, mode: str = "recv", **faults):
         self.data, self.faults = data, faults
         self.cpu = cpu = z80.Z80Machine()
         self.symbols = {
@@ -63,19 +67,16 @@ class Receiver:
                 re.M,
             )
         }
-        cpu.set_memory_block(0x8000, (BUILD / "brzxn.bin").read_bytes())
+        from pack_container import listing_z80n_addresses, materialize_ram_image
+        cpu.set_memory_block(
+            0x8000, materialize_ram_image((BUILD / "brzxn.bin").read_bytes(), mode=mode)
+        )
         cpu.set_memory_block(DELAY, bytes.fromhex("1b7ab320fb"))
         # Z80N opcodes the CPU model lacks: swapnib, add hl,a, nextreg.
-        self.z80n = {
-            int(address, 16)
-            for address in re.findall(
-                r"^\s*\d+[+ ]*([0-9A-F]{4}) ED (?:23|31|91|92)\b",
-                (BUILD / "brzxn-audit.lst").read_text(
-                    encoding="utf-8", errors="replace"
-                ),
-                re.M,
-            )
-        }
+        self.z80n = listing_z80n_addresses(
+            (BUILD / "brzxn-audit.lst").read_text(encoding="utf-8", errors="replace"),
+            mode=mode,
+        )
         image, slot = self.at("Wifi.setup_im2.isr_data"), self.at("Wifi.IM2_ISR")
         end = self.at("Wifi.setup_im2.isr_end")
         self.z80n |= {slot + a - image for a in self.z80n if image <= a < end}
@@ -507,7 +508,7 @@ class NextOverlap(unittest.TestCase):
     def test_send_disarms_and_empties_capture_before_parsing_arguments(self):
         for armed in (0, 0xF3, 0xF2):
             with self.subTest(armed=armed):
-                model = Receiver(b"")
+                model = Receiver(b"", mode="send")
                 cpu = model.cpu
                 base = model.at("Uart.CAP_BASE")
                 # Unread bytes may remain even with near-full disabled.
@@ -529,8 +530,8 @@ class NextOverlap(unittest.TestCase):
                 self.assertEqual(cpu.hl, 0x6000)
                 self.assertTrue(cpu.iff1)
 
-    def test_exact_two_mib_passes_crc_with_capture_ram_left_dirty(self):
-        data = payload(2 * 1024 * 1024)
+    def test_over_two_mib_passes_crc_with_capture_ram_left_dirty(self):
+        data = payload(2 * 1024 * 1024 + 1)
         expected_crc = crc16(data)
         model = Receiver(data)
         start = model.at("Sender.host_buf")
@@ -543,8 +544,8 @@ class NextOverlap(unittest.TestCase):
 
         self.assertEqual(model.receive(seconds=60), "complete")
         self.assertEqual(model.file, data)
-        self.assertEqual(model.writes, 1024)
-        self.assertEqual(model.arms, 1023)
+        self.assertEqual(model.writes, 1025)
+        self.assertEqual(model.arms, 1024)
         self.assertNotEqual(model.cpu.memory[start:end], scratch)
         self.assertEqual(model.overflows, 0)
         self.assertTrue(model.quiet())
@@ -746,6 +747,43 @@ class NextOverlap(unittest.TestCase):
         self.assertEqual(model.peek("Wifi.active_socket_id"), 0xFF)
         self.assertEqual(model.peek("Wifi.pull_ahead"), 0)
         self.assertEqual(model.peek("Wifi.passive_ok_owed"), 0)
+
+    def test_near_full_burst_drains_28mhz_fifo_without_overflow(self):
+        for size in (BLOCK, 1460, 200, 199):
+            with self.subTest(size=size):
+                chunk = payload(size)
+                model = Receiver(chunk)
+                model.call("Wifi.CrcInitTable")
+                model.poke("Wifi.crc_cur", 0xFFFF, 2)
+                if size >= 384:
+                    # Pre-fill to the 384-byte near-full threshold and feed remaining bytes
+                    # faster than 2 Mbaud (115 T/byte vs 140 T/byte) across the chunk.
+                    model.fifo.extend(chunk[:384])
+                    for index, byte in enumerate(chunk[384:]):
+                        model.pending.append((model.now + (index + 1) * 115, byte))
+                    expected_left = 0
+                else:
+                    # Pre-fill chunk plus trailing framing bytes to stay >= 384 B after byte 0
+                    # so .near_full_tail executes without touching the bytes beyond chunk.
+                    trailing = bytes([0xAA] * (385 - size))
+                    model.fifo.extend(chunk + trailing)
+                    expected_left = len(trailing)
+
+                cpu = model.cpu
+                cpu.sp = model.at("stack_top")
+                cpu.hl = size
+                cpu.pc = model.at("Wifi.recv_no_ui.readChunk")
+                done = model.at("Wifi.recv_no_ui.fast_recv_done")
+                model.stops[done] = "chunk_done"
+                cpu.set_breakpoint(done)
+                self.assertEqual(model.run(), "chunk_done")
+                self.assertEqual(model.overflows, 0)
+                self.assertEqual(model.peek("Uart._rx_errors"), 0)
+                buf_addr = model.at("buffer")
+                self.assertEqual(bytes(cpu.memory[buf_addr : buf_addr + size]), chunk)
+                self.assertEqual(cpu.alt_de, crc16(chunk))
+                self.assertEqual(model.peek("Wifi.crc_cur", 2), 0xFFFF)
+                self.assertEqual(len(model.fifo), expected_left)
 
 
 if __name__ == "__main__":

@@ -25,17 +25,14 @@ class TestNextInterruptContract(unittest.TestCase):
         baud = source.split("setBaudFromTable:", 1)[1].split(
             "clearRxErrors:", 1
         )[0]
-        core = (SERVER.parent / "vendor/UartZX/src/next_core.inc").read_text(encoding="utf-8")
 
-        self.assertIn("call uart_init", init)
-        self.assertLess(init.index("ei"), init.index("halt"))
+        self.assertLess(init.index("call uart_init"), init.index("\n    ei"))
+        self.assertLess(init.index("\n    ei"), init.index("\n    halt"))
         self.assertIn("ld hl, uart_baud_115200", wrapper)
         self.assertIn("ld hl, uart_baud_230400", wrapper)
         self.assertIn("ld hl, uart_baud_2000000", wrapper)
         self.assertIn("jr setBaudFromTable", wrapper)
         self.assertIn("call uart_set_baud", baud)
-        self.assertIn("uart_set_baud:", core)
-        self.assertIn("jp po, uart_set_baud_index", core)
 
     def test_cold_esp_reset_runs_after_im2_is_live(self):
         boot = BOOT.read_text(encoding="utf-8")

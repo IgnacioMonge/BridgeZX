@@ -8,11 +8,13 @@ from test_sender_execution import SERVER, SenderCpu
 CFG = "/DOT/BRZXN.CFG"
 PENDING, BACKUP = "/DOT/BRZXN.CFN", "/DOT/BRZXN.CFB"
 OPEN, CLOSE, READ, WRITE, UNLINK, RENAME = 0x9A, 0x9B, 0x9D, 0x9E, 0xAD, 0xB0
+GETSETDRV = 0x89
 
 
 class NextLoaderCpu(SenderCpu):
     TARGET = "next/brzxn"
     DRIVE = "$"
+    default = "D"  # the receiving drive need not be the system one
 
     def __init__(self, files=None, *, writable=True, write_count=None,
                  write_error=False, close_error=False, read_error=False,
@@ -133,6 +135,16 @@ class NextLoaderCpu(SenderCpu):
             self.f = int(self.runtime_error == "read")
             return
         call = self.mem[(self.pc + 1) & 0xFFFF]
+        if self.mem[self.pc] == 0xCF and call == GETSETDRV:
+            self.pc += 2
+            assert self.iy == 0x5C3A
+            self.iy, self.f = 0xDEAD, 0
+            if self.r[7]:
+                self.default = chr(65 + (self.r[7] >> 3))
+            self.r[7] = ord(self.default) - 65 << 3
+            for pair in range(3):
+                self.pair(pair, 0xBAD)
+            return
         if self.mem[self.pc] != 0xCF or call not in (OPEN, CLOSE, READ, WRITE, UNLINK, RENAME):
             return super().step()
         self.pc += 2
@@ -182,6 +194,8 @@ class NextLoaderCpu(SenderCpu):
                     del self.files[path]
             else:
                 dest = bytes(self.mem[self.pair(1) :]).split(b"\0", 1)[0].decode()
+                if self.DRIVE == "$":  # NextZXOS 2.06 renames nothing off the default drive
+                    assert (self.default, self.r[7]) == ("C", ord("*")) and ":" not in path + dest
                 # F_RENAME never replaces an existing destination.
                 if (path, dest) in self.rename_fail or path not in self.files or dest in self.files:
                     self.f = 1
@@ -199,6 +213,7 @@ class NextLoaderCpu(SenderCpu):
     def remember(self, text):
         self.args(text)
         self.run("remember_send_host")
+        assert self.default == "D"
         return bool(self.f & 1)
 
     def enter(self, text):
@@ -420,6 +435,16 @@ class TestNextSendHost(unittest.TestCase):
         self.assertIsNone(payload_parse(cpu.line()))
         self.assertNotIn(BACKUP, cpu.opened_paths)
 
+    def test_a_payload_started_from_its_backup_is_put_back_in_place(self):
+        for files in ({}, {"/DOT/BRZXN.BIN": b"bad"}):
+            with self.subTest(files=files):
+                cpu = NextLoaderCpu(files | {"/DOT/BRZXN.BAK": b"good"})
+                cpu.write("backup_mode", 1)
+                cpu.r[7] = 1
+                self.assertIsNone(cpu.run("repair_backup"))
+                self.assertEqual(cpu.files, {"/DOT/BRZXN.BIN": b"good"})
+                self.assertEqual(cpu.default, "D")
+
     def test_saved_host_read_keeps_its_count_and_error_across_close(self):
         cpu = NextLoaderCpu({CFG: b"old-pc.lan 65535"})
         cpu.enter(b'-send "A B.tap"')
@@ -442,12 +467,23 @@ class TestNextSendHost(unittest.TestCase):
                 self.assertEqual(cpu.files.get(CFG), host if writable else None)
 
     def test_other_arguments_touch_no_file(self):
-        for line in (b"", b"6144 /games", b"-fast", b"-sender x", b"!", b"-send"):
+        for line in (b"", b"6144 /games", b"-fast", b"-paired 7000 /games", b"./-dir", b"!", b"-send"):
             with self.subTest(line=line):
                 cpu = NextLoaderCpu({CFG: b"10.0.0.1"})
                 self.assertFalse(cpu.remember(line))
                 self.assertEqual(cpu.line(), line)
                 self.assertEqual(cpu.esx_calls, [])
+
+    def test_unknown_dash_options_are_rejected_before_opening_payload(self):
+        for line in (b"-sned", b"-sender x", b"--send", b"-fast -foo", b"6144 -sned", b"-"):
+            with self.subTest(line=line):
+                cpu = NextLoaderCpu({CFG: b"10.0.0.1"})
+                cpu.mem[0x6000:0x6001 + len(line)] = line + b"\r"
+                cpu.pair(2, 0x6000)
+                self.assertIsNone(cpu.run("text", ("open_payload",)))
+                self.assertIn(b"Unknown option", bytes(cpu.printed))
+                self.assertEqual(cpu.esx_calls, [])
+                self.assertEqual(cpu.files[CFG], b"10.0.0.1")
 
     def test_a_line_that_would_overflow_is_refused_unchanged(self):
         line = b'-send "' + b"a" * 485 + b'"'  # one byte past the 511-byte buffer

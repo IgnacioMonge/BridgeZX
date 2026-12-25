@@ -2,6 +2,17 @@
 ; loader and all caller RAM mappings survive cancellation/configuration-only use.
 prepare_next_send:
     ld (next_send_args_end), de
+    call .scan_option
+    ret c
+    or a
+    ret z
+    jp .load
+
+; Shared option scanner for resident loader (#2000) and MMU4 dialog (#8000).
+; Skips leading spaces and -fast/-safe/-unsafe/-paired. Returns A=1 for -send,
+; A=2 for -select (DE = option start '-', HL = past token), A=0 otherwise (CF=0),
+; or CF=1 with HL = msg_unknown_opt for an invalid -* option.
+.scan_option:
     ld hl, command_line_buffer
 .scan:
     ld a, (hl)
@@ -13,13 +24,13 @@ prepare_next_send:
     or a
     ret z
     cp '-'
-    jr nz, .done
+    jr nz, .positional
     ld de, next_send_option
     call .try_opt
-    jr z, .load
+    jr z, .is_send
     ld de, next_select_option
     call .try_opt
-    jr z, .load
+    jr z, .is_select
     ld de, next_fast_option
     call .try_opt
     jr z, .scan
@@ -29,8 +40,47 @@ prepare_next_send:
     ld de, next_unsafe_option
     call .try_opt
     jr z, .scan
-.done:
+    ld de, next_paired_option
+    call .try_opt
+    jr z, .scan
+.unknown:
+    ld hl, msg_unknown_opt
+    scf
+    ret
+.is_send:
+    ld a, 1
     or a
+    ret
+.is_select:
+    ld a, 2
+    or a
+    ret
+.positional:
+    sub '0'
+    cp 10
+    jr nc, .none
+.digits:
+    inc hl
+    ld a, (hl)
+    sub '0'
+    cp 10
+    jr c, .digits
+    ld a, (hl)
+    cp ' '
+    jr z, .sep
+    cp ':'
+    jr nz, .none
+.sep:
+    inc hl
+    ld a, (hl)
+    cp ' '
+    jr z, .sep
+    cp ':'
+    jr z, .sep
+    cp '-'
+    jr z, .unknown
+.none:
+    xor a
     ret
 .try_opt:
     push hl
@@ -40,7 +90,7 @@ prepare_next_send:
     pop hl
     ret
 .try_hit:
-    pop bc
+    pop de
     ret
 .match:
     ld a, (de)
@@ -201,3 +251,4 @@ next_select_option: db "SELECT", 0
 next_fast_option: db "FAST", 0
 next_safe_option: db "SAFE", 0
 next_unsafe_option: db "UNSAFE", 0
+next_paired_option: db "PAIRED", 0

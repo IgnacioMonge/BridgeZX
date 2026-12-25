@@ -8,15 +8,15 @@ from collections import deque
 
 import test_control_execution
 from bridgezx.crc import crc16_ccitt_bytes
-from bridgezx.names import format_spectrum_size
+from bridgezx.names import format_manifest_file_size, format_spectrum_size
 from bridgezx.protocol import count_remote_directories, validate_queue_manifest_payload
 from test_sender_execution import SenderCpu, _asciiz
 from test_shrink_ui import UiCpu
 
 
 class NextSendCpu(SenderCpu, UiCpu):
-    def __init__(self, next_uart=True):
-        super().__init__(next_uart, embedded=True)
+    def __init__(self, next_uart=True, *, mode="send"):
+        super().__init__(next_uart, embedded=True, mode=mode)
         self.lowest_sp = self.sp
         self.halts = 0
 
@@ -26,9 +26,7 @@ class NextSendCpu(SenderCpu, UiCpu):
         self.halts += int(halted)
         # Logical clock only: execute deadline/wrap behavior, not real timing.
         if halted or self.steps % 64 == 0:
-            address = self.addr("Wifi.IM2_TICKS")
-            ticks = int.from_bytes(self.mem[address:address + 3], "little")
-            self.mem[address:address + 3] = ((ticks + 1) & 0xFFFFFF).to_bytes(3, "little")
+            self.frame()
 
 
 class TestSendUIExecution(unittest.TestCase):
@@ -39,7 +37,7 @@ class TestSendUIExecution(unittest.TestCase):
     # Both senders put the selected folder and its descendants on the wire.
     FOLDER = True
     # The manifest op_id names the sender for the computer's banner.
-    OP_ID = 3
+    OP_ID = 0x103  # a Next offers to mask its files
 
     @classmethod
     def setUpClass(cls):
@@ -76,8 +74,8 @@ class TestSendUIExecution(unittest.TestCase):
         else:
             self.assertIsNone(cpu.run("UI.SendStart", limit=limit))
 
-    def cpu(self, argument):
-        cpu = NextSendCpu(self.NEXT)
+    def cpu(self, argument, *, mode="send"):
+        cpu = NextSendCpu(self.NEXT, mode=mode)
         start, end = self.unused_ram(cpu)
         if self.NEXT:
             start = cpu.addr("Uart.CAP_BASE")  # the capture pages hold the sender buffers
@@ -85,9 +83,6 @@ class TestSendUIExecution(unittest.TestCase):
         text = argument.encode("latin1") + b"\0"
         cpu.mem[0x6000:0x6000 + len(text)] = text
         cpu.pair(2, 0x6000)
-        # Existing 6px scroll-arrow glyphs run in the full emulator check;
-        # this instruction harness executes the 4px queue renderer.
-        cpu.hook("Display.putC")
         return cpu
 
     @staticmethod
@@ -100,7 +95,8 @@ class TestSendUIExecution(unittest.TestCase):
         return calls
 
     def uart(self, cpu, data, receipt=b"OK", *, fragmented=False,
-             manifest_receipts=None, connect=None):
+             manifest_receipts=None, connect=None,
+             probe_reply=b"OK\r\nBRIDGEZX/2 pc 1.4.0 q3,lfn,u32\r\n"):
         files = data if isinstance(data, list) else [data]
         cpu.dials, cpu.dial_frames, cpu.late = 0, [], None
         incoming = deque()
@@ -110,6 +106,7 @@ class TestSendUIExecution(unittest.TestCase):
         block = bytearray()
         file_index, manifest_index, send_bytes = 0, 0, 0
         cpu.sent_frames = []
+        cpu.probed = 0
 
         def reply(value):
             if not value or value == b"BREAK":
@@ -120,20 +117,37 @@ class TestSendUIExecution(unittest.TestCase):
                 else b"+IPD,4:" + value + b"\r\n"
             )
 
+        def reply_raw(payload):
+            if not payload:
+                return
+            if fragmented and len(payload) > 4:
+                p1, p2 = payload[:4], payload[4:]
+                incoming.extend(f"+IPD,{len(p1)}:".encode() + p1
+                                + f"+IPD,{len(p2)}:".encode() + p2)
+            else:
+                incoming.extend(f"+IPD,{len(payload)}:".encode() + payload)
+
         def complete_frames():
             nonlocal file_index, manifest_index
             while len(application) >= 15:
                 self.assertEqual(application[:4], b"LAIN")
                 size = int.from_bytes(application[4:8], "little")
                 name_len = application[14]
-                # A file (FT) ends with its CRC; a manifest (FN) carries it in the header.
-                frame_len = 15 + name_len + size + 2 * (application[10:12] == b"FT")
+                # A file (FT/FX or P2P T*/X*) ends with its CRC; FN/FB/FC
+                # carries it in the header.
+                marker = application[10:12]
+                trailing = marker in (b"FT", b"FX") or marker[:1] in (b"T", b"X")
+                frame_len = 15 + name_len + size + 2 * trailing
                 if len(application) < frame_len:
                     return
                 frame = bytes(application[:frame_len])
                 del application[:frame_len]
-                cpu.sent_frames.append(frame)
                 name = frame[15:15 + name_len]
+                if name == b"PING" and frame[12] == 0 and frame[13] == 1 and size == 0:
+                    cpu.probed += 1
+                    reply_raw(probe_reply)
+                    continue
+                cpu.sent_frames.append(frame)
                 if name == b"BRXQUEUE" and frame[12] == 0:
                     result = (manifest_receipts[manifest_index]
                               if manifest_receipts is not None else b"OK")
@@ -214,6 +228,7 @@ class TestSendUIExecution(unittest.TestCase):
             # Run the real shared baud negotiation/normalization. The model only
             # replaces hardware divisor writes and silence-drain timing.
             cpu.hook("Uart.setBaud2000000")
+            cpu.hook("Uart.setBaud230400")
             cpu.hook("Uart.setBaud115200")
             cpu.hook("Uart.waitTxIdle")
         return written
@@ -253,6 +268,9 @@ class TestSendUIExecution(unittest.TestCase):
                 self.assertEqual(written.count(b"AT+UART_CUR="), 2 * self.NEXT)
                 if self.NEXT:
                     self.assertEqual(cpu.read("Wifi.fast_baud_active"), 0)
+                if data:
+                    trailer = crc16_ccitt_bytes(data).to_bytes(2, "little")
+                    self.assertTrue(cpu.sent_frames[-1].endswith(data + trailer))
                 self.assertEqual(cpu.esx_closed, [3])
                 self.assertEqual(cpu.printed, b"")  # no ROM text over the browser
                 self.assertLess(cpu.sp - cpu.lowest_sp, cpu.addr("STACK_MIN_GAP"))
@@ -262,7 +280,142 @@ class TestSendUIExecution(unittest.TestCase):
                     chart = [a for entry, a in far if entry == cpu.addr("L2E_CHART_TO")]
                     self.assertEqual(chart[-1], 255)
                 elif receipt == b"OK" and data:
-                    self.assertEqual(cpu.mem[0x5A80:0x5AA0], bytes([0x03]) * 16 + bytes([0x43]) * 16)
+                    # White rules and scale; one magenta, bright above and normal below.
+                    self.assertEqual(cpu.mem[0x5A40:0x5AC0], b"\x47" * 32 + b"\x43" * 30 + b"\x47" * 2
+                                     + b"\x03" * 30 + b"\x47" * 34)
+
+    def test_the_next_chart_forwards_session_stats_to_driver(self):
+        if not self.NEXT:
+            self.skipTest("Classic draws its columns from its own samples")
+        for size, end in ((100 << 10, "Wifi.consumeChunk.mark_done"), (1000, "Wifi.consumeChunk.mark_done"),
+                          (1000, "UI.SendResult")):
+            with self.subTest(size=size, end=end):
+                cpu = self.cpu("", mode="send" if end == "UI.SendResult" else "recv")
+                chart = []
+                self.far_calls(cpu)
+                cpu.hooks[cpu.addr("L2_DRV_ADDR") + cpu.addr("L2E_CHART_TO")] = (
+                    lambda c: chart.append((c.r[7], c.r[1], c.pair(2))))
+                for name in ("UI.QueueDrawMiniBarCached", "UI.QueuePaintSpeedEta", "Wifi.QueueMarkCurrentOk"):
+                    cpu.hook(name)
+                for name in ("total_size_lo", "xfer_rem_lo", "operation_state_total_bytes"):
+                    cpu.write("Wifi." + name, size, 4)
+                cpu.write("Wifi.queue_manifest_loaded", 1)
+                cpu.write("Sender.exit_code", 0)
+                cpu.run("UI.ResetTransferStats")
+                cpu.run("Wifi.StartFileTimer")
+                cpu.write("Wifi.last_info_ticks", cpu.pair(2) - 45 & 0xFFFF, 2)
+                cpu.run("UI.InitProgressGate")
+                left = size
+                while left:
+                    step = min(left, 2048)
+                    left -= step
+                    cpu.write("Wifi.xfer_rem_lo", left, 4)
+                    cpu.frame()
+                    if left:
+                        for name in ("UI.MaybeUpdateProgressBar", "UI.MaybeUpdateTransferInfo"):
+                            cpu.pair(0, step)
+                            cpu.run(name)
+                cpu.run(end)
+                self.assertTrue(chart)
+                sess = cpu.addr("Wifi.session_bytes_lo")
+                self.assertTrue(all((m, hl) == (1, sess) for _, m, hl in chart), chart)
+                self.assertEqual([p for p, _, _ in chart], sorted(p for p, _, _ in chart))
+                self.assertEqual(chart[-1][0], 255)
+
+    def test_the_next_chart_reaches_mark_done_once_per_small_file(self):
+        if not self.NEXT:
+            self.skipTest("Classic draws its columns from its own samples")
+        cpu = self.cpu("", mode="recv")
+        chart = []
+        self.far_calls(cpu)
+        cpu.hooks[cpu.addr("L2_DRV_ADDR") + cpu.addr("L2E_CHART_TO")] = (
+            lambda c: chart.append((c.r[7], c.r[1], c.pair(2))))
+        for name in ("UI.QueueDrawMiniBarCached", "UI.QueuePaintSpeedEta", "Wifi.MaybeLegacyFlowAck"):
+            cpu.hook(name)
+        sizes = (20, 1000, 20)
+        cpu.write("Wifi.operation_state_total_bytes", sum(sizes), 4)
+        cpu.write("Wifi.queue_manifest_loaded", 1)
+        cpu.write("Wifi.discard_mode", 0)
+        cpu.write("Wifi.manifest_mode", 0)
+        cpu.write("Wifi.stats_tick_hz", 50)
+        cpu.run("UI.ResetTransferStats")
+        session_bytes = 0
+        for size in sizes:
+            cpu.write("Wifi.session_bytes_lo", session_bytes, 4)
+            cpu.write("Wifi.total_size_lo", size, 4)
+            cpu.write("Wifi.xfer_rem_lo", size, 4)
+            cpu.write("Wifi.done_lo", 0, 4)
+            cpu.write("Wifi.xfer_done", 0)
+            cpu.write("Wifi.buf_ptr", cpu.addr("buffer"), 2)
+            cpu.run("Wifi.StartFileTimer")
+            cpu.run("UI.InitProgressGate")
+            cpu.write("Wifi.last_info_ticks", (cpu.pair(2) - 45) & 0xFFFF, 2)
+            cpu.frame()
+            cpu.pair(0, size)
+            cpu.run("Wifi.consumeChunk.update_counters")
+            session_bytes += size
+        sess = cpu.addr("Wifi.session_bytes_lo")
+        self.assertEqual(len(chart), 3)
+        self.assertTrue(all((m, hl) == (1, sess) for _, m, hl in chart), chart)
+        self.assertEqual([p for p, _, _ in chart], sorted(p for p, _, _ in chart))
+        self.assertEqual(chart[-1][0], 255)
+
+    def test_completion_distinguishes_a_missing_receipt_from_rejection(self):
+        for receipt, label in ((b"OK", b" ERR 00"), (b"ER", b" ERR 01"), (b"", b" CHK 01")):
+            with self.subTest(receipt=receipt):
+                cpu = self.cpu('pc 6144 "ONE.BIN"')
+                cpu.esx_files = {"ONE.BIN": b"data"}
+                self.uart(cpu, b"data", receipt)
+                rows = [bytearray(b" " * 64) for _ in range(24)]
+
+                def draw(c):
+                    rows[c.read("UI.font64_y")][c.read("UI.font64_col")] = c.r[7]
+
+                cpu.hook("UI.drawChar64", draw)
+                cpu.hook("UI.WaitLastKey")
+                self.send_start(cpu, 3_000_000)
+                info = rows[cpu.addr("UI.QUEUE_INFO_ROW")]
+                self.assertIn(label, info)
+                if not receipt:
+                    self.assertIn(b"AVG -- KB/s", info)
+                    self.assertIn(b"PC:6144", rows[2])
+                else:
+                    self.assertIn(b"Press any key", rows[2])
+
+    def test_waiting_for_pc_only_during_slow_file_receipts(self):
+        for entry, delay, reply, notice in (
+            ("wait_receipt", 24, b"OK", False),
+            ("wait_receipt", 25, b"OK", True),
+            ("wait_receipt", 70, b"ER", True),
+            ("wait_final_ack", 70, b"OK", False),
+            ("wait_ok.line", 70, b"OK", False),  # CIPSTART also uses 1500 frames
+        ):
+            with self.subTest(entry=entry, delay=delay):
+                cpu = self.cpu("")
+                cpu.run("reset_ack_state")
+                cpu.run("start_timeout")
+                cpu.write("timeout_frames", 1500, 2)
+                initial = 500 if entry == "wait_final_ack" else 1500
+                incoming = deque(b"OK\r\n" if entry == "wait_ok.line"
+                                 else b"+IPD,2:" + reply + b"+IPD,2:\r\n")
+                notices = []
+
+                def read(c):
+                    ready = c.read("timeout_frames", 2) <= initial - delay
+                    c.r[7], c.f = (incoming.popleft(), 1) if ready else (0, 0)
+
+                def refresh(c):
+                    self.assertEqual(c.pair(2), c.addr("UI.msg_wait_receipt"))
+                    self.assertEqual(c.read("Display.last_status_ptr", 2), c.pair(2))
+                    notices.append(c.read("timeout_frames", 2))
+
+                cpu.hook("Uart.uartRead", read)
+                cpu.hook("Display.RefreshStatus", refresh)
+                cpu.run(entry)
+                self.assertEqual(notices, [1475] if notice else [])
+                self.assertEqual(bool(cpu.f & 1), reply == b"ER")
+                self.assertFalse(incoming)
+                self.assertEqual(cpu.halts, 0)
 
     def test_final_block_defers_graphics_until_receipt(self):
         cpu = self.cpu("")
@@ -270,6 +423,10 @@ class TestSendUIExecution(unittest.TestCase):
         cpu.hook("UI.UpdateProgressBar", lambda c: self.fail("drawing before final ACK"))
         cpu.run("UI.SendProgress")
         cpu.write("remaining", 2048, 4)
+        if not self.NEXT:
+            cpu.write("Sender.send_len", 2048, 2)
+            cpu.write("Wifi.bar_step", 2048, 2)
+            cpu.write("Wifi.bar_countdown", 2048, 2)
         calls = []
         cpu.hook("UI.UpdateProgressBar", lambda c: calls.append("bar"))
         cpu.hook("UI.QueueDrawMiniBarCached", lambda c: calls.append("file"))
@@ -293,7 +450,7 @@ class TestSendUIExecution(unittest.TestCase):
         self.assertEqual(cpu.esx_closed.count(3), 12)
         self.assertEqual(cpu.esx_closed[-1], 4)
         self.assertEqual(cpu.esx_dir_cursors, {})
-        self.assertEqual(written.count(b"AT+CIPSTART="), 1)
+        self.assertEqual(written.count(b"AT+CIPSTART="), 2)  # 1 probe + 1 transfer
         frame_names = [frame[15:15 + frame[14]] for frame in cpu.sent_frames]
         self.assertEqual(frame_names, [b"BRXQUEUE"] + self.wire("BATCH", names))
         self.assertNotIn(b"SUBDIR", written)
@@ -310,15 +467,15 @@ class TestSendUIExecution(unittest.TestCase):
                 cpu.hook("Display.showStatus")
                 if receipt == b"BREAK":
                     cpu.input = lambda port: 0xFE if len(cpu.sent_frames) >= 3 else 0xFF
-                cpu.hook("UI.WaitKey")
+                cpu.hook("UI.WaitLastKey")
                 self.send_start(cpu, 3_000_000)
                 self.assertEqual(cpu.read("Sender.exit_code"), 1)
                 frame_names = [frame[15:15 + frame[14]] for frame in cpu.sent_frames]
                 self.assertEqual(frame_names, [b"BRXQUEUE"] + self.wire("BATCH", ["ONE", "TWO"]))
                 self.assertEqual(cpu.esx_closed[-len(self.DIR_CLOSES):], self.DIR_CLOSES)
                 self.assertEqual(cpu.esx_dir_cursors, {})
-                self.assertEqual(written.count(b"AT+CIPSTART="), 1)
-                self.assertEqual(written.count(b"AT+CIPCLOSE\r\n"), 1)
+                self.assertEqual(written.count(b"AT+CIPSTART="), 2)  # 1 probe + 1 transfer
+                self.assertEqual(written.count(b"AT+CIPCLOSE\r\n"), 2)
                 if receipt == b"BREAK":
                     self.assertEqual(cpu.read("cancelled"), 1)
 
@@ -398,7 +555,7 @@ class TestSendUIExecution(unittest.TestCase):
     def test_a_computer_not_listening_yet_is_redialled(self):
         cpu, seen = self.connect_run(lambda n, _: b"ERROR\r\n" if n < 3 else b"OK\r\n")
         self.assertEqual(cpu.r[7], 0)
-        self.assertEqual(cpu.dials, 4)
+        self.assertEqual(cpu.dials, 5)  # 3 refusals + 1 probe + 1 transfer
         self.assertLess(seen.index(b"Connecting..."), seen.index(self.WAITING))
         self.assertNotIn(self.PROMPT, seen)
         self.assertTrue(seen[-1].startswith(b"Transfer Completed"), seen)
@@ -408,7 +565,7 @@ class TestSendUIExecution(unittest.TestCase):
         cpu, seen = self.connect_run(
             lambda n, _: (800, b"ERROR\r\n") if n == 0 else b"OK\r\n")
         self.assertEqual(cpu.r[7], 0)
-        self.assertEqual(cpu.dials, 2)
+        self.assertEqual(cpu.dials, 3)  # 1 refusal + 1 probe + 1 transfer
         self.assertIn(self.WAITING, seen)
         self.assertTrue(seen[-1].startswith(b"Transfer Completed"), seen)
 
@@ -478,7 +635,7 @@ class TestSendUIExecution(unittest.TestCase):
         self.assertEqual(cpu.read("result_msg", 2), cpu.addr("msg_dir_open"))
         self.assertEqual(len(cpu.sent_frames), 1)  # manifest only
         self.assertEqual(cpu.esx_dir_cursors, {})
-        self.assertEqual(written.count(b"AT+CIPCLOSE\r\n"), 1)
+        self.assertEqual(written.count(b"AT+CIPCLOSE\r\n"), 2)
 
     def test_subfolders_keep_their_path_and_count_folders_with_files(self):
         cpu = self.cpu('pc 6144 "BATCH"')
@@ -512,7 +669,7 @@ class TestSendUIExecution(unittest.TestCase):
         )
         self.assertEqual(int.from_bytes(body[38:40], "little"), 5)
         self.assertEqual(cpu.esx_dir_cursors, {})  # every folder handle closed
-        self.assertEqual(written.count(b"AT+CIPSTART="), 1)
+        self.assertEqual(written.count(b"AT+CIPSTART="), 2)
 
     def test_selection_folds_only_ascii_letters(self):
         cpu = self.cpu('pc "*"')
@@ -624,7 +781,7 @@ class TestSendUIExecution(unittest.TestCase):
 
     def test_sizes_use_the_receivers_units_and_rounding(self):
         sizes = [0, 31, 1023, 1024, 1025, 65536, 1048575, 1048576,
-                 1310720, 1835008, 2097152, 2097152 * 999]
+                 1310720, 1835008, 2097152, 2097152 * 999, 0x80000000, 0xFFFFFFFF]
         for size in sizes:
             with self.subTest(size=size):
                 cpu = self.cpu("")
@@ -691,6 +848,8 @@ class TestSendUIExecution(unittest.TestCase):
         self.assertEqual(cpu.read("UI.queue_lower_panel_drawn"), 1)
         self.assertEqual(cpu.read("UI.queue_page_end"), 2)
         self.assertEqual(cpu.read("Wifi.session_bytes_lo", 4), 65567)
+        if not self.NEXT:
+            self.assertEqual(cpu.read("Wifi.operation_state_wire_bytes", 4), 65567)
 
     def test_large_selection_uses_bounded_manifests_with_global_counts(self):
         for names in ([f"f{i}" for i in range(100)],
@@ -711,7 +870,7 @@ class TestSendUIExecution(unittest.TestCase):
                 self.assertGreater(int.from_bytes(cpu.mem[base:base + 2], "little"), 0)
                 self.assertEqual(cpu.mem[scratch_end:capture_end],
                                  b"\xa5" * (capture_end - scratch_end))
-                self.assertEqual(written.count(b"AT+CIPSTART="), 1)
+                self.assertEqual(written.count(b"AT+CIPSTART="), 2)
                 frame_names = [frame[15:15 + frame[14]] for frame in cpu.sent_frames]
                 manifest_count = next(i for i, name in enumerate(frame_names)
                                       if name != b"BRXQUEUE")
@@ -752,7 +911,7 @@ class TestSendUIExecution(unittest.TestCase):
         written = self.uart(cpu, list(cpu.esx_files.values()),
                             manifest_receipts=[b"OK", b"ER"])
         cpu.hook("Display.showStatus")
-        cpu.hook("UI.WaitKey")
+        cpu.hook("UI.WaitLastKey")
         rendered = []
         cpu.hook("UI.DrawWord2Or3_64", lambda c: rendered.append(c.pair(2)))
         self.send_start(cpu, 12_000_000)
@@ -762,19 +921,35 @@ class TestSendUIExecution(unittest.TestCase):
         self.assertEqual(rendered[-3:], [0, 0, 0])
         self.assertEqual([frame[15:15 + frame[14]] for frame in cpu.sent_frames],
                          [b"BRXQUEUE", b"BRXQUEUE"])
-        self.assertEqual(written.count(b"AT+CIPSTART="), 1)
+        self.assertEqual(written.count(b"AT+CIPSTART="), 2)
 
-    def test_invalid_or_oversize_entry_fails_before_network(self):
-        for name, data in ((self.BAD_NAME, b""), ("HUGE", bytes(2097153))):
+    def test_large_file_plans_exact_u32_size_before_network(self):
+        for size in (0x200001, (1000 << 20) - 1, (1024 << 20) + 524288, 0x80000000, 0xFFFFFFFF):
+            with self.subTest(size=size):
+                cpu = self.cpu('pc 6144 "BIG.BIN"')
+                cpu.esx_stat_size = size
+                cpu.hook("Display.showStatus")
+                cpu.hook("UI.QueueCommitManifestView")
+                cpu.hook("UI.SendFile")
+                self.assertEqual(cpu.run("Sender.start", ("Sender.setup_esp",)), "Sender.setup_esp")
+                start = cpu.addr("queue_buf")
+                body = bytes(cpu.mem[start:cpu.read("plan_ptr", 2)])
+                validate_queue_manifest_payload(body, expected_local_bytes=size, expected_global_bytes=size)
+                self.assertEqual(body[41:47].decode().strip(), format_manifest_file_size(size))
+                self.assertEqual(body[47:], b"\x07BIG.BIN")
+
+    def test_invalid_entry_or_u32_total_overflow_fails_before_network(self):
+        for name, size in ((self.BAD_NAME, 1), ("HUGE", 1 << 31)):
             with self.subTest(name=name):
                 cpu = self.cpu('pc 6144 "BATCH"')
-                cpu.esx_directories.add("BATCH")
-                cpu.esx_dir_entries = [(0, "FIRST"), (0, name)]
-                cpu.esx_files = {"BATCH/FIRST": b"ok", "BATCH/" + name: data}
+                self.tree(cpu, {"FIRST": b"", name: b""})
+                cpu.esx_stat_size = size
                 written = self.uart(cpu, [])
                 cpu.hook("Display.showStatus")
                 cpu.run("Sender.start", limit=1_000_000)
                 self.assertEqual(cpu.r[7], 1)
+                if name == "HUGE":
+                    self.assertEqual(cpu.read("result_msg", 2), cpu.addr("msg_too_large"))
                 self.assertEqual(written, b"")
 
     def test_selection_limit_matches_receiver_and_empty_directory_is_safe(self):
@@ -809,8 +984,8 @@ class TestSendUIExecution(unittest.TestCase):
         self.assertEqual(cpu.read("Wifi.fast_baud_active"), 0)
         self.assertLess(written.index(b"AT+UART_CUR="), written.index(b"AT+CIPSTART="))
         self.assertTrue(written.endswith(b"AT+UART_CUR=115200,8,1,0,0\r\nAT\r\n"))
-        self.assertEqual(written.count(b"AT+CIPSTART="), 1)
-        self.assertEqual(written.count(b"AT+CIPCLOSE\r\n"), 1)
+        self.assertEqual(written.count(b"AT+CIPSTART="), 2)  # 1 probe + 1 transfer
+        self.assertEqual(written.count(b"AT+CIPCLOSE\r\n"), 2)
 
     def test_initial_115200_probe_failure_resets_the_esp_once_then_retries(self):
         # An ESP left at another baud by a previous tool answers nothing at
@@ -853,7 +1028,7 @@ class TestSendUIExecution(unittest.TestCase):
                 self.assertEqual(written.count(b"AT\r\n"), 2 if reset_ok else 1)
                 if reset_ok:
                     self.assertEqual(cpu.r[7], 0)
-                    self.assertEqual(written.count(b"AT+CIPSTART="), 1)
+                    self.assertEqual(written.count(b"AT+CIPSTART="), 2)
                     self.assertTrue(statuses[-1].startswith(b"Transfer Completed"), statuses)
                     # GOT IP ends the wait at once; silence falls through after 500 frames.
                     waited = cpu.read("Wifi.IM2_TICKS", 3) - ticks_at_reset[0]
@@ -910,6 +1085,147 @@ class TestSendUIExecution(unittest.TestCase):
             self.assertEqual(bool(cpu.f & 1), expected)
         self.assertEqual(cpu.read("byte_budget", 2), 0)
 
+    def test_single_manifest_skips_redundant_pass3_directory_walk(self):
+        # One-manifest sends must open the directory only 3 times (count +
+        # first_batch + payload file walk), not 4 (skipping redundant build_batch).
+        cpu = self.cpu('pc 6144 "DIR"')
+        self.tree(cpu, {"A.TXT": b"123", "B.TXT": b"4567"}, "DIR")
+        self.uart(cpu, list(cpu.esx_files.values()))
+        cpu.hook("Display.showStatus")
+        cpu.run("Sender.start", limit=3_000_000)
+        self.assertEqual(cpu.r[7], 0)
+        self.assertEqual([frame[15:15 + frame[14]] for frame in cpu.sent_frames],
+                         [b"BRXQUEUE", b"DIR/A.TXT", b"DIR/B.TXT"])
+        opened = [p.rstrip(b"/") for p in cpu.esx_dir_opened]
+        self.assertEqual(opened.count(b"DIR"), 3)
+
+    def test_legacy_pc_13x_er_to_ping_falls_back_to_pc_mode(self):
+        cpu = self.cpu('pc 6144 "DIR"')
+        self.tree(cpu, {"A.TXT": b"hello"}, "DIR")
+        written = self.uart(cpu, [b"hello"], probe_reply=b"ER\r\n")
+        cpu.hook("Display.showStatus")
+        cpu.run("Sender.start", limit=3_000_000)
+        self.assertEqual(cpu.r[7], 0)
+        self.assertEqual(cpu.probed, 1)
+        self.assertEqual(cpu.read("peer_kind"), 0)
+        self.assertEqual(written.count(b"AT+CIPSTART="), 2)
+        self.assertEqual([frame[15:15 + frame[14]] for frame in cpu.sent_frames],
+                         [b"BRXQUEUE", b"DIR/A.TXT"])
+        body = cpu.sent_frames[0][15 + cpu.sent_frames[0][14]:]
+        self.assertEqual(int.from_bytes(body[18:26], "little"), self.OP_ID)
+
+    def test_probe_parser_classifies_all_peer_banners_and_capabilities(self):
+        Q3F1K, B2, B16, LFN, U32 = 1, 2, 4, 8, 16
+        cases = (
+            (b"OK\r\nBRIDGEZX/2 pc 1.4.0 q3,lfn,u32\r\n", 0, LFN | U32),
+            (b"OK\r\nBRIDGEZX/2 classic 1.4.0 q3,u32,pairinactive,z1,z2,rx1,lfn\r\n", 1, LFN | U32),
+            (b"OK\r\nBRIDGEZX/2 classic 1.4.0 q3,u32,pairinactive,z1,z2,rx1,sfn\r\n", 1, U32),
+            (b"OK\r\nBRIDGEZX/2 classic 1.3.0 q3,z1,sfn\r\n", 1, 0),
+            (b"OK\r\nBRIDGEZX/2 next 1.4.0 q3,,,b2,,,,u32,pairinactive\r\n", 2, LFN | B2 | U32),
+            (b"OK\r\nBRIDGEZX/2 next 1.4.0 q3f1k,b2,b16,u32,pairinactive\r\n", 2, Q3F1K | B2 | B16 | LFN | U32),
+            (b"OK\r\nBRIDGEZX/2 next 1.4.0 q3f1k,b2,,,,u32,pairinactive\r\n", 2, Q3F1K | B2 | LFN | U32),
+            (b"OK\r\nBRIDGEZX/2 next 1.3.0 q3f1k\r\n", 2, Q3F1K | LFN),
+            (b"ER\r\n", 0, LFN | U32),
+            (b"", 0, LFN | U32),
+        )
+        for banner, kind, caps in cases:
+            with self.subTest(banner=banner):
+                cpu = self.cpu("")
+                cpu.write("peer_kind", 0)
+                cpu.write("peer_caps", LFN | U32)
+                buf = cpu.addr("tx_buffer")
+                cpu.mem[buf:buf + len(banner) + 1] = banner + b"\0"
+                cpu.write("probe_len", len(banner))
+                cpu.run("Sender.parse_probe_reply")
+                self.assertEqual(cpu.read("peer_kind"), kind)
+                self.assertEqual(cpu.read("peer_caps"), caps)
+
+    def test_p2p_peer_cancel_reports_receiver_cancel_without_unconfirmed_marker(self):
+        cpu = self.cpu('192.168.0.64 6144 "ONE.BIN"')
+        cpu.esx_files = {"ONE.BIN": b"data"}
+        self.uart(
+            cpu, b"data", receipt=b"CA",
+            manifest_receipts=[b"OT"],
+            probe_reply=b"OK\r\nBRIDGEZX/2 classic 1.4.0 q3,u32,lfn\r\n",
+        )
+        statuses = []
+        cpu.hook("Display.showStatus", lambda c: statuses.append(
+            bytes(c.mem[c.pair(2):]).split(b"\0", 1)[0]))
+        cpu.hook("UI.WaitLastKey")
+        self.send_start(cpu, 3_000_000)
+        self.assertEqual(cpu.read("Sender.exit_code"), 1)
+        self.assertEqual(cpu.read("Sender.pending_ack"), 3)
+        self.assertEqual(cpu.read("UI.send_unconfirmed"), 0)
+        self.assertEqual(statuses[-1], b"Cancelled by receiver")
+
+    def test_p2p_rejects_pre_131_spectrum_receivers_and_keeps_pc_13x(self):
+        # 1) Spectrum probe without u32 stops after probe connection.
+        cpu = self.cpu('192.168.0.198 6144 "ONE.BIN"')
+        cpu.esx_files = {"ONE.BIN": b"data"}
+        written = self.uart(
+            cpu, b"data",
+            probe_reply=b"OK\r\nBRIDGEZX/2 classic 1.3.0 q3,lfn\r\n",
+        )
+        statuses = []
+        cpu.hook("Display.showStatus", lambda c: statuses.append(
+            bytes(c.mem[c.pair(2):]).split(b"\0", 1)[0]))
+        cpu.hook("UI.WaitLastKey")
+        self.send_start(cpu, 3_000_000)
+        self.assertEqual(written.count(b"AT+CIPSTART="), 1)
+        self.assertEqual(cpu.read("Sender.exit_code"), 1)
+        self.assertEqual(statuses[-1], b"Update receiver to 1.4.0+")
+
+        # 2) Spectrum probe with u32, plain OK on manifest -> rejected cleanly.
+        cpu = self.cpu('192.168.0.198 6144 "ONE.BIN"')
+        cpu.esx_files = {"ONE.BIN": b"data"}
+        self.uart(
+            cpu, b"data",
+            manifest_receipts=[b"OK"],
+            probe_reply=b"OK\r\nBRIDGEZX/2 classic 1.4.0 q3,u32,lfn\r\n",
+        )
+        statuses = []
+        cpu.hook("Display.showStatus", lambda c: statuses.append(
+            bytes(c.mem[c.pair(2):]).split(b"\0", 1)[0]))
+        cpu.hook("UI.WaitLastKey")
+        self.send_start(cpu, 3_000_000)
+        self.assertEqual(cpu.read("Sender.exit_code"), 1)
+        self.assertEqual(statuses[-1], b"Update receiver to 1.4.0+")
+
+        # 3) PC 1.3.x (no BRIDGEZX/2 banner, plain OK) still completes 1-pass unmasked FT.
+        cpu = self.cpu('192.168.0.10 6144 "ONE.BIN"')
+        cpu.esx_files = {"ONE.BIN": b"hello"}
+        self.uart(cpu, b"hello", probe_reply=b"OK\r\n")
+        cpu.hook("Display.showStatus")
+        cpu.run("Sender.start", limit=3_000_000)
+        self.assertEqual(cpu.r[7], 0)
+        self.assertEqual(cpu.sent_frames[1][10:12], b"FT")
+
+    def test_classify_send_failure_requires_delivery_possible_for_ok_receipt(self):
+        """A2 regression: pending_ack=1 before final bytes is only a q3f1k credit."""
+        cases = (
+            (0, 0, 0, 1, "msg_send"),
+            (0, 0, 1, 1, "msg_cancel"),
+            (0, 1, 0, 1, "msg_unknown"),
+            (0, 1, 1, 1, "msg_unknown"),
+            (1, 0, 0, 1, "msg_send"),
+            (1, 0, 1, 1, "msg_cancel"),
+            (1, 1, 0, 0, "msg_ok"),
+            (1, 1, 1, 0, "msg_ok"),
+            (2, 0, 0, 1, "msg_remote"),
+            (2, 1, 0, 1, "msg_remote"),
+            (3, 0, 0, 1, "msg_peer_cancel"),
+            (3, 1, 0, 1, "msg_peer_cancel"),
+        )
+        for pending, delivered, cancelled, expect_a, expect_msg in cases:
+            with self.subTest(pending=pending, delivered=delivered, cancelled=cancelled):
+                cpu = self.cpu("")
+                cpu.write("pending_ack", pending)
+                cpu.write("delivery_possible", delivered)
+                cpu.write("cancelled", cancelled)
+                cpu.run("Sender.classify_send_failure")
+                self.assertEqual(cpu.r[7], expect_a)
+                self.assertEqual(cpu.pair(2), cpu.addr(expect_msg))
+
 
 class TestClassicSendUIExecution(TestSendUIExecution):
     """The same sender inside BRZX.BIN's Classic send section."""
@@ -920,8 +1236,8 @@ class TestClassicSendUIExecution(TestSendUIExecution):
     FOLDER = True
     OP_ID = 2
 
-    def test_file_and_global_progress_keep_their_colours_and_separate_counts(self):
-        for sending, ink in ((False, 4), (True, 3)):
+    def test_file_bar_and_global_percentage_keep_separate_counts(self):
+        for sending, ink, chart in ((False, 4, 4), (True, 3, 3)):
             cpu = self.cpu("")
             if sending:
                 cpu.run("UI.SendInit")
@@ -931,36 +1247,41 @@ class TestClassicSendUIExecution(TestSendUIExecution):
             cpu.write("Wifi.total_size_lo", 1024, 4)
             cpu.write("UI.qmb_row", 8)
             cpu.write("UI.queue_last_mini_blocks", 255)
-            for remaining, previous, file_cells, global_cells in (
-                (1024, 0, 0, 0), (256, 512, 6, 20), (0, 1024, 9, 32)
+            for remaining, previous, filled, percent in (
+                (1024, 0, 0, 0), (256, 512, 6, 62), (0, 1024, 9, 99)
             ):
                 cpu.write("Wifi.xfer_rem_lo", remaining, 4)
                 cpu.write("Wifi.session_bytes_lo", previous, 4)
                 cpu.run("UI.QueueDrawMiniBarCached")
                 cpu.run("UI.UpdateProgressBar")
-                for address, width, filled in ((0x5910, 9, file_cells), (0x5A80, 32, global_cells)):
-                    with self.subTest(sending=sending, width=width, filled=filled):
-                        expected = [ink if i < width // 2 else ink | 0x40 for i in range(filled)]
-                        if not sending and width == 9:
-                            expected = [0x44] * filled
-                        if filled < width:
-                            expected += [0x46] + [1] * (width - filled - 1)
-                        self.assertEqual(cpu.mem[address:address + width], bytes(expected))
+                with self.subTest(sending=sending, filled=filled):
+                    expected = [ink if i < 4 and sending else ink | 0x40 for i in range(filled)]
+                    if filled < 9:
+                        expected += [0x46] + [1] * (8 - filled)
+                    self.assertEqual(cpu.mem[0x5910:0x5919], bytes(expected))
+                    self.assertEqual(cpu.mem[0x5A60:0x5AA0], bytes([chart | 0x40]) * 30 + b"\x47" * 2
+                                     + bytes([chart]) * 30 + b"\x47" * 2)
+                    text = cpu.addr("UI.msg_status_percent")
+                    self.assertEqual(bytes(cpu.mem[text:text + 7]), b" (%02d%%)\0" % percent)
 
-    def test_bowl_message_wraps_and_applies_ink_to_its_ula_cell(self):
+    def test_classic_footer_arrows_follow_page_changes(self):
         cpu = self.cpu("")
-        cpu.write("Display.coords", (6 << 8) | 63, 2)
-        cpu.mem[0x6000:0x6008] = b"\x10\x02ZZ\rZ!\0"
-        cpu.pair(2, 0x6000)
-        cpu.run("Display.putStr")
-        self.assertEqual(cpu.read("Display.coords", 2), (8 << 8) | 2)
-        for row, col in ((6, 63), (7, 0), (8, 0)):
-            self.assertEqual(cpu.mem[0x5800 + row * 32 + col // 2], 0x42)
-            pixels = []
-            for y in range(row * 8 + 1, row * 8 + 7):
-                address = 0x4000 | (y & 0xC0) << 5 | (y & 7) << 8 | (y & 0x38) << 2 | col // 2
-                pixels.append(cpu.mem[address] >> (0 if col & 1 else 4) & 15)
-            self.assertEqual(pixels, [14, 2, 4, 8, 8, 14])
+        count = cpu.addr("UI.QUEUE_VISIBLE_FILES")
+        row = cpu.addr("UI.QUEUE_INFO_ROW")
+        cpu.write("Wifi.batch_total", 32)
+        cpu.write("UI.queue_total_lines", 2 * count + 1)
+        cpu.write("Wifi.queue_manifest_loaded", 0)
+        cpu.mem[0x5800 + row * 32:0x5820 + row * 32] = bytes([0x43]) * 32
+        for top in (0, count, 2 * count, 0):
+            cpu.write("UI.queue_top_line", top)
+            cpu.run("UI.QueueDrawPageInfo")
+            base = cpu.addr("UI.SCROLL_BITMAP")
+            for line in range(8):
+                addr = base + line * 256
+                left = [0, 0, 124, 56, 16, 0, 0, 0][line] if top < 2 * count else 0
+                right = [0, 0, 64, 224, 496, 0, 0, 0][line] if top else 0
+                self.assertEqual(cpu.mem[addr], left)
+                self.assertEqual(int.from_bytes(cpu.mem[addr + 30:addr + 32], "big"), right)
 
     def test_dispatch_keeps_receive_options_and_selects_shared_send_ui(self):
         self.skipTest("Classic -send dispatch belongs to the loader")
@@ -993,7 +1314,7 @@ class TestClassicSendUIExecution(TestSendUIExecution):
         self.assertEqual({path.rstrip(b"/") for path in cpu.esx_dir_opened},
                          {b"LFN", b"LFN/Caf\xe9"})
         self.assertEqual(cpu.esx_dir_cursors, {})  # every directory handle closed
-        self.assertEqual(written.count(b"AT+CIPSTART="), 1)
+        self.assertEqual(written.count(b"AT+CIPSTART="), 2)
 
     def test_wire_names_keep_only_the_sent_folders_name(self):
         wire = self.cpu("").addr("wire_buf")
@@ -1055,7 +1376,7 @@ class TestClassicSendUIExecution(TestSendUIExecution):
             cpu.esx_files[self.CFG] = cfg
         written = self.uart(cpu, list(files.values()))
         cpu.hook("Display.showStatus")
-        cpu.hook("UI.WaitKey")
+        cpu.hook("UI.WaitLastKey")
         cpu.run("UI.LoadSendHost")
         self.send_start(cpu, 3_000_000)
         return cpu, written
@@ -1123,7 +1444,7 @@ class TestClassicSendUIExecution(TestSendUIExecution):
                 cpu.esx_files = {"ONE": b"data"}
                 self.uart(cpu, b"data", receipt)
                 cpu.hook("Display.showStatus")
-                cpu.hook("UI.WaitKey")
+                cpu.hook("UI.WaitLastKey")
                 cpu.run("UI.LoadSendHost")
                 self.send_start(cpu, 3_000_000)
                 self.assertEqual(cpu.esx_files.get(self.CFG), saved)
@@ -1147,7 +1468,7 @@ class TestClassicSendUIExecution(TestSendUIExecution):
                     setattr(cpu, name, value)
                 self.uart(cpu, b"data")
                 cpu.hook("Display.showStatus")
-                cpu.hook("UI.WaitKey")
+                cpu.hook("UI.WaitLastKey")
                 cpu.run("UI.LoadSendHost")
                 self.send_start(cpu, 3_000_000)
                 self.assertEqual(cpu.read("Sender.exit_code"), 0)
@@ -1159,7 +1480,7 @@ class TestClassicSendUIExecution(TestSendUIExecution):
                          "/BIN/BRZX.CFB": b"older-pc.lan 7002"}
         self.uart(cpu, b"data")
         cpu.hook("Display.showStatus")
-        cpu.hook("UI.WaitKey")
+        cpu.hook("UI.WaitLastKey")
         cpu.run("UI.LoadSendHost")
         self.send_start(cpu, 3_000_000)
         self.assertEqual(cpu.read("Sender.exit_code"), 0)
@@ -1211,7 +1532,7 @@ class TestClassicSendUIExecution(TestSendUIExecution):
         cpu.esx_files = {"ONE": b"data"}
         self.uart(cpu, b"data")
         cpu.hook("Display.showStatus")
-        cpu.hook("UI.WaitKey")
+        cpu.hook("UI.WaitLastKey")
         self.send_start(cpu, 3_000_000)
         self.assertEqual(cpu.read("Sender.exit_code"), 0)
 
@@ -1223,6 +1544,91 @@ class TestClassicSendUIExecution(TestSendUIExecution):
         cpu.run("Sender.send_network_error")
         self.assertEqual(cpu.read("Sender.exit_code"), 1)
         self.assertEqual(statuses[-1], b"Cancelled")
+
+    def test_classic_send_progress_gates_bar_redraws_to_32_steps(self):
+        cpu = self.cpu("")
+        size = 128 << 10
+        cpu.write("Sender.file_size", size, 4)
+        cpu.write("Sender.send_len", 2048, 2)
+        cpu.hook("UI.ResetTransferStats")
+        cpu.hook("UI.QueuePaintSpeedEta")
+        cpu.hook("UI.showStatusReceivingFile")
+        cpu.run("UI.SendBegin")
+        calls = []
+        cpu.hook("UI.UpdateProgressBar", lambda c: calls.append("bar"))
+        cpu.hook("UI.QueueDrawMiniBarCached", lambda c: calls.append("file"))
+        cpu.hook("UI.MaybeUpdateTransferInfo", lambda c: calls.append("info"))
+        start_ticks = cpu.read("Wifi.IM2_TICKS", 4)
+        for sent in range(2048, size, 2048):
+            tick = start_ticks + (sent // 2048) * 32
+            cpu.write("Wifi.IM2_TICKS", tick, 4)
+            cpu.write("Wifi.rx_burst", 11, 2)
+            cpu.write("Sender.remaining", size - sent, 4)
+            cpu.run("UI.SendProgress")
+            self.assertEqual(cpu.read("Wifi.rx_burst", 2), 0)
+            self.assertEqual(cpu.read("Wifi.rx_ticks", 4), (sent // 2048) * 11)
+        self.assertEqual(calls.count("info"), 63)
+        self.assertEqual(calls.count("bar"), 31)
+        self.assertEqual(calls.count("file"), 31)
+
+    def test_classic_transmit_block_counts_only_payload_uart_ticks_across_wrap(self):
+        cpu = self.cpu("")
+        cpu.frame = lambda: None
+        size = 128 << 10
+        cpu.write("Wifi.IM2_TICKS", 0, 4)
+        cpu.write("Sender.file_size", size, 4)
+        for sym in (
+            "UI.ResetTransferStats", "UI.QueuePaintSpeedEta", "UI.showStatusReceivingFile",
+            "UI.MaybeUpdateProgressBar", "UI.MaybeUpdateTransferInfo",
+            "UI.ChartSample", "UI.UpdateProgressBar", "Wifi.QueueMarkCurrentOk",
+        ):
+            cpu.hook(sym)
+        cpu.run("UI.SendBegin")
+
+        # Case A: fold_crc=1 times only write_bytes across a 16-bit IM2_TICKS wrap.
+        cpu.write("Wifi.IM2_TICKS", 0xFFFA, 4)
+        cpu.write("Sender.fold_crc", 1)
+        cpu.write("Sender.send_ptr", cpu.addr("Sender.tx_buffer"), 2)
+        cpu.write("Sender.send_len", 2048, 2)
+
+        def write_payload(c):
+            c.write("Wifi.IM2_TICKS", (c.read("Wifi.IM2_TICKS", 4) + 11) & 0xFFFFFFFF, 4)
+            c.f &= ~1
+
+        cpu.hook("Sender.write_bytes", write_payload)
+        cpu.run("Sender.transmit_block")
+        self.assertFalse(cpu.f & 1)
+        self.assertEqual(cpu.read("Wifi.rx_burst", 2), 11)
+
+        # Non-UART ticks before SendProgress must not enter rx_ticks.
+        cpu.write("Wifi.IM2_TICKS", (cpu.read("Wifi.IM2_TICKS", 4) + 25) & 0xFFFFFFFF, 4)
+        cpu.write("Sender.remaining", size - 2048, 4)
+        cpu.run("UI.SendProgress")
+        self.assertEqual(cpu.read("Wifi.rx_burst", 2), 0)
+        self.assertEqual(cpu.read("Wifi.rx_ticks", 4), 11)
+
+        # Case B: fold_crc=0 (headers/CRC) never updates rx_burst or rx_ticks.
+        cpu.write("Sender.fold_crc", 0)
+        cpu.hook("Sender.write_bytes", lambda c: (
+            c.write("Wifi.IM2_TICKS", (c.read("Wifi.IM2_TICKS", 4) + 15) & 0xFFFFFFFF, 4),
+            setattr(c, "f", c.f & ~1),
+        ))
+        cpu.run("Sender.transmit_block")
+        self.assertFalse(cpu.f & 1)
+        self.assertEqual(cpu.read("Wifi.rx_burst", 2), 0)
+        self.assertEqual(cpu.read("Wifi.rx_ticks", 4), 11)
+
+        # Case C: AVG uses UART rx_ticks (9 KB/s) while TIME keeps wall-clock elapsed (16 s).
+        cpu.write("Wifi.rx_ticks", 672, 4)
+        cpu.write("Wifi.done_lo", size, 4)
+        cpu.write("Wifi.rx_burst", 0, 2)
+        cpu.write("Wifi.IM2_TICKS", 800, 4)
+        cpu.write("Sender.exit_code", 0)
+        cpu.run("UI.SendResult")
+        cpu.run("UI.QueuePrepareCompletionStats")
+        self.assertEqual(cpu.read("Wifi.operation_state_rx_ticks", 4), 672)
+        self.assertEqual(cpu.read("Wifi.session_elapsed_sec", 4), 16)
+        self.assertEqual(cpu.read("UI.completion_avg_kbs", 2), 9)
 
 
 if __name__ == "__main__":

@@ -143,10 +143,12 @@ class TestBannerLogoExecution(unittest.TestCase):
                     cpu.run("Wifi.IM2_ISR")
                 self.assertEqual(cpu.mem[0x4000:0x5B00], before)
                 if stat == (0, 7):
-                    # An immediate transfer takes ownership of all eight track scans.
+                    # An immediate transfer replaces the notice.
                     cpu.run("UI.DrawEmptyBar")
                     self.assertEqual(cpu.read("Wifi.LFN_NOTICE_TICKS"), 0)
-                    self.assertTrue(all(any(scanline(cpu, y)) for y in range(160, 168)))
+                    for y in range(152, 176):  # the dotted scale and the rule
+                        dots = b"\x88" if y in (152, 159, 166) else b"\0"
+                        self.assertEqual(scanline(cpu, y), b"\xff" * 32 if y == 173 else dots * 30 + b"\0\0", y)
                 else:
                     # Guard pixels left of the first glyph and above the footer.
                     cpu.mem[0x5799] |= 0xF0

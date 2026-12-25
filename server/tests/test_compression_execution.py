@@ -14,7 +14,8 @@ from z80_control import Cpu
 
 class TestCompressionExecution(unittest.TestCase):
     def test_buffer_crc_preserves_inputs_on_both_targets(self):
-        lengths = (0, 1, 2, 3, 255, 256, 257, 511, 512, 4095, 4096, 4097, 8192)
+        lengths = (0, 1, 2, 3, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025,
+                   4095, 4096, 4097, 8192)
         patterns = (
             bytes((index * 37 + 11) & 0xFF for index in range(8192)),
             bytes(8192),
@@ -107,6 +108,63 @@ class TestCompressionExecution(unittest.TestCase):
             cpu.hook(routine)
         return cpu, disk, credits
 
+    def test_classic_raw_writes_span_ipds_and_ignore_foreign_bytes(self):
+        for size in (8192, 8193, 17041):
+            with self.subTest(size=size):
+                data = random.Random(137).randbytes(size)
+                cpu, disk, _ = self.consumer(size)
+                cpu.write('compressed_mode', 0)
+                table = bytes(cpu.mem[0xE000:0xE200])
+                writes = []
+                def write(c):
+                    writes.append(c.pair(0))
+                    disk.extend(c.mem[c.pair(2):c.pair(2) + c.pair(0)])
+                    c.f = 0
+                cpu.hook('EsxDOS.writeChunkPtr', write)
+                # The first IPD contains an envelope followed by 137 data bytes.
+                cpu.mem[0xC019:0xC019+137] = data[:137]
+                cpu.write('buf_ptr', 0xC019, 2)
+                cpu.write('chunk_work', 137, 2)
+                self.assertIsNone(cpu.run('consumeChunk.payload'))
+                self.assertEqual(cpu.read('raw_pending', 2), 137)
+                selected = []
+                cpu.output = lambda port, value: selected.append(value)
+                def receive(payload, ignore=False):
+                    stream = iter(payload)
+                    cpu.input = lambda port: 128 if selected[-1] == 0xC7 else next(stream)
+                    cpu.write('ignore_chunk', int(ignore))
+                    cpu.write('data_avail', len(payload), 2)
+                    stop = cpu.run('recv_no_ui.chunkLoop',
+                                   ('recv_no_ui.waitIPD', 'recv_no_ui.finalize_transfer'),
+                                   limit=1000000)
+                    self.assertIsNone(next(stream, None))
+                    return stop
+                self.assertEqual(receive(b'!' * 8160, True), 'recv_no_ui.waitIPD')
+                self.assertEqual(receive(data[137:1597]), 'recv_no_ui.waitIPD')
+                self.assertEqual(writes, [])
+                self.assertEqual(receive(data[1597:]), 'recv_no_ui.finalize_transfer')
+                self.assertEqual(disk, data)
+                self.assertEqual(writes, [8192] * (size // 8192) + ([size % 8192] if size % 8192 else []))
+                self.assertEqual(cpu.read('crc_cur', 2), binascii.crc_hqx(data, 0xFFFF))
+                self.assertEqual(cpu.read('done_lo', 4), size)
+                self.assertEqual(cpu.read('raw_pending', 2), 0)
+                self.assertEqual(cpu.mem[0xE000:0xE200], table)
+
+    def test_classic_pending_write_failure_aborts_before_ack(self):
+        cpu, _, credits = self.consumer(20)
+        cpu.write('compressed_mode', 0)
+        cpu.write('raw_pending', 13, 2)
+        cpu.write('xfer_rem_lo', 7, 4)
+        cpu.write('buf_ptr', 0xC00D, 2)
+        cpu.write('chunk_work', 7, 2)
+        def fail(c):
+            self.assertEqual((c.pair(2), c.pair(0)), (0xC000, 20))
+            c.f = 1
+        cpu.hook('EsxDOS.writeChunkPtr', fail)
+        self.assertEqual(cpu.run('consumeChunk.payload', ('Wifi_ProtoAbort',)), 'Wifi_ProtoAbort')
+        self.assertEqual(cpu.read('xfer_done'), 0)
+        self.assertEqual(credits, [])
+
     def test_match_copy_checks_full_output_span_and_supports_overlap(self):
         for length in (3, 4, 129, 130):
             for distance in (1, 2, 256):
@@ -152,6 +210,71 @@ class TestCompressionExecution(unittest.TestCase):
                             self.assertEqual(cpu.pair(2), 0xD000 + len(packed))
                         self.assertEqual(cpu.mem[0xBFF0:destination], before_output)
                         self.assertEqual(cpu.mem[0xD000:0xE000], after_output)
+
+    def test_speed_clock_runs_only_while_the_uart_delivers_file_data(self):
+        original = b'a' * 8192
+        group, = compressed_blocks(original, grouped=True)
+        for start in (0, 0xFFE0, 0xFFFFFFE0):
+            with self.subTest(start=start):
+                cpu, disk, credits = self.consumer(len(original))
+                cpu.write('IM2_TICKS', start, 4)
+                cpu.write('rx_ticks', 0xA5A5A5A5, 4)
+                cpu.write('rx_burst', 0xA5A5, 2)
+                cpu.run('StartFileTimer')
+                cpu.hook('recv_no_ui.chunkLoop')
+                active, selected = 0, None
+
+                def advance(ticks):
+                    cpu.write('IM2_TICKS', (cpu.read('IM2_TICKS', 4) + ticks) & 0xFFFFFFFF, 4)
+
+                def select(port, value):
+                    nonlocal selected
+                    self.assertEqual(port, 0xFC3B)
+                    selected = value
+
+                def read(port):
+                    nonlocal active
+                    self.assertEqual(port, 0xFD3B)
+                    if selected == cpu.addr('Uart.UART_STAT_REG'):
+                        return 0x80
+                    self.assertEqual(selected, cpu.addr('Uart.UART_DATA_REG'))
+                    active += 1
+                    advance(1)
+                    return next(pending)
+
+                def write(c):
+                    self.assertEqual(c.read('rx_ticks', 4), active)
+                    disk.extend(c.mem[c.pair(2):c.pair(2) + c.pair(0)])
+                    advance(251)
+                    c.f = 0
+
+                cpu.output, cpu.input = select, read
+                cpu.hook('EsxDOS.writeChunkPtr', write)
+                cpu.hook('CheckUserCancel', lambda c: advance(83))
+                for pos in range(0, len(group), 97):
+                    part = group[pos:pos + 97]
+                    pending = iter(part)
+                    advance(17)
+                    cpu.pair(2, len(part))
+                    stack = cpu.sp
+                    self.assertIsNone(cpu.run('recv_no_ui.readChunk', ('Wifi_ProtoAbort',), limit=1600000))
+                    self.assertIsNone(next(pending, None))
+                    self.assertEqual(cpu.read('rx_ticks', 4), active)
+                    self.assertEqual(cpu.sp, stack)
+                    advance(101)
+                self.assertEqual(active, len(group))
+                self.assertEqual(disk, original)
+                self.assertEqual(cpu.read('crc_cur', 2), binascii.crc_hqx(original, 0xFFFF))
+                self.assertEqual(cpu.read('xfer_done'), 1)
+                # A manifest takes UART time too, but it is not file data.
+                cpu.write('manifest_mode', 1)
+                cpu.write('compressed_mode', 0)
+                cpu.write('rx_burst', 40, 2)
+                cpu.write('chunk_work', 1, 2)
+                cpu.write('xfer_rem_lo', 1, 4)
+                self.assertEqual(cpu.run('consumeChunk.payload', ('consumeChunk.manifest_payload',)),
+                                 'consumeChunk.manifest_payload')
+                self.assertEqual(cpu.read('rx_ticks', 4), active)
 
     def test_malformed_literal_spans_never_write_sd_or_grant_credit(self):
         for length in (1, 2, 127, 128):
@@ -226,10 +349,24 @@ class TestCompressionExecution(unittest.TestCase):
             self.assertEqual(cpu.read('xfer_done'), 1)
             cpu.run('AddSessionBytes')
             self.assertEqual(cpu.read('session_bytes_lo', 4), len(original))
-            self.assertEqual(cpu.read('operation_state_wire_bytes', 4), sum(map(len, groups)))
+            payload = sum(map(len, groups))
+            self.assertEqual(cpu.read('operation_state_wire_bytes', 4), payload)
+            cpu.write('operation_state_rx_ticks', 50, 4)
+            cpu.run('QueuePrepareCompletionStats')
+            self.assertEqual(cpu.read('completion_avg_kbs', 2), payload // 1024)
             self.assertEqual(cpu.sp, 0xFB00)
             self.assertEqual(credits, [32768, 36864])
             self.assertEqual(cancel_checks, list(range(4096, len(original), 4096)) + [len(original)])
+
+    def test_wire_bytes_carry_into_the_high_byte_past_16_mib(self):
+        original = b'BridgeZX ' * 455
+        packed = pack_block(original)
+        group = struct.pack('<HH', len(packed), len(original)) + packed
+        for before in (0xFFF0, 0xFFFFF0, 0x1FFFFF0):
+            cpu, _, _ = self.consumer(0x4000)
+            cpu.write('done_lo', before, 4)
+            self.assertIsNone(self.feed(cpu, group, 4096))
+            self.assertEqual(cpu.read('done_lo', 4), before + len(group))
 
     def test_malformed_groups_abort_without_credit(self):
         first = pack_block(b'a' * 4096)

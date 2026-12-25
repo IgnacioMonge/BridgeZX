@@ -6,49 +6,10 @@ prepare:
     ld de, original
     ld bc, COMMAND_LINE_MAX + 1
     ldir
-    ld hl, command_line_buffer
-.option:
-    call remember_send_host.skip_spaces
-    or a
-    ret z
-    cp '-'
-    jr nz, .done
-    ld de, select_option
-    call .try_opt
+    call prepare_next_send.scan_option
+    cp 2
     jr z, .selected
-    ld de, fast_option
-    call .try_opt
-    jr z, .option
-    ld de, safe_option
-    call .try_opt
-    jr z, .option
-    ld de, unsafe_option
-    call .try_opt
-    jr z, .option
-.done:
     or a
-    ret
-.try_opt:
-    push hl
-    inc hl
-.match:
-    ld a, (de)
-    or a
-    jr z, .boundary
-    xor (hl)
-    and #DF
-    jr nz, .mismatch
-    inc hl
-    inc de
-    jr .match
-.boundary:
-    ld a, (hl)
-    call remember_send_host.delimiter
-    jr nz, .mismatch
-    pop de
-    ret
-.mismatch:
-    pop hl
     ret
 .selected:
     ld (option_ptr), de
@@ -523,10 +484,6 @@ abort:
     scf
     ret
 
-select_option: db "SELECT", 0
-fast_option: db "FAST", 0
-safe_option: db "SAFE", 0
-unsafe_option: db "UNSAFE", 0
 send_option: db '-send "', 0
 globstar: db "**/", 0
 default_filter: db "*", 0

@@ -62,12 +62,13 @@ AddSessionBytes:
     ld de, done_lo
     ld hl, operation_state_wire_bytes
     call .add_u32
+    ASSERT operation_state_rx_ticks = operation_state_wire_bytes + 4
+    ld de, rx_ticks             ; HL: operation_state_rx_ticks
+    call .add_u32
     ENDIF
-; Add the current file's 24-bit elapsed ticks to the session time in seconds.
+; Add the current file's elapsed ticks to the session time in seconds.
 ; UI.Div32By8 returns the 32-bit quotient in DEHL and the tick remainder in A.
-    call ReadXferElapsedTicks24
-    ld e, a
-    ld d, 0
+    call ReadXferElapsedTicks32
     IFDEF NEXT_UART
     ld a, (stats_tick_hz)
     ld c, a
@@ -140,7 +141,10 @@ BeepSuccess:
     ld hl, #0040 : ld de, #0010
 
 BeepTone:
-    push bc : di
+    push bc
+    IFDEF NEXT_UART
+    di
+    ENDIF
 .beep_loop:
     xor a : out (#fe), a : ld b, e
 .delay1:
@@ -149,6 +153,9 @@ BeepTone:
 .delay2:
     djnz .delay2
     dec hl : ld a, h : or l : jr nz, .beep_loop
-    ei : pop bc : ret
+    IFDEF NEXT_UART
+    ei
+    ENDIF
+    pop bc : ret
 
     endmodule

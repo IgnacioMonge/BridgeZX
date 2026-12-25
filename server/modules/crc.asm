@@ -54,39 +54,74 @@ CrcUpdateBuf:
     ret z
     push hl
     push bc
-    exx
-    ld de, (crc_cur)            ; D=high, E=low
-    ld h, high crc16_table
-    exx
-    ; B counts the first partial page; C counts pages (0 means 256).
-    ; The zero-length guard above keeps DJNZ's 0=256 convention internal.
-    ld a, c
+    ; (BC - 1) / 2 gives the last pair index. The shifted-out bit is
+    ; clear for odd lengths, which enter the second half of a pair.
     dec bc
-    inc b
+    ld a, c
+    srl b
+    rra
     ld c, b
+    inc c                       ; number of 512-byte groups
     ld b, a
-.byte_loop:
-    ld a, (hl)
-    inc hl
+    inc b                       ; first group, 0 means 256 pairs
     exx
-    xor d                       ; A = (crc>>8) ^ data = table index
-    ld l, a
-    ld a, e                     ; A = old low
-    ld e, (hl)                  ; new low = table low
-    inc h                       ; HL -> high[index] at #E100
-    xor (hl)                    ; new high = old low ^ table high
-    ld d, a
+    ld de, (crc_cur)
+    ld a, d                     ; A carries the high CRC across EXX
+    ld h, high (crc16_table + 256)
+    jr nc, .odd
     dec h
     exx
-    djnz .byte_loop
-    dec c
-    jp nz, .byte_loop
+.pair:
+    xor (hl)
+    inc hl
     exx
+    ld l, a
+    ld a, e
+    ld e, (hl)
+    inc h
+    xor (hl)
+.odd:
+    exx
+    xor (hl)
+    inc hl
+    exx
+    ld l, a
+    ld a, e
+    xor (hl)                    ; reverse the lookups to finish on the low page
+    dec h
+    ld e, (hl)
+    exx
+    djnz .pair
+    dec c
+    jp nz, .pair
+    exx
+    ld d, a
     ld (crc_cur), de
     exx
     pop bc
     pop hl
     ret
+
+    IFDEF NEXT_UART
+; Update shadow CRC (DE' with H' = high crc16_table) over A bytes at HL (0 = 256).
+; Preserves BC and HL; updates DE' and leaves H' = high crc16_table; AF, DE clobbered.
+CrcUpdateBurst:
+    push bc
+    ld c, a
+    ld b, 0
+    or a
+    jr nz, .count_ok
+    inc b                       ; A = 0 -> BC = 256
+.count_ok:
+    ld de, (crc_cur)            ; save untouched (crc_cur); CrcUpdateBuf preserves DE
+    exx
+    ld (crc_cur), de            ; seed CrcUpdateBuf from live shadow DE'
+    exx
+    call CrcUpdateBuf           ; leaves DE' updated and H' = high crc16_table, preserves HL, DE
+    ld (crc_cur), de            ; restore untouched (crc_cur)
+    pop bc
+    ret
+    ENDIF
 
 ; Verifica si el CRC calculado coincide con el esperado
 ; Salida: Carry Set (C=1) si ERROR. Carry Clear (C=0) si OK.

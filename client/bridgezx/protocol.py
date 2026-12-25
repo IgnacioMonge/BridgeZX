@@ -8,8 +8,13 @@ from pathlib import Path
 from typing import Callable, Sequence, Tuple
 
 from . import constants as C
-from .crc import crc16_ccitt_bytes, crc16_ccitt_file, crc16_ccitt_file_snapshot
-from .names import format_fixed_ascii, format_spectrum_size, validate_remote_path
+from .crc import (
+    crc16_ccitt_bytes,
+    crc16_ccitt_file,
+    crc16_ccitt_file_snapshot,
+    crc16_ccitt_update,
+)
+from .names import format_fixed_ascii, format_manifest_file_size, format_spectrum_size, validate_remote_path
 
 QUEUE_MANIFEST_VERSION = 3
 QUEUE_MANIFEST_SIZE_BYTES = 6
@@ -26,7 +31,10 @@ LAIN_HEADER_SIZE = LAIN_HEADER.size
 
 def compressed_file_header(header: bytes) -> bytes:
     """Set z1's size flag on a locally constructed file header; preserve CRC."""
-    size = int.from_bytes(header[4:8], 'little') | COMPRESSED_SIZE_FLAG
+    size = int.from_bytes(header[4:8], 'little')
+    if size & COMPRESSED_SIZE_FLAG:
+        raise ValueError("Compressed file size must fit in 31 bits")
+    size |= COMPRESSED_SIZE_FLAG
     return header[:4] + size.to_bytes(4, 'little') + header[8:]
 
 
@@ -40,11 +48,17 @@ def lain_data_header(
     index: int,
     total: int,
     name: str,
+    *,
+    classic_z1: bool = False,
 ) -> bytes:
+    if not isinstance(payload_length, int) or not 0 <= payload_length <= _UINT32_MAX:
+        raise ValueError("LAIN payload length must be a u32 value")
     name_b = _encode_lain_name(name)
+    # Classic reserves FN bit 31 for compression. FL uses all 32 bits for raw data.
+    marker = b"FL" if classic_z1 and payload_length & COMPRESSED_SIZE_FLAG else b"FN"
     return LAIN_HEADER.pack(
-        b"LAIN", payload_length & 0xFFFFFFFF,
-        payload_crc & 0xFFFF, b"FN", index & 0xFF, total & 0xFF, len(name_b),
+        b"LAIN", payload_length,
+        payload_crc & 0xFFFF, marker, index & 0xFF, total & 0xFF, len(name_b),
     ) + name_b
 
 
@@ -56,26 +70,59 @@ def parse_received_file_header(header: bytes) -> tuple[int, int | None, int]:
     return size, crc, name_len
 
 
+def is_received_ping_header(header: bytes) -> bool:
+    """Return True for a non-destructive P2P peer probe (index=0, total=1, size=0)."""
+    if len(header) != LAIN_HEADER_SIZE:
+        return False
+    magic, size, _crc, marker, index, total, name_len = LAIN_HEADER.unpack(header)
+    return (
+        magic == b"LAIN"
+        and size == 0
+        and marker == b"FN"
+        and index == 0
+        and total == 1
+        and name_len == 4
+    )
+
+
 def parse_received_envelope(header: bytes) -> tuple[int, int | None, int, int, int]:
     """Validate a reverse LAIN envelope before reading its bounded body/name.
 
     A file marked ``FT`` was sent in one pass: its CRC follows its data and
-    is None here. Manifests and older senders' files (``FN``) carry it.
+    is None here. So was one marked ``FX``, whose bytes are also masked.
+    Manifests and older senders' files (``FN``) carry their CRC.
     """
     if len(header) != LAIN_HEADER_SIZE:
         raise ValueError("LAIN header has the wrong size")
     magic, size, crc, marker, index, total, name_len = LAIN_HEADER.unpack(header)
-    if magic != b"LAIN" or marker not in (b"FN", b"FT") or (index == 0 and marker != b"FN"):
+    if (magic != b"LAIN" or marker not in (b"FN", b"FT", b"FX")
+            or (index == 0 and marker != b"FN")):
         raise ValueError("Invalid LAIN file header")
     if not 1 <= total <= C.MAX_BATCH_FILES or not 0 <= index <= total:
         raise ValueError("Invalid LAIN file index/count")
     if not 1 <= name_len <= C.MAX_REL_PATH_LEN:
         raise ValueError("LAIN name length must be 1..127 bytes")
-    if size > C.MAX_SINGLE_FILE_BYTES:
-        raise ValueError("File exceeds the 2 MiB limit")
     if index == 0 and not QUEUE_MANIFEST_FIXED_BYTES <= size <= C.QUEUE_BUF_BYTES:
         raise ValueError("Manifest exceeds its 40..4096 byte bounds")
     return size, crc if marker == b"FN" else None, index, total, name_len
+
+
+# A long run of 0xFF on the ESP's UART at 2 Mbaud stopped sends from a real
+# Next. It masks its files with the low bytes of its CRC-16 table, by offset.
+_FILE_MASK = bytes(crc16_ccitt_update(0, bytes([index])) & 0xFF for index in range(256))
+
+
+def received_file_is_masked(header: bytes) -> bool:
+    return header[10:12] == b"FX"
+
+
+def unmask_received(data: bytes, offset: int) -> bytes:
+    """Undo the mask of file bytes that start at this offset in the file."""
+    start = offset % 256
+    mask = (_FILE_MASK * ((start + len(data)) // 256 + 1))[start:start + len(data)]
+    return (int.from_bytes(data, "little") ^ int.from_bytes(mask, "little")).to_bytes(
+        len(data), "little"
+    )
 
 
 def decode_received_name(data: bytes, expected_len: int) -> str:
@@ -87,8 +134,11 @@ def decode_received_name(data: bytes, expected_len: int) -> str:
     return data.decode("ascii")
 
 
-# A ZX->PC manifest names its sender in op_id; 1 (older builds) names none.
-RECEIVED_SENDERS = {2: "classic", 3: "next"}
+# A ZX->PC manifest names its sender in op_id; 1 (older builds) names none, and
+# another computer sends a random one. A Next that can mask its files sends
+# MASKING_NEXT, and does so once the reply to its manifest is "OX".
+MASKING_NEXT = 0x103
+RECEIVED_SENDERS = {2: "classic", 3: "next", MASKING_NEXT: "next"}
 
 
 @dataclass(frozen=True)
@@ -277,6 +327,8 @@ def build_queue_manifest_payload(
         raise ValueError("Manifest total count is inconsistent with global files")
     if total_payload > global_bytes:
         raise ValueError("Manifest local payload exceeds global payload")
+    if total_manifests == 1 and total_payload != global_bytes:
+        raise ValueError("Single manifest local payload differs from global payload")
     if ordinal == 1 and global_offset != 0:
         raise ValueError("First manifest must start at global offset zero")
     manifest_end = global_offset + n
@@ -316,7 +368,7 @@ def build_queue_manifest_payload(
         out.append((i + 1) & 0xFF)
         out.extend(
             format_fixed_ascii(
-                format_spectrum_size(size), QUEUE_MANIFEST_SIZE_BYTES
+                format_manifest_file_size(size), QUEUE_MANIFEST_SIZE_BYTES
             ).encode("ascii")
         )
         out.append(len(name_b) & 0xFF)
@@ -341,6 +393,8 @@ def validate_queue_manifest_payload(
     """Validate a complete BRXQ v3 body before CRC or network activity."""
     if not isinstance(payload, bytes) or len(payload) < QUEUE_MANIFEST_FIXED_BYTES:
         raise ValueError("Manifest body is shorter than its 40-byte header")
+    if len(payload) > C.QUEUE_BUF_BYTES:
+        raise ValueError("Manifest exceeds its 4096 byte bound")
     if payload[:4] != b"BRXQ" or payload[4] != QUEUE_MANIFEST_VERSION:
         raise ValueError("Manifest body is not BRXQ v3")
     local_files = payload[5]
@@ -368,6 +422,8 @@ def validate_queue_manifest_payload(
         raise ValueError("Manifest global offset is invalid")
     if local_bytes > global_bytes:
         raise ValueError("Manifest local payload exceeds global payload")
+    if total_manifests == 1 and local_bytes != global_bytes:
+        raise ValueError("Single manifest local payload differs from global payload")
     if ordinal == 1 and offset != 0:
         raise ValueError("First manifest must start at global offset zero")
     manifest_end = offset + local_files
@@ -438,6 +494,8 @@ def build_file_frame(
     """Return (header, payload_len, crc) for a real file transfer."""
     p = Path(path)
     plen = p.stat().st_size if expected_size is None else expected_size
+    if not isinstance(plen, int) or not 0 <= plen <= _UINT32_MAX:
+        raise ValueError("File size must be a u32 value")
     if payload_out is None:
         crc = crc16_ccitt_file(
             p,

@@ -4,12 +4,12 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/readme/hero-light.svg">
-    <img src="assets/readme/hero-light.svg" alt="BridgeZX 1.3 Round Trip：通过 Wi-Fi 在电脑与 ZX Spectrum 之间双向传输文件" width="100%">
+    <img src="assets/readme/hero-light.svg" alt="BridgeZX 1.4 Direct Link：通过 Wi-Fi 在电脑与 ZX Spectrum 之间，以及两台 Spectrum 之间直接传输文件" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  <a href="https://github.com/IgnacioMonge/BridgeZX/releases/latest"><img src="https://img.shields.io/badge/release-1.3.0%20%C2%B7%20Round%20Trip-00b4e6?style=flat-square&labelColor=1f2328" alt="Release 1.3.0, Round Trip"></a>
+  <a href="https://github.com/IgnacioMonge/BridgeZX/releases/latest"><img src="https://img.shields.io/badge/release-1.4.0%20%C2%B7%20Direct%20Link-00b4e6?style=flat-square&labelColor=1f2328" alt="Release 1.4.0, Direct Link"></a>
   <img src="https://img.shields.io/badge/desktop-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2fbf45?style=flat-square&labelColor=1f2328" alt="Desktop: Windows, macOS and Linux">
   <img src="https://img.shields.io/badge/Spectrum-Classic%20%C2%B7%20Next-e3242b?style=flat-square&labelColor=1f2328" alt="Spectrum: Classic and Next">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8b98ab?style=flat-square&labelColor=1f2328" alt="License: MIT"></a>
@@ -35,29 +35,39 @@
 
 <br>
 
-**BridgeZX** 通过 Wi-Fi 在电脑与 ZX Spectrum 的 SD 卡之间传输文件，支持配备 divMMC 或 ZX-Uno 及 ESP 模块的 Classic，以及 Spectrum Next。无需线缆，也无需来回插拔存储卡：在电脑上把文件加入队列，文件就会出现在 Spectrum 上；在 Spectrum 上选择文件，文件就会传到电脑上。电脑端是适用于 Windows、macOS 和 Linux 的 Qt 应用，另有 Python 命令行工具；Spectrum 端是一个小巧的 dot 命令。
+**BridgeZX** 通过 Wi-Fi 在电脑与 ZX Spectrum 的 SD 卡之间——或者直接在两台 Spectrum 之间无需电脑——传输文件，支持配备 divMMC 或 ZX-Uno 及 ESP 模块的 Classic，以及 Spectrum Next。无需线缆，也无需来回插拔存储卡：在电脑与 Spectrum 之间传队列，或从 BASIC / Next 浏览器直接由一台 Spectrum 传往另一台 Spectrum。电脑端提供适用于 Windows、macOS 和 Linux 的 Qt 应用及 Python 命令行；Spectrum 端是一个小巧的 dot 命令。
 
 <a id="new-in-120--blazing-star"></a>
 <a id="new-in-13--round-trip"></a>
+<a id="new-in-14--direct-link"></a>
 
-## 1.3 新功能 — Round Trip
+## 1.4 新功能 — Direct Link
 
-这座桥现在可以双向通行。Spectrum 能够把文件乃至整个文件夹发回电脑：界面相同，检查相同，桌面窗口也相同。
+**Direct Link** 让两台 Spectrum 之间无需电脑即可直接通过 Wi-Fi 互传文件。1.4 还将文件与队列上限提升至接近 4 GiB，新增双 SD 卡切换、Classic 双向实时速率图、Next 全面提速，并汇总了自 1.3.0 以来的全部改进与修复。
 
 <p align="center">
-  <img src="assets/readme/round-trip.webp" alt="Qt 桌面客户端向 Spectrum Next 发送队列，随后 Next 使用 .brzxn -send 将文件发回" width="100%">
+  <img src="assets/readme/p2p.webp" alt="Spectrum Next (.brzxn -send) 与 ZX Spectrum Classic (.brzx) 之间显示 [NX] 的 Direct Link 直连传输" width="100%">
 </p>
-<p align="center"><sub>真实录屏，双向传输，Spectrum 以大画面显示，发送方在左侧：桌面客户端向 Spectrum Next（模拟）发送文件，随后 Next 使用 <code>.brzxn -send</code> 将文件发回。</sub></p>
+<p align="center"><sub>真实 Direct Link 录屏（ZEsarUX 模拟器）：Spectrum Next 使用 <code>.brzxn -send</code> 将 <code>GAMES/*.TAP</code> 直接发送到 Classic，完全无需电脑。</sub></p>
 
-- **从 Spectrum 发送**：Classic 上的 `.brzx -send` 和 Next 上的 `.brzxn -send` 会打开 BridgeZX 界面，显示文件表和进度条。两者都会记住上次使用的电脑，之后发送时只需指定文件或文件夹。
-- **集成到 Next 浏览器**：在 NextZXOS 2.07+ 上打开一次 `BRZXMENU.DOT`，文件浏览器便会为文件和文件夹添加 **seNd to PC**，为文件夹添加 **Filter...**（文件名掩码，可选择是否包含子文件夹）。首次发送时会询问目标电脑和端口（默认 6144）。
-- **整个文件夹**：每次发送最多 999 个文件，包括子文件夹；电脑端会重建目录树。空文件夹、以点开头的文件夹、隐藏文件夹和系统文件夹会被跳过。
-- **确认接收**：借助 CRC-16 和电脑返回的回执，可以区分已确认、被拒绝和不确定的结果。重新发送的文件只有在 CRC 校验通过后才会替换电脑上的副本。
-- **一个窗口，双向传输**：在 Qt 客户端中依次选择 **Receive from Spectrum** 和 **Enable reception**；文件会保存到 Downloads/BridgeZX 或记住的文件夹，**Open folder** 可直接打开查看。
-- **更快**：ESP 支持时，Next 以 2 Mbaud 发送，否则回退到 115200 波特。Classic 发送大数据块所需的 CPU 周期大幅减少，两种机型上的文件掩码匹配也更快。
-- **UART 驱动**：两种 Spectrum 现在都通过 [UartZX](https://github.com/IgnacioMonge/UartZX) 驱动 ESP，这是我们为 divMMC/ZX-Uno 和 Next 共用的 Z80 UART 驱动。Next 在把当前数据块写入 SD 卡的同时请求下一个 2 KiB 块，用 UART 中断接收应答，并锁存帧错误和溢出错误：只有受影响的文件会失败，损坏的数据流通过重置 ESP 恢复。在真机上，Next 向电脑发送的速度约为 96 KiB/s。
-- **Classic 支持长文件名**：使用 esxDOS 0.9.0 或更高版本并开启长文件名（`LFN=1`）时，Classic 在两个方向上都保留长文件名，并在启动时显示 `LFN SUPPORTED`。含 Latin-1 重音字母的文件名以纯 ASCII 发送（`Ñandú.txt` 变为 `Nandu.txt`）。较旧的 esxDOS 版本仍使用 8.3 别名。
-- **配套更新**：当已安装的接收端支持时，Qt 和 CLI 会通过网络同时安装加载器和有效载荷。
+### 重点新特性
+
+- **Spectrum ↔ Spectrum 无电脑直连传输**：`.brzx -send` 与 `.brzxn -send` 在两端都升级至 `1.4` 时支持 Classic ↔ Next、Classic ↔ Classic 与 Next ↔ Next 互传；自动识别目标是电脑（`[PC]`）、Classic（`[ZX]`）还是 Next（`[NX]`）并在 IP 前显示标记；按整次操作自动适配长文件名或无冲突 8.3 别名；支持空文件（`0` 字节）直传并在按 BREAK 时立即中止。
+- **单个文件与队列最高可达 4 GiB**：收发两端更新后，单文件或最多 999 个文件的队列总容量不再受旧 2 MiB 限制，最高可达 `4,294,967,295` 字节；从电脑发往 Classic 的可压缩文件（2 GiB 以下）会在传输途中自动压缩。
+- **双 SD 卡切换（`D` 键）**：在 Next KS3、装有第二张卡的 KS1/KS2 或双槽 divMMC 上，待机时按 `D` 可切换接收驱动器（`C:>`/`D:>` 或 `hd0`/`hd1`），目标目录、容量和用量条会同步切换，退出时恢复原驱动器。
+- **Classic 双向实时速率图**：用虚线实时速率图取代旧的全局进度条，收发双向均可使用，并将 UART 实际传输速率共享给桌面客户端，每页 10 行并对齐 `N` 序号列。
+
+### Spectrum Next 更快更稳
+
+- **传输大幅提速，老旧 ESP 固件收益尤为明显**：直接按扇区写入 SD 卡配合更大接收缓冲后，搭载原厂 ESP-AT 1.2.0.0 的实体 KS2 接收实测达到 **122 KiB/s**（`2.0 MiB` 用时 `16.8 s`）；KS2/KS3 在旧 ESP 固件下发送现已采用 2 Mbaud 加硬件流控（4 MiB 达 **93 KiB/s**；早期主板自动回退至 230400 波特）。
+- **更快启动与界面打磨**：Next 启动速度大幅加快，换上与 Classic 一致的双亮度 `bridgezx` 徽标与 `N` 序号列，速率图平滑扩展至 199 KB/s、消除了起手平直段与百分比闪烁，并只在整条队列结束时响起完成提示音（出错仍即时提示）。
+- **可靠性修复**：从 Next 发送含长串 `FF` 字节的文件（如闪存或 ROM 镜像）不再卡死；2 Mbaud 接收可正常恢复而不再跌至 ~10 KiB/s；KS3 固件的应答尾音不再触发握手超时；无论当前处于哪张 SD 卡均可顺利通过 Wi-Fi 升级。
+
+### Classic 提速、更安全的操作与桌面端修复
+
+- **Classic 双向传输提速**：更快的 UART 读写、对齐写入 SD 卡、更快 CRC 校验、发送时的 SD 预读以及更轻量的列表刷新明显缩短真实耗时。
+- **更安全的操作与更清楚的结果**：待机按 BREAK 退出前增加二次确认；大批量分批队列的所有失败文件均完整保留在末尾汇总中；取消后在重连期间保留最后进度画面；拒绝未知的 `-选项` 参数，不再误建目录；更新失败时清理残留列表项；移除 `.brzxn -fast`（自动模式在支持时已默认采用 2 Mbaud；保留 `-safe`）。
+- **桌面客户端修复（含 macOS）**：修复在较新 macOS 版本上启动闪退的问题（改用 Qt 6.11.3 打包；受影响的 1.2.0/1.3.0 安装包需手动替换）；更新重启后自动多次重试状态检测；隐藏未压缩接收初期的缓冲速度虚高；大型队列以 `GB` 显示容量。
 
 完整列表见[更新日志](CHANGELOG.md)。
 
@@ -66,12 +76,12 @@
 <table>
   <tr>
     <td width="33%" valign="top">
-      <h3>⇄ 双向传输</h3>
-      电脑 → Spectrum 使用桌面队列，Spectrum → 电脑使用 <code>-send</code> 或 Next 浏览器。
+      <h3>⇄ PC ↔ ZX 与 ZX ↔ ZX</h3>
+      电脑 ↔ Spectrum 通过桌面队列或 CLI，两台 Spectrum 之间使用 <code>-send</code> 无电脑直连。
     </td>
     <td width="33%" valign="top">
-      <h3>▦ 最多 999 个文件</h3>
-      无论客户端在后台需要多少份清单，都只有一次操作、一个计数器和一个进度条。
+      <h3>▦ 最多 999 个文件（&lt; 4 GiB）</h3>
+      无论后台需要多少清单，都只有一次操作、一个计数器和一个百分比，支持至 <code>4 GiB - 1 B</code>。
     </td>
     <td width="33%" valign="top">
       <h3>✓ 可靠校验</h3>
@@ -81,22 +91,22 @@
   <tr>
     <td width="33%" valign="top">
       <h3>Aa 真实文件名</h3>
-      Next 保留长文件名。Classic 写入 8.3 别名，在 esxDOS 0.9.0 及更高版本上则写入长文件名。
+      Next 和 esxDOS 0.9.0+ 保留长文件名；Classic 在整次操作内生成无冲突的 8.3 别名。
     </td>
     <td width="33%" valign="top">
-      <h3>» 关键之处更快</h3>
-      Next 上使用 2 Mbaud UART，向 Classic 发送时自动压缩，并实时显示速度和整个队列的 ETA。
+      <h3>» 双端高速</h3>
+      Next 支持直接 SD 写入与 2 Mbaud UART，Classic 支持自动压缩，双方均带实时图表与队列 ETA。
     </td>
     <td width="33%" valign="top">
       <h3>↻ 自动更新</h3>
-      桌面客户端可以更新自身和 Spectrum 服务端，并将旧版服务端保留为 <code>.BAK</code>。
+      桌面客户端自 1.4 起可同步更新自身和 Spectrum 服务端，并将旧版服务端保留为 <code>.BAK</code>。
     </td>
   </tr>
 </table>
 
 ## 实际效果
 
-下面的每个画面都是 1.3.0 版本的真实截图：在 ZEsarUX 模拟器中运行，配合模拟的 ESP 模块，并由真实的桌面客户端驱动。模拟器中的速度不代表硬件实测数据。
+下面的每个画面都是 1.4.0 版本的真实截图：在 ZEsarUX 模拟器中运行，配合模拟的 ESP 模块，并由真实的桌面客户端驱动。模拟器中的速度不代表硬件实测数据。
 
 <p align="center">
   <img src="assets/readme/classic-round-trip.webp" alt="Qt 桌面客户端向 Classic ZX Spectrum 发送由多个文件夹组成的队列，随后 Classic 使用 .brzx -send 将其发回" width="100%">
@@ -125,6 +135,11 @@
     </td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="assets/readme/round-trip.webp" alt="Qt 桌面客户端向 Spectrum Next 发送队列，随后 Next 使用 .brzxn -send 将文件发回" width="100%">
+</p>
+<p align="center"><sub>电脑 ↔ Next，Spectrum 以大画面显示，发送方在左侧：桌面客户端向 Spectrum Next 发送文件，随后 Next 使用 <code>.brzxn -send</code> 将文件发回。</sub></p>
 
 <a id="2-what-you-need"></a>
 
@@ -191,6 +206,7 @@
 
 - **电脑 → Spectrum**：在桌面客户端中选择 **Send to Spectrum**，输入 Spectrum 屏幕上显示的 IP，添加文件或文件夹，然后点击 **Send queue**。
 - **Spectrum → 电脑**：选择 **Receive from Spectrum** 并点击 **Enable reception**，然后在 Spectrum 上运行 `.brzx -send 192.168.1.10 "GAME.TAP"`（Classic）或 `.brzxn -send 192.168.1.10 "GAME.TAP"`（Next），并将其中的地址换成你的电脑地址。在 Next 上也可以在浏览器中选择 **seNd to PC**。
+- **Spectrum → Spectrum（`Direct Link`）**：在接收端 Spectrum 运行 `.brzx` 或 `.brzxn`，并在发送端执行 `.brzx -send <Spectrum_IP> "GAME.TAP"` 或 `.brzxn -send <Spectrum_IP> "**/*.tap"`，完全无需电脑。
 
 首次启用接收时，Windows Defender 防火墙或 macOS 防火墙可能会询问是否允许 BridgeZX 接受传入连接。请在你的专用网络上允许；否则 Spectrum 会报告无法连接。
 
@@ -202,14 +218,15 @@
 <a id="1-if-you-already-use-11x"></a>
 <a id="1-updating-to-121"></a>
 
-## 升级到 1.3
+## 升级到 1.4
 
-安装 1.3.0 桌面客户端，并在每台机器上替换 **Spectrum 端的两个文件**（加载器和有效载荷），从 1.2.x 升级时也不例外：
+> [!IMPORTANT]
+> **从 1.3.0 升级需手动复制一次：** `1.4.0` 启用了新的服务端压缩格式，无法从 `1.3.0` 直接通过网络升级。请先安装 `1.4.0` 桌面客户端，然后手动将**两份 Spectrum 文件**复制一次到 SD 卡。从 `1.4.0` 起，**Check Updates** 和 `bridgezx update` 将恢复通过 Wi-Fi 成对升级。
 
-- **Classic**：Classic 软件包中的 `/BIN/BRZX` 和 `/BIN/BRZX.BIN`。
-- **Spectrum Next**：Next 软件包中的 `/DOT/BRZXN` 和 `/DOT/BRZXN.BIN`。如果旧版本安装在 `/BIN` 中，请在 `/DOT` 中装好这对文件后，删除旧位置中的 `BRZXN`、`BRZXN.BIN`、`BRZXN.BAK` 和 `BRZXN.NEW`。
+- **Classic**：Classic `1.4.0` 软件包中的 `/BIN/BRZX` 和 `/BIN/BRZX.BIN`。
+- **Spectrum Next**：Next `1.4.0` 软件包中的 `/DOT/BRZXN` 和 `/DOT/BRZXN.BIN`。如果旧版本安装在 `/BIN` 中，请在 `/DOT` 中装好这对文件后，删除旧位置中的 `BRZXN`、`BRZXN.BIN`、`BRZXN.BAK` 和 `BRZXN.NEW`。在 NextZXOS 2.07+ 上解压后打开一次 `BRZXMENU.DOT`。
 
-Qt 中的 **Check Updates** 会通过网络安装已发布的文件对；当电脑上有对应的构建时，CLI 可以用 `bridgezx update --target classic IP` 或 `bridgezx update --target next IP` 完成同样的操作。首次安装时，或旧版 Classic 接收端拒绝较大的有效载荷时，请将这对文件复制到 SD 卡。即使 BIN 已是最新版本，Next 的掩码选择器也需要同一构建中的加载器。
+升级到 `1.4.0` 后，Qt 中的 **Check Updates** 与 CLI 的 `bridgezx update --target classic|next IP` 即可继续通过网络成对安装。
 
 ## 使用 BridgeZX
 
@@ -234,7 +251,7 @@ Qt 中的 **Check Updates** 会通过网络安装已发布的文件对；当电�
 
 ### 发送大量文件
 
-从电脑向 Spectrum 发送超过 99 个文件时，屏幕上仍显示为一次操作。客户端在后台拆分任务；Spectrum 始终只有一个计数器、一个总数和一个进度条。在各部分之间，你可能会短暂看到 **Preparing next batch of files...** ——这是衔接过程，并不是第二次传输。
+从电脑向 Spectrum 发送超过 99 个文件时，屏幕上仍显示为一次操作。客户端在后台拆分任务；Spectrum 始终只有一个计数器、一个总数和一个百分比。在各部分之间，你可能会短暂看到 **Preparing next batch of files...** ——这是衔接过程，并不是第二次传输。
 
 <a id="7-speed-and-remaining-time"></a>
 
@@ -242,14 +259,19 @@ Qt 中的 **Check Updates** 会通过网络安装已发布的文件对；当电�
 
 `VEL` 是当前速度。`ETA` 是**队列中所有剩余内容**的剩余时间，而不仅仅是当前文件。在 Classic 上，服务端与桌面端版本匹配时，会在传输过程中压缩适合压缩的文件；SD 卡上的文件保持不变，压缩效果不足的文件则按原样传输。这些数值取决于 UART、ESP 固件、Wi-Fi 和 SD 卡：它们是实时读数，而非承诺。
 
+连接 Classic 1.4 及以上版本时，电脑端会使用与 Classic 相同的接收计数器计算实时速率 `VEL` 和最终均值 `AVG`，统计 UART 上经压缩后的实际传输字节数；启用压缩时按块/组回报，未压缩时在文件末尾回报，解压与 SD 写入耗时仍计入 `TIME` 与 `ETA`。连接旧版接收端时电脑保持按总耗时统计均值。
+
+在 Classic 上，这些数值下方的图表每半秒绘制一条竖线，高度对应传输速度（接收和发送模式均可用）。图表画满后会滚动。虚线标出刻度的零点、中点和顶端；刻度随当前可见的最高速度自动调整，并显示在右侧。文件计数器旁的百分比表示整个队列的进度。
+
 <a id="8-when-a-file-fails"></a>
 
 ### 文件传输失败时
 
 每个文件写入后都会经过校验。损坏的文件会被标记为 `FAIL` 并从 SD 卡中删除，队列中的其余文件继续传输，最终摘要会统计错误数。如果你从电脑端取消或网络中断，客户端会如实报告；它绝不会把未完成的发送报告为成功。
 
-- **Next**：BREAK 可取消正在进行的传输。空闲时按 BREAK 会返回 NextZXOS 菜单，并让 ESP 保持在 115200 波特，因此其他 Wi-Fi dot 命令可以立即使用。
-- **Classic**：空闲时按 BREAK 会停止 ESP 服务端并返回 BASIC，你的程序保持完好。如果大型程序或较低的 `CLEAR` 占用了 RAM 32128–65280，此时 BREAK 会被忽略；请改为复位 Spectrum。
+- **两张 SD 卡**（Next KS3、装有第二张卡的 KS1/KS2，或带两个卡槽的 divMMC）：空闲时按 D，可改为在另一张卡上接收。目标文件夹和用量条会随之切换。用量条显示驱动器名称：Next 为 `C:>` 或 `D:>`，Classic 为 `hd0` 或 `hd1`。服务器更新始终写入启动 BridgeZX 的那张卡，在 Next 上则写入 C:。退出 BridgeZX 时会恢复原来的驱动器。
+- **Next**：BREAK 可取消正在进行的传输。空闲时按两次 BREAK 会返回 NextZXOS 菜单，并让 ESP 保持在 115200 波特，因此其他 Wi-Fi dot 命令可以立即使用。
+- **Classic**：空闲时按两次 BREAK 会停止 ESP 服务端并返回 BASIC，你的程序保持完好。如果大型程序或较低的 `CLEAR` 占用了 RAM 32128–65280，此时 BREAK 会被忽略；请改为复位 Spectrum。
 
 <a id="10-port-and-destination-folder"></a>
 <a id="spectrum-commands"></a>
@@ -258,7 +280,7 @@ Qt 中的 **Check Updates** 会通过网络安装已发布的文件对；当电�
 
 ```text
 .brzx  [-unsafe] [port] [directory]
-.brzxn [-fast|-safe] [-unsafe] [port] [directory]
+.brzxn [-safe] [-unsafe] [port] [directory]
 .brzx  -send [HOST [PORT]] "PATH|MASK"
 .brzxn -send [HOST [PORT]] "PATH|MASK"
 .brzx  -send -to HOST [PORT]
@@ -308,7 +330,7 @@ Qt 中的 **Check Updates** 会通过网络安装已发布的文件对；当电�
 - 已存在的文件夹（绝对或相对路径）会直接使用。不存在的文件夹会被创建（仅创建最后一级；父文件夹必须已存在）。未指定文件夹时，文件会保存到当前目录。
 - 如果 BridgeZX 无法选择或读取目标位置，会显示 `DIR ERR` 并在接收前停止。退出时，Classic 需复位，Next 按任意键即可。
 - `-unsafe` 允许在本次会话中向 `/SYS` 和 `/TMP` 传输；标准镜像会保护这两个目录。正在运行的服务端文件（`/BIN/BRZX.BIN` 或 `/DOT/BRZXN.BIN`）始终通过更新程序处理。
-- 在 Next 上，默认的自动模式会在 UART/ESP 链路验证通过时使用 2 Mbaud，否则回退到安全速率（屏幕上显示 `SAFE MODE`）。`-fast` 和 `-safe` 可强制使用其中一种模式。
+- 在 Next 上，默认的自动模式会在 UART/ESP 链路验证通过时使用 2 Mbaud，否则回退到安全速率（屏幕上显示 `SAFE MODE`）。如果文件在 2 Mbaud 下持续失败，`-safe` 可强制使用安全速率；它只影响接收。
 
 </details>
 
@@ -321,13 +343,14 @@ Qt 中的 **Check Updates** 会通过网络安装已发布的文件对；当电�
 桌面客户端可以更新自身、已连接的 Spectrum 服务端，或两者都更新（[详情](client/README.md#3-updates)）。Qt 会从对应已连接机器的 ZIP 中更新或重新安装加载器和 `.BIN`；旧版清单仅提供有效载荷更新。Spectrum 会将之前的 `.BIN` 保留为 `.BAK`。
 
 > [!IMPORTANT]
-> BRXQ v3 会校验更新目标和有效载荷的完整性，但不会验证发送方的身份。请仅在受信任的局域网中运行 Spectrum 服务端。
+> BridgeZX 会校验更新目标和有效载荷的完整性，但不会验证发送方的身份。请仅在受信任的局域网中运行 Spectrum 服务端。
 
 <a id="12-limits"></a>
 
 ## 限制
 
-- 每次发送最多 999 个文件，每个文件最大 2 MiB。
+- 每次最多发送 999 个文件，单个文件及队列总大小须小于 4 GiB（`4,294,967,295` 字节，需收发两端均为 1.4 或更高版本）。两台 `1.4.0` Spectrum 直连还支持空文件（`0` 字节）；桌面队列会跳过空文件。
+- 直连发送至 `1.3.0` Spectrum 接收端时会提示 `Update receiver to 1.4.0+`。命令行中未知的 `-选项` 会报错拒绝，不再被当作目录路径。
 - 某个文件失败不会中断其后的文件；最终结果会列出每一处失败。
 - 客户端能够区分超时、连接关闭、套接字错误、取消，以及在所有字节都已发出后结果变为未知的发送。
 
@@ -349,6 +372,7 @@ flowchart LR
   ENG <-->|"TCP · 端口 6144"| ESP["ESP Wi-Fi 模块<br/>（原厂 AT 固件）"]
   ESP <-->|"UART"| ZX["Spectrum 服务端<br/>BRZX · BRZXN"]
   ZX <--> SD[("SD 卡<br/>esxDOS · NextZXOS")]
+  ESP <-.->|"Direct Link · TCP 6144<br/>Spectrum ↔ Spectrum"| PEER["另一台 Spectrum<br/>ESP + BRZX / BRZXN"]
 ```
 
 - **桌面客户端**：Qt 窗口和 Python 命令行调用同一个引擎（`client/bridgezx/transfer.py`）；窗口只是一层适配。
@@ -383,8 +407,10 @@ flowchart LR
 git submodule update --init vendor/UartZX
 make -C server brzx next-poc senders
 python3 -m pip install z80==1.2.0
-python3 -m unittest discover -s server/tests -v
+make -C server test
 ```
+
+（`python3 -m unittest discover -s server/tests -v` 仍兼容用于运行单项测试；`make -C server test` 会先构建再通过 `server/run_tests.py` 并行运行完整测试集。）
 
 测试套件结合了源码检查和对已构建二进制文件的执行；缺少有效载荷时会跳过这些测试，过时的二进制文件则会以 `Stale server binaries` 失败。它不模拟硬件时序、中断或 SD 卡——自动化测试不能取代在真实 Spectrum 上的运行。客户端开发、测试和原生打包见[客户端指南](client/README.md)。
 

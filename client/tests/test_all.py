@@ -1285,6 +1285,53 @@ class TestHierarchicalPaths(unittest.TestCase):
             self.assertLessEqual(nlen, 12)
 
 
+def _make_v2_payload(
+    signature: bytes = b"BRX2",
+    size: int = 64,
+    *,
+    declared: int | None = None,
+    opcode: int = 0xC3,
+    entry: int | None = None,
+    loader: bytes | None = None,
+    sec_crc_override: int | None = None,
+) -> bytes:
+    header_size = C.BRZX_PAYLOAD_HEADER_BYTES + C.BRZX_SECTION_ENTRY_BYTES
+    core_len = max(1, size - header_size)
+    core = bytes(core_len)
+    if loader is not None:
+        bld = b"BLD1" + struct.pack("<HH", len(loader), crc16_ccitt_bytes(loader)) + bytes(8)
+    else:
+        bld = bytes(16)
+    entry_addr = C.BRZX_PAYLOAD_CORE_ADDRESS if entry is None else entry
+    declared_len = (size if declared is None else declared) & 0xFFFF
+    crc_val = crc16_ccitt_bytes(core) if sec_crc_override is None else sec_crc_override
+    sec_raw = min(core_len, 0x5600)
+    header = (
+        bytes((opcode,))
+        + entry_addr.to_bytes(2, "little")
+        + signature
+        + declared_len.to_bytes(2, "little")
+        + bld
+        + bytes((1, 0))
+        + struct.pack(
+            "<BBHHHHH",
+            0,
+            0x02,
+            header_size,
+            sec_raw,
+            C.BRZX_PAYLOAD_CORE_ADDRESS,
+            sec_raw,
+            crc16_ccitt_bytes(core[:sec_raw]) if sec_crc_override is None else sec_crc_override,
+        )
+    )
+    out = bytearray(header + core)
+    return bytes(out[:size])
+
+
+def _paired_payload(signature, loader):
+    return _make_v2_payload(signature, size=64, loader=loader)
+
+
 class TestConfigAndCli(unittest.TestCase):
     def test_loading_missing_preferences_does_not_create_directories(self):
         with (
@@ -1396,8 +1443,8 @@ class TestConfigAndCli(unittest.TestCase):
 
     def test_update_selects_local_pair_and_preserves_explicit_payload_only_modes(self):
         for target, folder, stem, signature in (
-            ("classic", "server/build", "brzx", b"BRX1"),
-            ("next", "server/build/next", "brzxn", b"BRN1"),
+            ("classic", "server/build", "brzx", b"BRX2"),
+            ("next", "server/build/next", "brzxn", b"BRN2"),
         ):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -1408,13 +1455,14 @@ class TestConfigAndCli(unittest.TestCase):
                     loader[12:14], loader[0x2000:0x2004] = b"TM", b"BRL2"
                 boot = build / stem
                 boot.write_bytes(loader)
-                payload = b"\xc3\x09\x80" + signature + b"\x20\x00" + bytes(23)
+                payload = _paired_payload(signature, loader)
+                paired = payload[:17] + b"0123abcd" + payload[25:]
                 image = build / (stem + ".bin")
                 image.write_bytes(payload)
                 wire_loader = ("BRZXN.LDR" if target == "next" else "BRZX.LDR", loader)
                 for source, explicit_loader, only_bin, expected in (
-                    (None, None, False, [wire_loader, ("BRZX", payload)]),
-                    (str(image), str(boot), False, [wire_loader, ("BRZX", payload)]),
+                    (None, None, False, [wire_loader, ("BRZX", paired)]),
+                    (str(image), str(boot), False, [wire_loader, ("BRZX", paired)]),
                     (str(image), None, False, [("BRZX", payload)]),
                     (None, None, True, [("BRZX", payload)]),
                 ):
@@ -1435,6 +1483,7 @@ class TestConfigAndCli(unittest.TestCase):
                                 cli, "__file__", str(root / "client/bridgezx/cli.py")
                             ),
                             patch.object(cli, "send_queue", side_effect=send),
+                            patch("bridgezx.transfer.secrets.token_hex", return_value="0123abcd"),
                             patch(
                                 "bridgezx.transfer.wait_until_ready",
                                 return_value=ProbeResult(
@@ -1442,6 +1491,7 @@ class TestConfigAndCli(unittest.TestCase):
                                     "Ready",
                                     target=target,
                                     version="1.2.1",
+                                    capabilities=frozenset({"q3", "pair0123abcd"}),
                                 ),
                             ) as probe,
                             patch.object(cli, "remember_ip"),
@@ -1460,12 +1510,13 @@ class TestConfigAndCli(unittest.TestCase):
                                 0,
                             )
                         self.assertEqual(sent, expected)
+                        self.assertEqual(image.read_bytes(), payload)
                         self.assertEqual(probe.call_args.kwargs["initial_delay_ms"], C.UPDATE_SETTLE_S * 1000)
 
     def test_cmd_update_rejects_a_loader_for_the_other_target(self):
         with tempfile.TemporaryDirectory() as td:
             image, loader = Path(td) / "brzx.bin", Path(td) / "brzxn"
-            image.write_bytes(b"\xc3\x09\x80BRX1\x20\x00" + bytes(23))
+            image.write_bytes(_make_v2_payload(b"BRX2"))
             loader.write_bytes(bytes(0x2100))
             with patch.object(cli, "send_queue") as send, patch("builtins.print"):
                 self.assertEqual(
@@ -1645,9 +1696,7 @@ class TestConfigAndCli(unittest.TestCase):
     def test_cmd_update_rejects_wrong_explicit_target_before_send(self):
         with tempfile.TemporaryDirectory() as td:
             source = Path(td) / "next.bin"
-            payload = bytearray(32)
-            payload[3:7] = b"BRN1"
-            source.write_bytes(payload)
+            source.write_bytes(_make_v2_payload(b"BRN2"))
             with (
                 patch.object(cli, "send_queue") as send,
                 patch("sys.stderr", new_callable=io.StringIO) as error,
@@ -1659,7 +1708,7 @@ class TestConfigAndCli(unittest.TestCase):
                     2,
                 )
             send.assert_not_called()
-            self.assertIn("requires BRX1", error.getvalue())
+            self.assertIn("requires BRX2", error.getvalue())
 
     def test_cmd_history_empty_and_marked_last(self):
         with (
@@ -1708,7 +1757,7 @@ class TestProtocol(unittest.TestCase):
         self.assertEqual(hdr, b"LAIN\xe8\x03\x00\x00\xcd\xabFN\x02\x05\x08TEST.TAP")
         for name in ("", "A" * 255):
             self.assertEqual(
-                lain_data_header(-1, 0x10001, 0x102, -1, name),
+                lain_data_header(0xFFFFFFFF, 0x10001, 0x102, -1, name),
                 b"LAIN\xff\xff\xff\xff\x01\x00FN\x02\xff"
                 + bytes([len(name)]) + name.encode("ascii"),
             )
@@ -1737,6 +1786,27 @@ class TestProtocol(unittest.TestCase):
             _recv_reply(ReplySocket([b"C", b"A\r\n"]), 1.0), "cancelled"
         )
         self.assertEqual(_recv_reply(ReplySocket([b"O", b"K"]), 1.0), "eof")
+        # A KS3 can repeat the final CR in place of LF.
+        for chunks, expected in (
+            ([b"OK\r\r"], "ok"),
+            ([b"OK\r", b"\r"], "ok"),
+            ([b"ER\r\r"], "er"),
+            ([b"CA\r\r"], "cancelled"),
+            ([b"OKKK"], "ok"),
+            ([b"ERRR"], "er"),
+            ([b"CAAA"], "cancelled"),
+            ([b"OKKKK"], "eof"),
+            ([b"NOKKK"], "eof"),
+            ([b"OK\r\r\n"], "eof"),
+            ([b"OK\rX"], "eof"),
+        ):
+            self.assertEqual(_recv_reply(ReplySocket(chunks), 1.0), expected, chunks)
+        for reply in (b"OK\r\nCA\r\r", b"OKKKCA\r\n", b"OK\r\nCAAA"):
+            pending = bytearray()
+            self.assertEqual(
+                _recv_reply(ReplySocket([reply]), 1.0, pending_reply=pending), "ok"
+            )
+            self.assertEqual(pending, b"CA\r\n")
 
     def test_reply_parser_buffers_coalesced_cancel_and_rejects_foreign_suffix(self):
         class ReplySocket:
@@ -1982,6 +2052,33 @@ class TestProtocol(unittest.TestCase):
             _parse_probe_identity(b"OK\r\nBRIDGEZX/2 next 2.0.0\r\n"),
             (True, 2, "next", "2.0.0", frozenset()),
         )
+        # Seen on a KS3: the last CR repeated in place of LF.
+        self.assertEqual(
+            _recv_probe_reply(ReplySocket([b"OK\r\nBRIDGEZX/2 next 1.3.1 q3f1k\r\r"]), 1.0),
+            (True, "next", "1.3.1", frozenset({"q3f1k"})),
+        )
+        # Seen there too: the last letter repeated in place of CR LF.
+        for receipt in (b"pairinactive", b"pair12345eee"):
+            reply = b"OK\r\nBRIDGEZX/2 next 1.3.1 q3f1k,u32," + receipt
+            capabilities = frozenset({"q3f1k", "u32", receipt.decode()})
+            for ending in (b"\r\n", b"\r\r", b"ee"):
+                self.assertEqual(
+                    _recv_probe_reply(ReplySocket([reply + ending]), 1.0),
+                    (True, "next", "1.3.1", capabilities),
+                )
+            for ending in (b"", b"e\r", b"ex", b"\r"):
+                self.assertNotEqual(
+                    _parse_probe_identity(reply + ending)[4], capabilities, ending
+                )
+        # The public Next servers 1.2.0 and 1.3.0 pad their list with commas.
+        for ending in (b"\r\n", b"\r\r"):
+            self.assertEqual(
+                _parse_probe_identity(b"OK\r\nBRIDGEZX/2 next 1.3.0 q3,,," + ending),
+                (True, 2, "next", "1.3.0", frozenset({"q3"})),
+            )
+        self.assertFalse(_parse_probe_identity(b"OK\r\nBRIDGEZX/2 next 1.3.0 q3,,,")[0])
+        self.assertFalse(_parse_probe_identity(b"OK\r\nBRIDGEZX/2 next 2.0.000")[0])
+        self.assertFalse(_parse_probe_identity(b"OK\r\nBRIDGEZX/2 next 2.0.0\r")[0])
         self.assertEqual(
             _parse_probe_identity(
                 b"OK\r\nBRIDGEZX/2 classic 1.2.3 q3,queue2\r\n"
@@ -2075,17 +2172,22 @@ class TestProtocol(unittest.TestCase):
             self.assertEqual(handshake.call_args.kwargs["expected_version"], "1.2.3")
 
     def test_flow_controlled_peers_select_their_block_size(self):
-        for capability, block_bytes in (("q3f", 256), ("q3f1k", 1024)):
-            with self.subTest(capability=capability), tempfile.TemporaryDirectory() as td:
+        for capability, extra, block_bytes, marker in (
+            ("q3f", (), 256, b"FN"), ("q3f1k", (), 1024, b"FN"),
+            ("q3f1k", ("b2",), 2048, b"FB"), ("q3f", ("b2",), 256, b"FN"),
+            ("q3f1k", ("b2", "b16"), 16384, b"FC"), ("q3f1k", ("b16",), 16384, b"FC"),
+            ("q3f", ("b2", "b16"), 256, b"FN"),
+        ):
+            with self.subTest(capability=capability, extra=extra), tempfile.TemporaryDirectory() as td:
                 path = Path(td) / "A.TAP"
                 path.write_bytes(b"A")
                 with (
                     patch(
                         "bridgezx.transfer._handshake",
-                        return_value=frozenset({capability}),
+                        return_value=frozenset({capability, *extra}),
                     ),
                     patch("bridgezx.transfer._connect", return_value=Mock()),
-                    patch("bridgezx.transfer._send_all"),
+                    patch("bridgezx.transfer._send_all") as send_all,
                     patch("bridgezx.transfer._send_file_payload") as regular,
                     patch("bridgezx.transfer._send_flow_controlled_payload") as paced,
                     patch("bridgezx.transfer._recv_reply", side_effect=("ok", "ok")),
@@ -2100,13 +2202,84 @@ class TestProtocol(unittest.TestCase):
             self.assertEqual(paced.call_count, 2)
             self.assertEqual(
                 [call.kwargs["block_bytes"] for call in paced.call_args_list],
-                [block_bytes, block_bytes],
+                [min(block_bytes, 1024), block_bytes],  # manifest, file
             )
+            headers = [call.args[1] for call in send_all.call_args_list]
+            self.assertEqual([bytes(h[10:12]) for h in headers if h[:4] == b"LAIN"], [b"FN", marker])
             self.assertEqual(
                 [call.kwargs["wait_for_credit"] for call in paced.call_args_list],
                 [capability == "q3f1k", capability == "q3f1k"],
             )
             regular.assert_not_called()
+
+    def test_both_files_of_an_update_keep_small_blocks(self):
+        for name in ("BRZXN.LDR", "BRZX"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / name
+                path.write_bytes(_paired_payload(b"BRN2", b"loader"))
+                with (
+                    patch("bridgezx.transfer._handshake", return_value=frozenset({"q3f1k", "b2", "b16"})),
+                    patch("bridgezx.transfer._connect", return_value=Mock()),
+                    patch("bridgezx.transfer._send_all") as send_all,
+                    patch("bridgezx.transfer._send_flow_controlled_payload") as paced,
+                    patch("bridgezx.transfer._recv_reply", return_value="ok"),
+                    patch("bridgezx.transfer.wait_until_ready", side_effect=OSError),
+                ):
+                    send_queue("192.0.2.1", [path], remote_names=[name], target="next")
+                self.assertEqual({call.kwargs["block_bytes"] for call in paced.call_args_list}, {1024})
+                headers = [bytes(call.args[1]) for call in send_all.call_args_list]
+                self.assertEqual({h[10:12] for h in headers if h[:4] == b"LAIN"}, {b"FN"})
+
+    def test_flow_controlled_caps_ack_timeout_without_slowing_manifest_setup(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "A.TAP"
+            path.write_bytes(b"A" * 16)
+            for cap, extra, is_flow in (
+                ("q3f1k", ("b2",), True),
+                ("q3f", (), True),
+                ("q3", (), False),
+            ):
+                with (
+                    self.subTest(cap=cap, extra=extra),
+                    patch("bridgezx.transfer._handshake", return_value=frozenset({cap, *extra})),
+                    patch("bridgezx.transfer._connect", return_value=Mock()),
+                    patch("bridgezx.transfer._send_all"),
+                    patch("bridgezx.transfer._send_file_payload"),
+                    patch("bridgezx.transfer._send_flow_controlled_payload") as paced,
+                    patch("bridgezx.transfer._recv_reply", side_effect=("ok", "ok")) as recv_reply,
+                ):
+                    result = send_queue("192.0.2.1", [path], remote_names=["A.TAP"], target="next")
+                self.assertTrue(result.ok)
+                expected_flow = C.FLOW_ACK_TIMEOUT_MS / 1000.0
+                expected_wait = C.WAIT_ACK_TIMEOUT_MS / 1000.0
+                self.assertEqual(recv_reply.call_args_list[0].args[1], expected_wait)
+                if is_flow:
+                    self.assertEqual(
+                        [c.kwargs["ack_timeout_s"] for c in paced.call_args_list],
+                        [expected_flow, expected_flow],
+                    )
+                    self.assertEqual(recv_reply.call_args_list[1].args[1], expected_flow)
+                else:
+                    paced.assert_not_called()
+                    self.assertEqual(recv_reply.call_args_list[1].args[1], expected_wait)
+
+            with (
+                patch("bridgezx.transfer._handshake", return_value=frozenset({"q3f1k", "b2"})),
+                patch("bridgezx.transfer._connect", return_value=Mock()),
+                patch("bridgezx.transfer._send_all"),
+                patch("bridgezx.transfer._send_flow_controlled_payload") as paced,
+                patch("bridgezx.transfer._recv_reply", side_effect=("ok", "ok")) as recv_reply,
+            ):
+                result = send_queue(
+                    "192.0.2.1",
+                    [path],
+                    remote_names=["A.TAP"],
+                    target="next",
+                    wait_ack_timeout_ms=2500,
+                )
+            self.assertTrue(result.ok)
+            self.assertEqual([c.kwargs["ack_timeout_s"] for c in paced.call_args_list], [2.5, 2.5])
+            self.assertEqual([c.args[1] for c in recv_reply.call_args_list], [2.5, 2.5])
 
     def test_manifest_er_is_not_reported_as_timeout(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2853,15 +3026,7 @@ class TestUpdateActivation(unittest.TestCase):
 
     @staticmethod
     def _write_update(path: Path) -> Path:
-        size = 32
-        data = bytearray(size)
-        data[0] = 0xC3
-        data[1:3] = (C.BRZX_PAYLOAD_ADDRESS + C.BRZX_PAYLOAD_HEADER_BYTES).to_bytes(
-            2, "little"
-        )
-        data[3:7] = b"BRX1"
-        data[7:9] = size.to_bytes(2, "little")
-        path.write_bytes(data)
+        path.write_bytes(_paired_payload(b"BRX2", b"loader"))
         return path
 
     @staticmethod
@@ -2943,8 +3108,22 @@ class TestUpdateActivation(unittest.TestCase):
         )
         self.assertFalse(result.ok)
         self.assertTrue(result.outcome_unknown)
-        self.assertIn("installed", result.message)
+        self.assertIn("Payload accepted", result.message)
         self.assertIn("reachability", result.message)
+
+    def test_missing_loader_receipt_never_announces_an_installed_update(self):
+        result, _wait = self._send_update(
+            ProbeResult(
+                ProbeStatus.NOT_RUNNING, "Missing receipt", target="classic",
+                version="1.3.0", capabilities=frozenset({"q3", "pairinactive"}),
+            ),
+            expected_capabilities=frozenset({"q3", "pair1234abcd"}),
+        )
+        self.assertFalse(result.ok)
+        self.assertTrue(result.outcome_unknown)
+        self.assertIn("Payload accepted", result.message)
+        self.assertNotIn("Update installed", result.message)
+        self.assertNotIn("reachability", result.message)
 
     def test_update_identity_mismatch_is_unconfirmed(self):
         result, _wait = self._send_update(
@@ -3025,7 +3204,7 @@ class TestUpdateActivation(unittest.TestCase):
             result = send_queue("192.0.2.1", [path], target="classic")
         self.assertFalse(result.ok)
         self.assertTrue(result.outcome_unknown)
-        self.assertIn("Update installed", result.message)
+        self.assertIn("Payload accepted", result.message)
 
         with (
             patch("bridgezx.transfer._connect", return_value=sock),
@@ -3040,7 +3219,7 @@ class TestUpdateActivation(unittest.TestCase):
                 side_effect=KeyboardInterrupt,
             ),
             self.assertRaisesRegex(
-                KeyboardInterrupt, "Update installed; verification interrupted"
+                KeyboardInterrupt, "Payload accepted. Verification interrupted"
             ),
         ):
             send_queue("192.0.2.1", [path], target="classic")
@@ -3053,7 +3232,7 @@ class TestUpdateActivation(unittest.TestCase):
                 side_effect=KeyboardInterrupt,
             ),
             self.assertRaisesRegex(
-                KeyboardInterrupt, "Update installed; verification interrupted"
+                KeyboardInterrupt, "Payload accepted. Verification interrupted"
             ),
         ):
             send_server_update(
@@ -3063,6 +3242,92 @@ class TestUpdateActivation(unittest.TestCase):
                 loader=loader,
                 sender=lambda *_a, **_k: TransferResult(True, "ok"),
             )
+
+    def test_pair_rejects_truncated_corrupt_or_unverifiable_loaders_before_staging(self):
+        with tempfile.TemporaryDirectory() as td:
+            image, loader = Path(td) / "BRZX", Path(td) / "loader"
+            send = Mock()
+            for target, signature, length, cut in (
+                ("classic", b"BRX2", 1588, 1024),
+                ("next", b"BRN2", 13470, 8197),
+            ):
+                full = bytearray(length)
+                if target == "next":
+                    full[12:14], full[8192:8197] = b"TM", b"BRL2\x08"
+                image.write_bytes(_paired_payload(signature, full))
+                for bad in (full[:cut], full[:-1], full + b"x", full[:-1] + b"x"):
+                    loader.write_bytes(bad)
+                    with self.subTest(target=target, size=len(bad)), self.assertRaises(ValueError):
+                        send_server_update("192.0.2.1", image, loader=loader, target=target, sender=send)
+                loader.write_bytes(full)
+                image.write_bytes(_make_v2_payload(signature))
+                with self.assertRaisesRegex(ValueError, "cannot verify"):
+                    send_server_update("192.0.2.1", image, loader=loader, target=target, sender=send)
+            send.assert_not_called()
+
+    def test_pair_requires_its_own_receipt_even_on_a_same_version_reinstall(self):
+        with tempfile.TemporaryDirectory() as td:
+            image = self._write_update(Path(td) / "BRZX")
+            loader = Path(td) / "loader"
+            loader.write_bytes(b"loader")
+            sent = []
+
+            def send(_ip, paths, **options):
+                if options["remote_names"] == ["BRZX"]:
+                    caps = options["expected_capabilities"]
+                    validate_transfer_plan(paths, {str(paths[0]): "BRZX"}, "classic", caps)
+                    with self.assertRaisesRegex(ValueError, "ticket"):
+                        validate_transfer_plan(paths, {str(paths[0]): "BRZX"})
+                    sent.append(paths[0].read_bytes()[17:25])
+                return TransferResult(True, "ACK")
+
+            for reported in ("pairinactive", "pairdeadbeef", "pair1234abcd"):
+                ready = ProbeResult(ProbeStatus.READY, "Ready", target="classic", version="1.3.0",
+                                    capabilities=frozenset({"q3", reported}))
+                with (
+                    self.subTest(reported=reported),
+                    patch("bridgezx.transfer.secrets.token_hex", return_value="1234abcd"),
+                    patch("bridgezx.transfer.wait_until_ready", return_value=ready),
+                ):
+                    result = send_server_update(
+                        "192.0.2.1", image, loader=loader, target="classic", sender=send,
+                        expected_version="1.3.0",
+                    )
+                    self.assertEqual(result.ok, reported == "pair1234abcd")
+                    if not result.ok:
+                        self.assertTrue(result.outcome_unknown)
+                        self.assertEqual(result.loader_receipt, "pair1234abcd")
+            self.assertEqual(sent, [b"1234abcd"] * 3)
+            self.assertEqual(image.read_bytes(), _paired_payload(b"BRX2", b"loader"))
+
+    def test_final_check_waits_while_the_server_reopens_its_port(self):
+        closed = ProbeResult(ProbeStatus.PORT_CLOSED, "Port 6144 unavailable")
+        silent = ProbeResult(ProbeStatus.NOT_RUNNING, "Server not ready")
+        ready = ProbeResult(
+            ProbeStatus.READY, "Ready", target="classic", version="1.3.1"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            image = self._write_update(Path(td) / "BRZX")
+            for replies, ok in (
+                ([ready], True),
+                ([closed, silent, ready], True),
+                ([closed] * C.UPDATE_SETTLE_ATTEMPTS, False),
+            ):
+                with (
+                    self.subTest(replies=len(replies)),
+                    patch("bridgezx.transfer.probe", side_effect=replies) as probe_mock,
+                    patch("bridgezx.transfer.time.sleep") as sleep,
+                ):
+                    result = send_server_update(
+                        "192.0.2.1", image, target="classic", expected_version="1.3.1",
+                        sender=lambda *_a, **_k: TransferResult(True, "ok"),
+                    )
+                    self.assertEqual((result.ok, result.outcome_unknown), (ok, not ok))
+                    self.assertEqual(probe_mock.call_count, len(replies))
+                    self.assertAlmostEqual(
+                        sum(call.args[0] for call in sleep.call_args_list),
+                        5 + 3 * (len(replies) - 1),
+                    )
 
     def test_send_server_update_notes_staged_loader_on_payload_failure(self):
         temp = tempfile.TemporaryDirectory()
@@ -3095,22 +3360,22 @@ class TestServerPayloadValidation(unittest.TestCase):
     @staticmethod
     def _write_payload(
         path: Path,
-        size: int = 32,
+        size: int = 64,
         *,
         declared: int | None = None,
-        signature: bytes = b"BRX1",
+        signature: bytes = b"BRX2",
         opcode: int = 0xC3,
         entry: int | None = None,
+        sec_crc_override: int | None = None,
     ) -> Path:
-        data = bytearray(size)
-        data[0] = opcode
-        data[1:3] = (
-            C.BRZX_PAYLOAD_ADDRESS + C.BRZX_PAYLOAD_HEADER_BYTES
-            if entry is None
-            else entry
-        ).to_bytes(2, "little")
-        data[3:7] = signature
-        data[7:9] = (size if declared is None else declared).to_bytes(2, "little")
+        data = _make_v2_payload(
+            signature=signature,
+            size=size,
+            declared=declared,
+            opcode=opcode,
+            entry=entry,
+            sec_crc_override=sec_crc_override,
+        )
         path.write_bytes(data)
         return path
 
@@ -3121,14 +3386,115 @@ class TestServerPayloadValidation(unittest.TestCase):
 
     def test_accepts_valid_next_payload(self):
         with tempfile.TemporaryDirectory() as td:
-            path = self._write_payload(Path(td) / "BRZXN", signature=b"BRN1")
+            path = self._write_payload(Path(td) / "BRZXN", signature=b"BRN2")
             validate_server_payload(path)
+
+    def test_rejects_legacy_v1_payload_clearly(self):
+        with tempfile.TemporaryDirectory() as td:
+            for sig in (b"BRX1", b"BRN1"):
+                path = self._write_payload(Path(td) / "BRZX", signature=sig)
+                with self.assertRaisesRegex(ValueError, "legacy"):
+                    validate_server_payload(path)
+
+    def test_rejects_corrupt_section_crc(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = self._write_payload(Path(td) / "BRZX", sec_crc_override=0x1234)
+            with self.assertRaisesRegex(ValueError, "CRC mismatch"):
+                validate_server_payload(path)
+
+    def test_validates_zx0_compressed_section_bounds(self):
+        import struct
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ram_ceiling = C.BRZX_PAYLOAD_ADDRESS + C.BRZX_PAYLOAD_RAM_MAX_BYTES
+
+            def write_zx0(name: str, *, disk: int, raw: int, load_addr: int) -> Path:
+                blob = b"\x55" * disk
+                hdr_size = C.BRZX_PAYLOAD_HEADER_BYTES + C.BRZX_SECTION_ENTRY_BYTES
+                total = hdr_size + disk
+                hdr = struct.pack(
+                    "<BH4sH4sHH8sBB",
+                    0xC3, load_addr, b"BRX2", total, b"BLD1", 0, 0, bytes(8), 1, 0,
+                )
+                entry = struct.pack(
+                    "<BBHHHHH",
+                    0, 0x03, hdr_size, disk, load_addr, raw, crc16_ccitt_bytes(blob),
+                )
+                p = root / name
+                p.write_bytes(hdr + entry + blob)
+                return p
+
+            validate_server_payload(
+                write_zx0("ok", disk=40, raw=64, load_addr=ram_ceiling - 64 - C.BRZX_ZX0_INPLACE_DELTA)
+            )
+            with self.assertRaisesRegex(ValueError, "invalid sizes"):
+                validate_server_payload(write_zx0("zero", disk=0, raw=64, load_addr=0x8080))
+            with self.assertRaisesRegex(ValueError, "invalid sizes"):
+                validate_server_payload(write_zx0("eq", disk=64, raw=64, load_addr=0x8080))
+            with self.assertRaisesRegex(ValueError, "RAM bounds"):
+                validate_server_payload(
+                    write_zx0(
+                        "over_delta",
+                        disk=40,
+                        raw=64,
+                        load_addr=ram_ceiling - 64 - C.BRZX_ZX0_INPLACE_DELTA + 1,
+                    )
+                )
 
     def test_rejects_bad_signature(self):
         with tempfile.TemporaryDirectory() as td:
             path = self._write_payload(Path(td) / "BRZX", signature=b"NOPE")
             with self.assertRaisesRegex(ValueError, "BridgeZX/BridgeNext"):
                 validate_server_payload(path)
+
+    def test_z03_rejects_bad_flags_duplicate_unknown_and_overlap(self):
+        import struct
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def build_multi(name: str, sections: list[tuple[int, int, int, int]]) -> Path:
+                # sections: (sec_id, sec_flags, load_addr, size) — uncompressed
+                count = len(sections)
+                hdr_size = C.BRZX_PAYLOAD_HEADER_BYTES + count * C.BRZX_SECTION_ENTRY_BYTES
+                blobs = []
+                entries = []
+                off = hdr_size
+                for sec_id, sec_flags, load_addr, size in sections:
+                    blob = b"\x55" * size
+                    blobs.append(blob)
+                    entries.append(
+                        struct.pack(
+                            "<BBHHHHH",
+                            sec_id, sec_flags, off, size, load_addr, size, crc16_ccitt_bytes(blob),
+                        )
+                    )
+                    off += size
+                hdr = struct.pack(
+                    "<BH4sH4sHH8sBB",
+                    0xC3, 0x8080, b"BRX2", off, b"BLD1", 0, 0, bytes(8), count, 0,
+                )
+                p = root / name
+                p.write_bytes(hdr + b"".join(entries) + b"".join(blobs))
+                return p
+
+            with self.assertRaisesRegex(ValueError, "invalid flags"):
+                validate_server_payload(
+                    build_multi("snd_0d", [(0, 0x02, 0x8080, 64), (2, 0x0C, 0x9000, 32)])
+                )
+            with self.assertRaisesRegex(ValueError, "duplicate section id"):
+                validate_server_payload(
+                    build_multi("dup", [(0, 0x02, 0x8080, 64), (1, 0x04, 0x9000, 32), (1, 0x04, 0x9100, 32)])
+                )
+            with self.assertRaisesRegex(ValueError, "unknown section id"):
+                validate_server_payload(
+                    build_multi("unk", [(0, 0x02, 0x8080, 64), (5, 0x02, 0x9000, 32)])
+                )
+            with self.assertRaisesRegex(ValueError, "overlaps"):
+                validate_server_payload(
+                    build_multi("ovl", [(0, 0x02, 0x8080, 64), (1, 0x04, 0x80A0, 32)])
+                )
 
     def test_rejects_bad_entry_opcode(self):
         with tempfile.TemporaryDirectory() as td:
@@ -3138,9 +3504,11 @@ class TestServerPayloadValidation(unittest.TestCase):
 
     def test_rejects_entry_outside_payload(self):
         with tempfile.TemporaryDirectory() as td:
+            header_size = C.BRZX_PAYLOAD_HEADER_BYTES + C.BRZX_SECTION_ENTRY_BYTES
+            core_len = 64 - header_size
             for entry in (
-                C.BRZX_PAYLOAD_ADDRESS + C.BRZX_PAYLOAD_HEADER_BYTES - 1,
-                C.BRZX_PAYLOAD_ADDRESS + 32,
+                C.BRZX_PAYLOAD_CORE_ADDRESS - 1,
+                C.BRZX_PAYLOAD_CORE_ADDRESS + core_len,
             ):
                 with self.subTest(entry=entry):
                     path = self._write_payload(Path(td) / "BRZX", entry=entry)
@@ -3149,15 +3517,14 @@ class TestServerPayloadValidation(unittest.TestCase):
 
     def test_rejects_declared_length_mismatch(self):
         with tempfile.TemporaryDirectory() as td:
-            path = self._write_payload(Path(td) / "BRZX", size=32, declared=31)
-            with self.assertRaisesRegex(ValueError, "declares 31 bytes"):
+            path = self._write_payload(Path(td) / "BRZX", size=64, declared=63)
+            with self.assertRaisesRegex(ValueError, "declares 63 bytes"):
                 validate_server_payload(path)
 
     def test_rejects_oversize_payload(self):
         with tempfile.TemporaryDirectory() as td:
-            path = self._write_payload(
-                Path(td) / "BRZX", size=C.BRZX_PAYLOAD_MAX_BYTES + 1
-            )
+            path = Path(td) / "BRZX"
+            path.write_bytes(b"\xc3\x80\x80BRX2\xff\xff" + bytes(C.BRZX_PAYLOAD_MAX_BYTES - 8))
             with self.assertRaisesRegex(ValueError, str(C.BRZX_PAYLOAD_MAX_BYTES)):
                 validate_server_payload(path)
 
@@ -3168,14 +3535,11 @@ class TestServerPayloadValidation(unittest.TestCase):
                 self._write_payload(
                     root / "BRZXN",
                     size=C.BRZXN_PAYLOAD_MAX_BYTES,
-                    signature=b"BRN1",
+                    signature=b"BRN2",
                 )
             )
-            path = self._write_payload(
-                root / "BRZXN",
-                size=C.BRZXN_PAYLOAD_MAX_BYTES + 1,
-                signature=b"BRN1",
-            )
+            path = root / "BRZXN_OVER"
+            path.write_bytes(b"\xc3\x80\x80BRN2\xff\xff" + bytes(C.BRZXN_PAYLOAD_MAX_BYTES - 8))
             with self.assertRaisesRegex(ValueError, str(C.BRZXN_PAYLOAD_MAX_BYTES)):
                 validate_server_payload(path)
 
@@ -3183,20 +3547,20 @@ class TestServerPayloadValidation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "BRZX"
             path.write_bytes(b"12345678")
-            with self.assertRaisesRegex(ValueError, "9-byte"):
+            with self.assertRaisesRegex(ValueError, "27-byte"):
                 validate_server_payload(path)
 
     def test_send_queue_rejects_invalid_brzx_before_network(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "BRZX"
-            path.write_bytes(b"not an update")
+            path.write_bytes(b"not an update" * 4)
             result = send_queue("192.0.2.1", [path], target="classic")
             self.assertFalse(result.ok)
             self.assertIn("BridgeZX/BridgeNext", result.message)
 
     def test_send_queue_rejects_wrong_target_brzx_update_before_connecting(self):
         with tempfile.TemporaryDirectory() as td:
-            path = self._write_payload(Path(td) / "BRZX", signature=b"BRN1")
+            path = self._write_payload(Path(td) / "BRZX", signature=b"BRN2")
             with patch("bridgezx.transfer._connect") as connect:
                 result = send_queue("192.0.2.1", [path], target="classic")
             self.assertFalse(result.ok)
@@ -3584,6 +3948,7 @@ class TestPayloadSend(unittest.TestCase):
     def test_q3f_waits_after_each_nonfinal_256_byte_block(self):
         payload = bytes(range(256)) * 2 + b"x"
         sock = self.Socket()
+        confirmed = []
         with patch("bridgezx.transfer._recv_reply", return_value="ok") as recv:
             _send_flow_controlled_payload(
                 sock,
@@ -3591,10 +3956,12 @@ class TestPayloadSend(unittest.TestCase):
                 expected_size=len(payload),
                 stall_timeout_s=1.0,
                 ack_timeout_s=1.0,
+                on_ack=lambda: confirmed.append(len(sock.data)),
             )
         self.assertEqual(bytes(sock.data), payload)
         self.assertEqual(sock.chunks, [256, 256, 1])
         self.assertEqual(recv.call_count, 2)
+        self.assertEqual(confirmed, [256, 512])
 
     def test_q3f1k_waits_after_each_nonfinal_1024_byte_block(self):
         payload = bytes(range(256)) * 8 + b"x"
@@ -3615,6 +3982,7 @@ class TestPayloadSend(unittest.TestCase):
     def test_q3f1k_waits_for_receiver_credit_before_sending(self):
         payload = bytes(range(256)) * 4
         sock = self.Socket()
+        confirmed = Mock()
         with patch("bridgezx.transfer._recv_reply", return_value="ok") as recv:
             _send_flow_controlled_payload(
                 sock,
@@ -3624,10 +3992,12 @@ class TestPayloadSend(unittest.TestCase):
                 ack_timeout_s=1.0,
                 block_bytes=C.LEGACY_FLOW_1K_BLOCK_BYTES,
                 wait_for_credit=True,
+                on_ack=confirmed,
             )
         self.assertEqual(bytes(sock.data), payload)
         self.assertEqual(sock.chunks, [1024])
         recv.assert_called_once()
+        confirmed.assert_not_called()
 
     def test_q3f1k_missing_receiver_credit_sends_no_payload(self):
         sock = self.Socket()
@@ -3923,17 +4293,12 @@ class TestDeveloperCommands(unittest.TestCase):
         events.clear()
         with tempfile.TemporaryDirectory() as td:
             image = Path(td) / "brzx.bin"
-            payload = bytearray(32)
-            payload[0] = 0xC3
-            payload[1:3] = (C.BRZX_PAYLOAD_ADDRESS + C.BRZX_PAYLOAD_HEADER_BYTES).to_bytes(2, "little")
-            payload[3:7] = b"BRX1"
-            payload[7:9] = (32).to_bytes(2, "little")
-            image.write_bytes(payload)
+            image.write_bytes(_make_v2_payload(b"BRX2"))
 
             def fake_update(_ip, _payload, *, progress=None, **_kw):
                 progress("[100%] 1/1 BRZX  32/32 B  1.0 KB/s")
                 progress("Update delivered (32 bytes) in 0.1s; server reachable after restart")
-                progress("Server still ready after 5s: 1.2.1")
+                progress("Final check passed: server 1.2.1 ready")
                 return TransferResult(
                     True,
                     "Update delivered (32 bytes) in 0.1s; server reachable after restart",
@@ -3956,7 +4321,7 @@ class TestDeveloperCommands(unittest.TestCase):
                     ("print", "[100%] 1/1 BRZX  32/32 B  1.0 KB/s"),
                     ("finish",),
                     ("print", "Update delivered (32 bytes) in 0.1s; server reachable after restart"),
-                    ("print", "Server still ready after 5s: 1.2.1"),
+                    ("print", "Final check passed: server 1.2.1 ready"),
                 ],
             )
             stdout_print.assert_not_called()

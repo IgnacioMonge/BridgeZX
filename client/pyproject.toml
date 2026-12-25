@@ -23,9 +23,10 @@ classifiers = [
 dependencies = ["certifi>=2026.7.22"]
 
 [project.optional-dependencies]
-gui = ["PySide6>=6.5"]
-build = ["PySide6>=6.5", "pyinstaller>=6.0"]
-dev = ["PySide6>=6.5", "pyinstaller>=6.0"]
+# Qt 6.11.0 and 6.11.1 crash on macOS when an icon is set (QTBUG-147602).
+gui = ["PySide6>=6.5,!=6.11.0,!=6.11.1"]
+build = ["PySide6>=6.5,!=6.11.0,!=6.11.1", "pyinstaller>=6.0"]
+dev = ["PySide6>=6.5,!=6.11.0,!=6.11.1", "pyinstaller>=6.0"]
 
 [project.scripts]
 bridgezx = "bridgezx.cli:main"

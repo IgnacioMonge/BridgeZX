@@ -9,12 +9,21 @@ QUEUE_FIRST_ROW = 6
 QUEUE_VISIBLE_FILES = 8
 QUEUE_INFO_ROW = 17
     ELSE
-QUEUE_VISIBLE_FILES = 11
-QUEUE_INFO_ROW = 18
+; Each white rule has an attribute row of its own: 16, 18 and 21.
+QUEUE_VISIBLE_FILES = 10
+QUEUE_INFO_ROW = 17
     ENDIF
-SCROLL_ATTR = #5800 + QUEUE_INFO_ROW * 32
 SCROLL_BITMAP = #4000 + ((QUEUE_INFO_ROW & 24) << 8) + ((QUEUE_INFO_ROW & 7) << 5)
+    IFDEF NEXT_UART
+SCROLL_SCAN = SCROLL_BITMAP + 4 * 256
+    ELSE
+SCROLL_SCAN = SCROLL_BITMAP + 2 * 256
+    ENDIF
+    IFDEF NEXT_UART
 QUEUE_PROGRESS_ROW = 20
+    ELSE
+QUEUE_PROGRESS_ROW = 19
+    ENDIF
 ; Layout (font64 4px cols): the 3-digit index and marker use separate ULA
 ; cells, so changing the marker attribute can never recolour an index digit.
 ; NO 0-2 | gap 3 | marker 4-5 | NAME 6-29 (24) | gap 30-31
@@ -23,7 +32,6 @@ QUEUE_MARKER_CELL = 2
 QUEUE_NAME_COL = 6
 QUEUE_NAME_MAX = 24
 QUEUE_MINIBAR_COL = 32
-QUEUE_PCT_COL = 40                ; Next: "NN%" centred in PROGRESS
 QUEUE_MINIBAR_BYTES = 9
 QUEUE_MINIBAR_MAX_BLOCKS = QUEUE_MINIBAR_BYTES
 QUEUE_MINIBAR_HEIGHT = 6
@@ -63,14 +71,23 @@ operation_state_processed       = operation_state_batch_base + 4
 operation_state_ok              = operation_state_processed + 2
 operation_state_failed          = operation_state_ok + 2
 operation_state_wire_bytes      = operation_state_failed + 2
+    IFDEF NEXT_UART
 operation_state_rate_bytes      = operation_state_wire_bytes + 4
-operation_state_end             = operation_state_rate_bytes + 4
+    ELSE
+operation_state_rx_ticks        = operation_state_wire_bytes + 4 ; rx_ticks of the finished files
+    ENDIF
+operation_state_end             = operation_state_wire_bytes + 8
     endmodule
     module UI
 INFO_COL_FILES = 4
 INFO_COL_SIZE = 22
 INFO_COL_VEL_LABEL = 35
 INFO_COL_VEL_DIGITS = 39
+    IFDEF NEXT_UART
+SPEED_MAX = 199                 ; KB/s on screen; 2 Mbaud carries at most 195
+    ELSE
+SPEED_MAX = 99
+    ENDIF
 INFO_COL_ETA_LABEL = 47
 INFO_COL_ETA_DIGITS = 51
 ; Fixed completion fields: FILES 0-25 | SIZE 26-37 | TIME 38-52 | AVG 53-63.
@@ -84,7 +101,7 @@ font64_col: db 0
     ASSERT font64_col == font64_y + 1
 font64_y_offset: db 0
 font64_reduced: db 0
-font64_addr = UI_SCRATCH_BASE    ; drawChar64 initializes before scanning rows
+font64_addr = UI_SCRATCH_BASE    ; Next scratch for the ULA renderer
 queue_page_start: db 1
 queue_page_end: db 1
 ; The table lists one line per file plus one per directory header, so a file's
@@ -129,14 +146,18 @@ queue_manifest_loaded: db 0
     module UI
 queue_table_drawn: db 0
 queue_lower_panel_drawn: db 0
-queue_last_row_drawn: db 0
 entry_failed: db 0
+send_unconfirmed: db 0
 completion_avg_kbs = UI_SCRATCH_BASE + 6
 queue_parse_remaining = UI_SCRATCH_BASE + 8
 entry_idx = UI_SCRATCH_BASE + 9
 entry_name_len = UI_SCRATCH_BASE + 10
 entry_size_ptr = UI_SCRATCH_BASE + 11
 entry_name_ptr = UI_SCRATCH_BASE + 13
+    IFNDEF NEXT_UART
+; Shares entry_idx..entry_size_ptr: no row is drawn while a speed is computed.
+@Wifi.operation_state_rate_bytes = entry_idx
+    ENDIF
 entry_row = UI_SCRATCH_BASE + 15
 
 ; -----------------------------------------------------------------------------
@@ -177,15 +198,6 @@ info_ink: db 1                  ; Layer 2 info row: 0 label, 1 value, 2 alert
     ld a, QUEUE_INFO_ROW
     jr drawStr64At
     ENDIF
-
-; A=row, C=attribute, HL=ASCIIZ from column 0. Destroys BC.
-drawRow64:
-    push hl
-    push af
-    call Display.setAttr
-    pop af
-    pop hl
-    ld e, 0
 
 drawStr64At:
     ld (font64_y), a
@@ -247,6 +259,7 @@ drawChar64:
     ld b, a
     ENDIF
 .ula:
+    IFDEF NEXT_UART
     ld a, b
     push af
     ld hl, (font64_y)           ; L = row, H = column
@@ -327,6 +340,123 @@ draw64Pattern:
     ld (font64_addr), hl
     ret
 
+    ELSE
+    ld hl, (font64_y)           ; Display.findAddr preserves B (glyph) and C (mask)
+    ld d, l
+    ld a, h
+    srl a
+    ld e, a
+    ld c, #F0
+    jr nc, .even
+    ld c, #0F
+.even:
+    call Display.findAddr
+    inc d
+    ld a, (font64_y_offset)
+    add a, d
+    ld d, a
+    push de
+
+    ld e, b
+    ld d, 0
+    ld hl, font64_packed - 32 * 3
+    add hl, de
+    add hl, de
+    add hl, de
+    ex de, hl
+    pop hl
+    ld b, 3
+    ld a, (font64_reduced)
+    or a
+    jr nz, .reduced
+    ld a, (font64_y_offset)
+    or a
+    jr nz, .slow
+    ld a, (draw64Pattern.scans)
+    dec a
+    jr nz, .slow
+
+    ; Scans 1..6 share one ULA cell. Choose the nibble order once per glyph.
+    bit 0, c
+    jr nz, .oddPair
+.evenPair:
+    ld a, (de)
+    xor (hl)
+    and c
+    xor (hl)
+    ld (hl), a
+    inc h
+    ld a, (de)
+    inc de
+    highNibbleA
+    xor (hl)
+    and c
+    xor (hl)
+    ld (hl), a
+    inc h
+    djnz .evenPair
+    ret
+
+.oddPair:
+    ld a, (de)
+    highNibbleA
+    xor (hl)
+    and c
+    xor (hl)
+    ld (hl), a
+    inc h
+    ld a, (de)
+    inc de
+    xor (hl)
+    and c
+    xor (hl)
+    ld (hl), a
+    inc h
+    djnz .oddPair
+    ret
+
+.pair:
+    ld a, (de)
+    inc de
+    bit 0, c
+    ret z
+    highNibbleA
+    ret
+
+.slow:
+    call .pair
+    push af
+    call draw64Pattern
+    pop af
+    highNibbleA
+    call draw64Pattern
+    djnz .slow
+    ret
+
+.reduced:
+    dec b                       ; Rows 0..3, then the low nibble (row 5)
+    call .slow
+    call .pair
+    highNibbleA
+
+draw64Pattern:
+    push af
+.scans = $ + 1
+    ld a, 1
+    dec a
+    jr z, .single
+    pop af
+    push af
+    call .singleScan
+.single:
+    pop af
+.singleScan:
+    xor (hl)
+    and c
+    xor (hl)
+    ld (hl), a
+    ENDIF
+
 font64NextScan:
     inc h
     ld a, h
@@ -386,17 +516,51 @@ QueueTopStatusDone:
     ei
     ret
 
-QueueDrawListeningStatus:
+; The result stays in the bottom band until the next key or network event.
+QueueDrawReadyStatus:
+    call QueueDrawAddress
+    ld hl, .ready
+    call putStr64
+    jr QueueTopStatusDone
+.ready: db "  Ready", 0
+
+QueueDrawAddress:
     ld hl, Wifi.ipAddr
     call QueueDrawTopStatusBody
+.port:
     ld a, ':'
     call putChar64
     ld hl, Wifi.server_port_text
+    jp putStr64
+
+QueueDrawListeningStatus:
+    ld a, (Wifi.update_mode)
+    or a
+    ld hl, 'P' | ('C' << 8)
+    jr nz, .draw_tag
+    ld a, (Wifi.operation_state_active)
+    or a
+    jr z, .idle
+    ld hl, Wifi.operation_state_op_id + 4
+    call Wifi.ClassifySenderTag
+.draw_tag:
+    ld (msg_sender_tag + 1), hl
+    ld hl, msg_sender_tag
+    call QueueDrawTopStatusBody
+    ld hl, Wifi.ipAddr
     call putStr64
+    call QueueDrawAddress.port
+    ld hl, msg_destination + 1
+    jr .dest
+.idle:
+    call QueueDrawAddress
     ld hl, msg_destination
+.dest:
     call putStr64
     call QueueDrawDestination
     jr QueueTopStatusDone
+
+msg_sender_tag: db "[PC] ", 0
 
 ; Wipe the field, then draw HL at row 2 column 0 with the band's 2px offset.
 QueueDrawTopStatusBody:
@@ -425,7 +589,14 @@ QueueDrawDestination:
     jr nz, .scan
     dec hl
     sbc hl, de                    ; HL = length
+    ld a, (font64_col)
+    ld c, a
+    ld a, TOP_STATUS_LEFT_CELLS * 2
+    sub c
+    cp DEST_NAME_MAX
+    jr c, .max_ready
     ld a, DEST_NAME_MAX
+.max_ready:
     ld (elide_max), a
     ld a, l                       ; QueueDrawElidedName copies it to C
     ex de, hl                     ; HL = path start
@@ -525,6 +696,7 @@ QueueResetLocalManifest:
 .clear_common:
     ld (queue_manifest_loaded), a
     ld (UI.entry_failed), a
+    ld (UI.send_unconfirmed), a
     ld (UI.queue_marker_idx), a
     ld (UI.queue_total_lines), a
     ld (UI.queue_top_line), a
@@ -555,12 +727,9 @@ OperationBytesComplete:
     endmodule
     module UI
 QueueDrawShell:
-    call QueueDrawListeningStatus
     call Wifi.QueueResetShellState
-    call QueueDrawStaticTable
-    xor a
-    ld (queue_last_mini_blocks), a
-    ret
+    call QueueDrawListeningStatus
+    ; Falls into QueueDrawStaticTable.
 
 QueueDrawStaticTable:
     ld a, (queue_table_drawn)
@@ -568,16 +737,29 @@ QueueDrawStaticTable:
     ret nz
     ld a, 1
     ld (queue_table_drawn), a
-    IFDEF NEXT_UART
-    ld a, 4 : ld c, #45 : ld hl, msg_queue_header : call drawRow64
-    ELSE
-    ld a, -1 : ld (font64_y_offset), a  ; wraps the font's +1: glyph top on scanline 0
-    ld a, 4 : ld c, #45 : ld hl, msg_queue_header : call drawRow64
+    IFNDEF NEXT_UART
+    ld a, -1 : ld (font64_y_offset), a
+    ENDIF
+    ld a, 4
+    ld c, #45
+    call Display.setAttr
+    ld a, 4
+    ld (font64_y), a
+    ld hl, msg_queue_header
+.title:
+    ld a, (hl)
+    inc hl
+    call putStr64AtCol          ; HL returns on the terminator before col 64
+    inc hl
+    ld a, (hl)
+    cp 255
+    jr nz, .title
+    IFNDEF NEXT_UART
     xor a : ld (font64_y_offset), a
     ld a, 5 : ld e, 0 : call drawSeparatorRowAt   ; Classic: top of the white row
     ENDIF
     call QueueClearRows
-    ; Idle: no row-17 footer, no Files/Vel/ETA, no progress track.
+    ; Idle: no table footer, no Files/Vel/ETA, no progress track.
     ; Only the status separator above "Waiting for files" (ClearLowerPanel).
     ; Row 17 + lower panel appear when transfer starts (QueueDrawLowerPanel).
     call QueueClearLowerPanel
@@ -588,8 +770,11 @@ QueueDrawStaticTable:
 QueueDrawLowerPanel:
     ld a, 1
     ld (queue_lower_panel_drawn), a
-    IFNDEF NEXT_UART
-    ld a, 17 : call drawSeparatorRow   ; table footer — only during transfer
+    IFDEF NEXT_UART
+    dec a                        ; the panel replaces the notice
+    ld (@safe_mode_notice_pending), a
+    ELSE
+    ld a, QUEUE_INFO_ROW - 1 : call drawSeparatorRow ; table footer — only during transfer
     ENDIF
     call QueueDrawInfo
     jp DrawEmptyBar
@@ -610,20 +795,24 @@ QueueDrawCompletionInfo:
     call QueuePrepareCompletionStats
     IFDEF NEXT_UART
     call @L2.Far : db L2E_DONE  ; chart head off
+    ld a, (send_unconfirmed)
+    or a
+    jr nz, .no_errors
     ld hl, (Wifi.operation_state_failed)
     ld a, h
     or l
     ld de, msg_err_tail
     ld bc, msg_status_done_errors
     call nz, SetStatusSuffix    ; "Completed with errors (N ERR)"
+.no_errors:
     ENDIF
     xor a
     ld (queue_lower_panel_drawn), a
-    ; Keep both permanent separators. Remove only the completed global track;
-    ; row 21 remains above the double-height terminal status.
+    IFDEF NEXT_UART
     ld a, 20
     ld c, #47
     call QueueClearRow
+    ENDIF
     ld a, QUEUE_INFO_ROW
     ld c, #43
     call QueueClearRow
@@ -641,9 +830,18 @@ QueueDrawCompletionInfo:
     ld hl, (Wifi.operation_state_global_dirs)
     call DrawWord3Plus64
     ld hl, msg_completion_fail
+    ld a, (send_unconfirmed)
+    or a
+    jr z, .result_label
+    ld hl, msg_completion_check
+.result_label:
     IFDEF NEXT_UART
     call putStr64Label
     ld hl, (Wifi.operation_state_failed)
+    ld a, (send_unconfirmed)
+    or a
+    ld a, 1
+    jr nz, .err_ink
     ld a, h
     or l
     ld a, 1
@@ -673,11 +871,24 @@ QueueDrawCompletionInfo:
     dw msg_completion_avg
     ld hl, (completion_avg_kbs)
     ld a, h : or a
-    jr nz, .average_subone      ; #FFFF means a positive rate below 1 KiB/s
+    jr nz, .average_text
+    IFDEF NEXT_UART
+    ld a, l
+    cp 100
+    jr c, .average_short
+    call DrawWord3_64
+    ld hl, msg_speed_unit       ; the third digit takes the blank's column
+    jp putStr64
+.average_short:
+    ENDIF
     call DrawWordRight2_64
     jr .average_unit
-.average_subone:
-    ld hl, msg_speed_subone
+.average_text:
+    ld a, l : or a
+    ld hl, msg_speed_unknown    ; #FF00 = no elapsed tick
+    jr z, .average_print
+    ld hl, msg_speed_subone     ; #FFFF = positive rate below 1 KiB/s
+.average_print:
     call putStr64
 .average_unit:
     ld hl, msg_completion_speed_unit
@@ -688,7 +899,7 @@ QueueDrawCompletionTime:
     ld hl, (Wifi.session_elapsed_sec)
     ld de, (Wifi.session_elapsed_sec_hi)
     call ConvertSeconds32
-    jp DrawHms64
+    ; Falls into DrawHms64.
 
 ; A=hours, L=minutes, E=seconds. Render at the current font64 cursor.
 ; Save both remaining fields across the character renderer's scratch registers.
@@ -703,15 +914,21 @@ DrawHms64:
     ld a, l
     call DrawByte2_64
     ld a, ':'
-    call putChar64
-    pop hl
-    ld a, l
-    jp DrawByte2_64
+    jp DrawWord3_64.put_low
 
 QueuePrepareCompletionStats:
-    ; Completed original bytes, matching live file-progress speed.
-    ld hl, (Wifi.session_bytes_lo)
-    ld de, (Wifi.session_bytes_hi)
+    IFDEF NEXT_UART
+    ld hl, Wifi.session_bytes_lo
+    ld a, (Wifi.stats_tick_hz)
+    ld b, a
+    ld a, (send_unconfirmed)
+    ld c, a
+    call @L2.Far : db L2E_COMPLETION_STATS
+    ld (completion_avg_kbs), hl
+    ret
+    ELSE
+    ld hl, (Wifi.operation_state_wire_bytes)
+    ld de, (Wifi.operation_state_wire_bytes + 2)
     ld a, h
     or l
     or d
@@ -720,11 +937,16 @@ QueuePrepareCompletionStats:
     ld (calc_done_lo), hl
     ld (calc_done_hi), de
 
-    ; Total bytes / total elapsed time. The denominator is time*1024,
+    ; Total bytes / total time. The denominator is time*1024,
     ; including the saved fractional ticks. This runs once after the batch,
     ; so a bounded 99-step subtract is smaller than a new 32/32 divider.
-    ld hl, (Wifi.session_elapsed_sec)
-    ld de, (Wifi.session_elapsed_sec_hi)
+    ld hl, (Wifi.operation_state_rx_ticks) ; TIME shows the whole operation
+    ld de, (Wifi.operation_state_rx_ticks + 2)
+    call Wifi.TooFewTicks
+    jp c, .rate_unknown
+    ld c, 50
+    call Div32By8
+    ld (remainder_high), a
     ld b, 10
 .scale_seconds:
     add hl, hl
@@ -735,7 +957,7 @@ QueuePrepareCompletionStats:
     ld (calc_total_lo), hl
     ld (calc_total_hi), de
 
-    ld a, (Wifi.session_elapsed_ticks)
+    ld a, (remainder_high)
     or a
     jr z, .denominator_ready
     ld l, a
@@ -744,13 +966,7 @@ QueuePrepareCompletionStats:
 .scale_ticks:
     add hl, hl
     djnz .scale_ticks
-    IFDEF NEXT_UART
-    ld a, (Wifi.stats_tick_hz)
-    or a
-    jr z, .rate_max
-    ELSE
     ld a, 50
-    ENDIF
     ld c, a
     ld b, 0
     ld d, b
@@ -767,7 +983,6 @@ QueuePrepareCompletionStats:
 .total_hi_ready:
     ld (calc_total_hi), hl
 .denominator_ready:
-    ; A zero denominator never borrows, so it saturates at 99 below.
     ld bc, 0
 .rate_loop:
     ld hl, (calc_done_lo)
@@ -784,7 +999,7 @@ QueuePrepareCompletionStats:
     ld (calc_done_lo), de
     inc bc
     ld a, c
-    cp 99
+    cp SPEED_MAX
     jr c, .rate_loop
     jr .rate_max
 .rate_done:
@@ -797,14 +1012,21 @@ QueuePrepareCompletionStats:
     ld (completion_avg_kbs), hl
     ret
 .rate_max:
-    ld hl, 99
+    ld hl, SPEED_MAX
     jr .store_rate
 .rate_min:
     ld hl, #FFFF                ; <1; zero bytes still use the distinct 0 state
     jr .store_rate
-.rate_zero:
-    ld hl, 0
+.rate_unknown:
+    ld hl, #FF00
     jr .store_rate
+.rate_zero:
+    ; HL is already zero. No confirmed bytes after a lost receipt means no sample.
+    ld a, (send_unconfirmed)
+    or a
+    jr nz, .rate_unknown
+    jr .store_rate
+    ENDIF
 
 QueueDrawInfo:
     ld a, QUEUE_INFO_ROW
@@ -814,7 +1036,7 @@ QueueDrawInfo:
     jr QueueDrawInfoSize
 
 ; Draw only the FILES range. Page transitions use this without disturbing the
-; global SIZE/VEL/ETA fields or the operation-wide progress bar.
+; global SIZE/VEL/ETA fields or the speed chart.
 QueueDrawFileRange:
     call DrawInfoLabel
     db INFO_COL_FILES
@@ -839,14 +1061,16 @@ QueueDrawFileRange:
     jp DrawWord2Or3_64
 
 QueueDrawPageInfo:
-    ld a, #43
-    ld (Display.currentAttr), a
     call QueueClearFooterFilesField
     ; The right scroll indicator occupies only the final two ULA cells.
     ld a, QUEUE_INFO_ROW
+    IFDEF NEXT_UART
     ld e, 30
     ld c, 2
     call QueueClearRect8
+    ELSE
+    call QueueClearCrcAtRow       ; same two cells
+    ENDIF
     call QueueDrawFileRange
     jp QueueDrawScrollIndicators
 
@@ -883,28 +1107,34 @@ QueueDrawInfoSize:
     dw msg_eta_label
     call QueuePaintSpeedEta
     IFDEF NEXT_UART
-    jp QueueDrawScrollIndicators     ; the speed chart replaces the rule
+    jr QueueDrawScrollIndicators     ; the speed chart replaces the rule
     ELSE
     call QueueDrawScrollIndicators
-    ld a, 19
+    ld a, QUEUE_INFO_ROW + 1
     ld c, #47
     call Display.setAttr
-    ld a, 19
+    ld a, QUEUE_INFO_ROW + 1
     ld e, 2
     jp Display.draw_hline_only
     ENDIF
 
 ; Paint Vel/ETA digit fields from last computed stats (ui.asm vars).
 QueuePaintSpeedEta:
-    ld a, #43
-    ld (Display.currentAttr), a
     ld a, QUEUE_INFO_ROW
     ld (font64_y), a
     xor a
     ld (font64_y_offset), a
 
-    ; --- speed: DDKB/s, saturated so the field never grows ---
+    ; --- speed: DDKB/s, saturated so the field never grows; Next: DDDKB/s ---
+    IFDEF NEXT_UART
+    ld a, QUEUE_INFO_ROW        ; blanks do not erase the third digit
+    ld de, INFO_COL_VEL_DIGITS / 2
+    ld c, 1
+    call QueueClearRect8
+    ld a, INFO_COL_VEL_DIGITS + 1
+    ELSE
     ld a, INFO_COL_VEL_DIGITS
+    ENDIF
     ld (font64_col), a
     ld a, (xfer_speed_kbs)
     cp 255
@@ -913,7 +1143,16 @@ QueuePaintSpeedEta:
     jr z, .sp_subone
     cp 100
     jr c, .sp_draw
+    IFDEF NEXT_UART
+    ld hl, font64_col
+    dec (hl)
+    ld l, a
+    ld h, 0
+    call DrawWord3_64
+    jr .sp_unit
+    ELSE
     ld a, 99
+    ENDIF
 .sp_draw:
     call DrawByte2_64
     jr .sp_unit
@@ -952,14 +1191,19 @@ QueueDrawScrollIndicators:
     ld a, (Wifi.batch_total)
     or a
     ret z
-    ld a, #43
-    ld (Display.currentAttr), a
     ld a, (queue_top_line)
     or a
     jr z, .down
-    gotoXY 41, QUEUE_INFO_ROW
-    ld a, '}'
-    call Display.putC
+    ; Both callers clear the arrow cells before painting the footer.
+    ; The right marker straddles the last two ULA columns.
+    ld hl, SCROLL_SCAN + 31
+    ld (hl), 64
+    inc h
+    ld (hl), 224
+    inc h
+    ld (hl), 240
+    dec l
+    ld (hl), 1
 .down:
     ld a, (queue_top_line)
     add a, QUEUE_VISIBLE_FILES
@@ -968,9 +1212,13 @@ QueueDrawScrollIndicators:
     cp b
     ret z
     ret c
-    gotoXY 0, QUEUE_INFO_ROW
-    ld a, '{'
-    jp Display.putC
+    ld hl, SCROLL_SCAN
+    ld (hl), 124
+    inc h
+    ld (hl), 56
+    inc h
+    ld (hl), 16
+    ret
 
 QueueDrawCurrentFile:
     call QueueDrawStaticTable
@@ -1016,37 +1264,38 @@ QueueDrawCurrentFile:
     ld b, QUEUE_NAME_MAX
     call putStr64Max
     call QueueDrawMiniBar
-    ld hl, msg_crc_pending
-    jr QueuePrintCrcAtCol
+    jp QueueDrawManifestEntry.print_pending
 
     endmodule
     module Wifi
-QueueMarkCurrentOk:
-    ld a, (Wifi.operation_state_active)
+QueueCountResult:
+    ld a, (operation_state_active)
     or a
-    jr z, .ok_ui
-    ld hl, Wifi.operation_state_processed
+    ret z
+    ld hl, operation_state_processed
     call UI.OperationIncWord
-    ld hl, Wifi.operation_state_ok
-    call UI.OperationIncWord
-.ok_ui:
+    ex de, hl
+    jp UI.OperationIncWord
+
+QueueMarkCurrentOk:
+    ld de, operation_state_ok
+    call QueueCountResult
     ld c, UI.ATTR_MARKER_OK
     ld hl, UI.msg_crc_ok_short
     jr UI.QueueMarkCurrentDone
 
-QueueMarkCurrentFail:
-    ld a, (Wifi.operation_state_active)
-    or a
-    jr z, .fail_ui
-    ld hl, Wifi.operation_state_processed
-    call UI.OperationIncWord
-    ld hl, Wifi.operation_state_failed
-    call UI.OperationIncWord
-.fail_ui:
+QueueMarkReceiveFail:
+    call QueueRememberCurrentFail
+    call nc, QueueSaveFailure    ; HL still points at this manifest record
+    jr QueueCountFailure
+QueueMarkCurrentFail:            ; -send owns the same workspace on Classic
+    call QueueRememberCurrentFail
+QueueCountFailure:
+    ld de, operation_state_failed
+    call QueueCountResult
     IFDEF NEXT_UART
     call @L2.Far : db L2E_CHART_FAIL
     ENDIF
-    call QueueRememberCurrentFail
     ld c, UI.ATTR_MARKER_FAIL
     ld hl, UI.msg_crc_fail_short
 
@@ -1115,30 +1364,92 @@ QueueDecodeFileEntry:
 
     endmodule
     module UI
-; Fatal/cancelled current file: neutral row, clear minibar, red marker.
-; The active-marker guard prevents overwriting an already completed CRC result.
+; Cancellation or abort freezes the last progress, even between files.
 QueueMarkCurrentError:
-    ld a, (queue_marker_idx)
+    ld a, (queue_lower_panel_drawn)
     or a
     ret z
+    call DrawInfoLabel
+    db INFO_COL_ETA_DIGITS
+    dw msg_eta_unknown
+    ld a, (queue_marker_idx)
+    or a
+    ret z                       ; keep the previous file's CRC result
     call QueueRowForIndex
     ld c, #47
     push af
+    IFDEF NEXT_UART
     call Display.setAttr
-    pop af
-    IFNDEF NEXT_UART
-    push af
-    call QueueClearMiniBarAtRow
-    pop af
+    ELSE
+    call QueueSetTextAttrAtRow  ; leave the progress cells untouched
     ENDIF
+    pop af
     ld c, ATTR_MARKER_FAIL
     call QueueDrawResultMarkerAtRow
+    IFDEF NEXT_UART
+    ; L2E_RESULT clears the bar. Restore the last displayed fill and percentage.
+    ld a, (queue_last_mini_blocks)
+    call QueueDrawMiniBarCached.paint
+    ENDIF
     xor a
     ld (queue_marker_idx), a
     ret
 
     endmodule
     module Wifi
+; RX only. The next manifest replaces queue_buf, so keep one screen of
+; self-contained rows: global number, six size bytes and the displayed path.
+QueueSaveFailure:
+    ex de, hl
+    ld hl, (operation_state_failed)
+    ld a, h
+    or a
+    ret nz
+    ld a, l
+    cp UI.QUEUE_VISIBLE_FILES
+    ret nc
+    DUP 5
+    add hl, hl
+    EDUP
+    ld bc, UI.failed_rows
+    add hl, bc
+    inc de
+    ld bc, (operation_state_processed)
+    inc bc                      ; count advances after saving this row
+    ld (hl), c
+    inc hl
+    ld (hl), b
+    inc hl
+    ex de, hl
+    ld bc, QUEUE_MANIFEST_SIZE_BYTES
+    ldir
+    ld a, (hl)
+    inc hl
+    cp UI.QUEUE_NAME_MAX + 1
+    jr nc, .elide
+    ld c, a                     ; validated nonempty name, B=0 after LDIR
+    ldir
+    cp UI.QUEUE_NAME_MAX
+    ret z
+    xor a
+    ld (de), a
+    ret
+.elide:
+    ; Same 11 + "..." + 10 split as QueueDrawMiddleName at full width.
+    ld c, 11
+    ldir
+    sub 21
+    ld c, a
+    add hl, bc
+    ld a, '.'
+    DUP 3
+    ld (de), a
+    inc de
+    EDUP
+    ld c, 10
+    ldir
+    ret
+
 ; Persist CRC failure in bit 7 of the manifest entry index (wire indices are 1..99).
 QueueFindCurrentRecord:
     ld a, (queue_manifest_loaded)
@@ -1184,58 +1495,46 @@ QueueFindCurrentName:
 ; HL = name bytes, B = length. Out: C = bytes up to and including the last '/',
 ; 0 for a root-level leaf. HL and B preserved.
 QueueDirLen:
-    push hl
-    push bc
-    ld c, 0                     ; best separator position so far
-    ld d, 0                     ; bytes scanned
-.qdl_scan:
-    ld a, b
-    or a
-    jr z, .qdl_done
-    ld a, (hl)
-    inc hl
-    dec b
-    inc d
-    cp '/'
-    jr nz, .qdl_scan
-    ld c, d
-    jr .qdl_scan
-.qdl_done:
-    ld a, c
-    pop bc
-    pop hl
-    ld c, a
+    call QueueScanPath
+    ld c, e
     ret
 
-; HL = path bytes, B = length. Out: HL/B narrowed to the last component and
-; C = number of parent separators. The count drives bounded tree indentation.
+; HL/B = leaf, C = separator count.
 QueuePathLeafDepth:
-    push hl
-    push bc
-    ld c, 0                     ; parent separators
-    ld d, 0                     ; offset just after the last separator
-    ld e, 0                     ; bytes scanned
-.qpld_scan:
+    call QueueScanPath
+    ld a, b
+    sub e
+    ld b, a
+    add hl, de
+    ret
+
+; Preserve HL/B. Return DE = directory length, C = separator count.
+QueueScanPath:
+    ld de, 0
+    ld c, d
     ld a, b
     or a
-    jr z, .qpld_done
-    ld a, (hl)
+    ret z
+    push hl
+    ld d, b
+    ld e, b
+    inc e                       ; no separator means B + 1 - E = 0
+    ld a, '/'
+.scan:
+    cp (hl)
     inc hl
-    dec b
-    inc e
-    cp '/'
-    jr nz, .qpld_scan
-    ld d, e
+    jr nz, .next
+    ld e, b                     ; bytes remaining, including this separator
     inc c
-    jr .qpld_scan
-.qpld_done:
-    pop af                      ; A = original B; keep depth in C
+.next:
+    djnz .scan
     pop hl
-    sub d
-    ld b, a                     ; leaf length
-    ld e, d
+    ld b, d
     ld d, 0
-    add hl, de                  ; leaf start
+    ld a, b
+    sub e
+    inc a
+    ld e, a
     ret
 
 ; HL = name bytes, C = directory length. Z=1 when it equals the previous
@@ -1312,12 +1611,9 @@ QueueBuildLineTable:
     jr z, .qblt_same_dir        ; root-level files carry no header
     ld a, (queue_total_lines)
 .qblt_page_mod:
-    cp QUEUE_VISIBLE_FILES
-    jr c, .qblt_page_pos
     sub QUEUE_VISIBLE_FILES
-    jr .qblt_page_mod
-.qblt_page_pos:
-    cp QUEUE_VISIBLE_FILES - 1
+    jr nc, .qblt_page_mod
+    inc a                       ; -1: last line of a page
     jr nz, .qblt_add_header
     ld a, (queue_total_lines)    ; keep header and first file on one page
     inc a
@@ -1353,10 +1649,15 @@ QueueCachePagePointer:
     call QueuePageIndex
     jr nc, .done
     add a, a
+    IFDEF NEXT_UART
+    ld hl, queue_page_ptrs
+    add hl, a
+    ELSE
     ld c, a
     ld b, 0
     ld hl, queue_page_ptrs
     add hl, bc
+    ENDIF
     ld a, (hl)
     inc hl
     or (hl)
@@ -1445,15 +1746,13 @@ QueueSoftHighlightCurrent:
     ret z
     ld (queue_marker_idx), a
     call QueueRowForIndex
-    ld (.row), a
+    push af
     ld c, #46
     call QueueSetTextAttrAtRow
-    ld a, 0
-.row = $ - 1
-    ld (font64_y), a
     xor a
     ld (font64_y_offset), a
-    ld a, (font64_y)
+    pop af
+    ld (font64_y), a
     jr QueueDrawActiveMarkerAtRow
 
 ; A=row, C=attr — set only cells before minibar (preserve the progress track).
@@ -1612,303 +1911,255 @@ QueueSetCrcAttrAtRow:
 ; travels with the files it introduces.
 QueueEnsureCurrentPage:
     ld a, (Wifi.batch_curr)
+QueueEnsurePage:                ; A = file index in this manifest
     or a
     ret z
     call QueueLineForIndex
-    ld b, 0
-.page_loop:
-    cp QUEUE_VISIBLE_FILES
-    jr c, .got
+    ld b, a
+.mod:
     sub QUEUE_VISIBLE_FILES
+    jr nc, .mod
+    add a, QUEUE_VISIBLE_FILES  ; line within its page
     ld c, a
     ld a, b
-    add a, QUEUE_VISIBLE_FILES
-    ld b, a
-    ld a, c
-    jr .page_loop
-.got:
-    ld a, b
+    sub c                       ; first line of the page
     ld hl, queue_top_line
     cp (hl)
     ret z
     ld (hl), a
     call QueueDrawManifestPage
-    call QueueClearPagePaddingRow
     call QueueClearUnusedPageRows
     jp QueueDrawPageInfo
 
-; Only a full page can end in the padding inserted to keep a directory header
-; with its first file. Avoid clearing row 16 twice when real content occupies it.
-QueueClearPagePaddingRow:
-    ld a, (queue_total_lines)
-    call QueueLineOffsetFromTop
-    cp QUEUE_VISIBLE_FILES
-    ret c
-    ld a, (queue_last_row_drawn)
-    or a
-    ret nz
-    ld a, QUEUE_FIRST_ROW + QUEUE_VISIBLE_FILES - 1
-    ld c, #47
-    jp QueueClearRow
-
-; Clear table rows not covered by the current page's files (last page only).
+; Each visible directory heading is followed by its file. The last file
+; therefore bounds both a short final page and a padded directory break.
 QueueClearUnusedPageRows:
-    ld a, (queue_total_lines)
+    ld a, (entry_row)
     or a
     ret z
-    call QueueLineOffsetFromTop ; lines left from the top of this page
-    ret c
-    cp QUEUE_VISIBLE_FILES
-    ret nc                     ; page full
-    add a, QUEUE_FIRST_ROW     ; first unused row
+    inc a
     ld d, a
-.loop:
-    ld a, d
-    cp QUEUE_FIRST_ROW + QUEUE_VISIBLE_FILES
-    ret nc
-    push de
-    ld c, #47
-    call QueueClearRow
-    pop de
-    inc d
-    jr .loop
+    ld e, QUEUE_FIRST_ROW + QUEUE_VISIBLE_FILES
+    jp QueueClearRange
 
     endmodule
     module Wifi
 ; Correlate the fixed BRXQ v3 header. Carry rejects malformed/mismatched state.
+; BRXQ v3 header fields at queue_buf.
+brxq_local_files     = queue_buf + 5
+brxq_local_bytes     = queue_buf + 6
+brxq_global_ascii    = queue_buf + 10
+brxq_op_id           = queue_buf + 18
+brxq_global_files    = queue_buf + 26
+brxq_offset          = queue_buf + 28
+brxq_ordinal         = queue_buf + 30
+brxq_total_manifests = queue_buf + 32
+brxq_global_bytes    = queue_buf + 34
+BRXQ_IDENTITY_BYTES  = queue_buf + 40 - brxq_op_id   ; mirrored from operation_state_op_id on
+    ASSERT high brxq_global_ascii == high (brxq_op_id + BRXQ_IDENTITY_BYTES)
+    ASSERT operation_state_global_ascii == operation_state_op_id + BRXQ_IDENTITY_BYTES
+    ASSERT operation_state_batch_base == operation_state_global_ascii + 8
+    ASSERT operation_state_wire_bytes == operation_state_batch_base + 10
+
+; Validate the header at queue_buf and adopt it. CF=0 accepted, CF=1 rejected.
+; Nothing is written before .accepted, so every check may simply RET with CF=1.
 OperationStateAcceptManifest:
-    ld hl, queue_buf + 18
+    ld hl, brxq_op_id
     ld b, 8
-    xor a
-.opid_nonzero:
-    or (hl)
-    inc hl
-    djnz .opid_nonzero
-    jp z, .reject
-
-    ld hl, (queue_buf + 26)       ; global files (1..999)
-    ld a, h
-    or l
-    jp z, .reject
-    ld de, 1000
-    or a
-    sbc hl, de
-    jp nc, .reject                ; protocol/UI global limit is 999 files
-
-    ; total_manifests <= global_files and 1 <= ordinal <= total_manifests.
-    ld hl, (queue_buf + 26)
-    ld de, (queue_buf + 32)
-    or a
-    sbc hl, de
-    jp c, .reject
-    ld hl, (queue_buf + 30)       ; ordinal
-    ld a, h
-    or l
-    jp z, .reject
-    ex de, hl                     ; HL = total_manifests, DE = ordinal
-    or a
-    sbc hl, de                    ; rejects total == 0 since ordinal >= 1
-    jp c, .reject                 ; ordinal > total_manifests
-    ld c, 0
-    jr z, .got_final
-    inc c                         ; C = 0 iff final (ordinal == total)
-.got_final:
-    ; offset + local N <= global_files, closing range iff ordinal == total.
-    ld hl, (queue_buf + 28)
-    ld a, (queue_buf + 5)
-    ld e, a
-    ld d, 0
-    add hl, de
-    jp c, .reject
-    ld de, (queue_buf + 26)
-    ex de, hl                     ; HL = global_files, DE = end_offset
-    or a
-    sbc hl, de
-    jp c, .reject
-    ld a, h
-    or l
-    jr z, .cmp_shape
-    ld a, 1
-.cmp_shape:
-    cp c
-    jp nz, .reject
-
-    ; total_manifests >= ceil(global_files / 99) = floor((global_files - 1) / 99) + 1.
-    ld hl, (queue_buf + 26)
-    dec hl
-    ld b, 0
-    ld de, 99
-    or a
-.manifest_count_min_loop:
-    inc b
-    sbc hl, de
-    jr nc, .manifest_count_min_loop
-    ld hl, (queue_buf + 32)       ; D remains 0 from DE = 99
-    ld e, b
-    or a
-    sbc hl, de
-    jp c, .reject
-
-    ; local bytes (u32 @6) <= global bytes (u32 @34).
-    ld hl, (queue_buf + 34)
-    ld de, (queue_buf + 6)
-    or a
-    sbc hl, de
-    ld hl, (queue_buf + 36)
-    ld de, (queue_buf + 8)
-    sbc hl, de
-    jp c, .reject
+    call OrBytes                ; leaves B=0, HL=brxq_global_files, both used below
+    scf
+    ret z
+    call .check_counts          ; A=0 iff this manifest holds the last file
+    ret c
+    cp l                        ; the last file needs HL, the manifests to come,
+    ret c                       ; to be 0; with files left, A=#FF never borrows
+    cp h
+    ret c
 
     ld a, (operation_state_active)
     or a
     jr nz, .continuation
-    ld hl, (queue_buf + 28)
-    ld a, h
-    or l
-    jp nz, .reject
-    ld hl, (queue_buf + 30)
-    dec hl
-    ld a, h
-    or l
-    jp nz, .reject
-    ; A newly accepted operation must start unknown. Continuations and files
-    ; within the same operation deliberately retain the last valid rate.
-    call UI.ResetTransferStats
-    ld hl, queue_buf + 18
-    ld de, operation_state_op_id
-    ld bc, operation_state_global_ascii - operation_state_op_id
-    ldir                          ; copies 18..39; leaves DE = global_ascii, BC = 0
-    ld hl, queue_buf + 10
-    ld c, 8
-    ldir
-    xor a
-    ld hl, 0
-    ld (Wifi.session_bytes_lo), hl
-    ld (Wifi.session_bytes_hi), hl
-    ld (operation_state_processed), hl
-    ld (operation_state_ok), hl
-    ld (operation_state_failed), hl
-    inc a
-    ld (operation_state_active), a
-    jr .accepted
-.continuation:
-    ; These 22 persistent bytes mirror BRXQ header offsets 18..39 exactly.
-    ASSERT operation_state_global_files - operation_state_op_id = 26 - 18
-    ASSERT operation_state_next_offset - operation_state_op_id = 28 - 18
-    ASSERT operation_state_next_ordinal - operation_state_op_id = 30 - 18
-    ASSERT operation_state_total_manifests - operation_state_op_id = 32 - 18
-    ASSERT operation_state_total_bytes - operation_state_op_id = 34 - 18
-    ASSERT operation_state_global_dirs - operation_state_op_id = 38 - 18
-    ASSERT operation_state_global_ascii - operation_state_op_id = 40 - 18
-    ld hl, queue_buf + 18
-    ld de, operation_state_op_id
-    ld b, operation_state_global_ascii - operation_state_op_id
-.cmp_opid:
-    ld a, (de)
-    cp (hl)
-    jr nz, .reject
-    inc hl
-    inc de
-    djnz .cmp_opid
-    ld hl, queue_buf + 10
-    ld b, 8                       ; DE is already operation_state_global_ascii
-.cmp_global_ascii:
-    ld a, (de)
-    cp (hl)
-    jr nz, .reject
-    inc hl
-    inc de
-    djnz .cmp_global_ascii
-    ; 32-bit session_bytes + local_bytes must not overflow, must not exceed
-    ; global_bytes, and must equal global_bytes on the final manifest.
-    ld hl, (Wifi.session_bytes_lo)
-    ld de, (queue_buf + 6)
-    add hl, de
+    ld hl, (brxq_offset)        ; a new operation starts at offset 0, ordinal 1
+    adc hl, de                  ; DE = ordinal - 1; ADC, unlike ADD, sets Z
+    scf
+    ret nz
+    ; HL = DE = 0 bytes received: session_bytes may still hold the old operation.
+
+; DEHL = bytes received before this manifest.
+.totals:
+    ld bc, (brxq_local_bytes)
+    add hl, bc
     ld b, h
     ld c, l
-    ld hl, (Wifi.session_bytes_hi)
-    ld de, (queue_buf + 8)
+    ld hl, (brxq_local_bytes + 2)
     adc hl, de
-    jr c, .reject
-    ld de, (queue_buf + 36)
-    or a
+    ret c
+    ex de, hl                   ; DEBC = bytes received after it
+    ld hl, (brxq_global_bytes + 2)
     sbc hl, de
-    jr c, .sum_lt
-    jr nz, .reject
-    ld h, b
-    ld l, c
-    ld de, (queue_buf + 34)
-    or a
-    sbc hl, de
-    jr c, .sum_lt
-    jr z, .accepted             ; sum == global_bytes: valid on final or trailing 0-byte manifest
-    jr .reject
-.sum_lt:
-    ; sum < global_bytes: valid only before the final manifest.
-    ld hl, (queue_buf + 30)
-    ld de, (queue_buf + 32)
-    or a
-    sbc hl, de
+    jr nz, .bytes_differ
+    ld hl, (brxq_global_bytes)
+    sbc hl, bc
+    jr z, .accepted
+.bytes_differ:
+    ret c                       ; more than announced
+    call .manifests_left        ; bytes still missing: not on the last manifest
     jr z, .reject
+
 .accepted:
-    ld hl, (queue_buf + 28)
-    ld a, (queue_buf + 5)
-    ld c, a
-    ld b, 0
-    add hl, bc
-    ld (operation_state_next_offset), hl
-    ld hl, (queue_buf + 30)
+    ; A continuation rewrites the metadata with the same values.
+    ld hl, brxq_op_id
+    ld de, operation_state_op_id
+    ld bc, BRXQ_IDENTITY_BYTES
+    ldir
+    ld l, low brxq_global_ascii
+    ld c, 8
+    ldir                        ; DE = operation_state_batch_base
+    ld a, (operation_state_active)
+    or a
+    jr nz, .copy_base
+    ; First manifest: clear session_bytes and batch_base..failed explicitly.
+    ld hl, session_bytes_lo
+    ld b, 4
+.zero_sess:
+    ld (hl), a                  ; A = 0
     inc hl
-    ld (operation_state_next_ordinal), hl
-    dec hl
-    ld de, (queue_buf + 32)
-    or a
-    sbc hl, de
-    ld a, 0
-    jr nz, .store_final
+    djnz .zero_sess
+    ex de, hl                   ; HL = operation_state_batch_base
+    ld b, operation_state_wire_bytes - operation_state_batch_base
+.zero_state:
+    ld (hl), a
+    inc hl
+    djnz .zero_state
     inc a
-.store_final:
+    ld (operation_state_active), a
+    call UI.ResetTransferStats
+    jr .store_cursor
+.copy_base:
+    ld hl, session_bytes_lo
+    ld c, 4
+    ldir
+.store_cursor:
+    ld b, 0
+    call .check_range           ; cannot fail now: CF=0 is also the result
+    ld (operation_state_next_offset), bc
+    inc de
+    inc de
+    ld (operation_state_next_ordinal), de
+    inc a
     ld (operation_state_final_manifest), a
-    ld hl, (Wifi.session_bytes_lo) : ld (operation_state_batch_base), hl
-    ld hl, (Wifi.session_bytes_hi) : ld (operation_state_batch_base + 2), hl
-    or a
     ret
+
+.continuation:
+    ld hl, brxq_op_id
+    ld de, operation_state_op_id
+    ld b, BRXQ_IDENTITY_BYTES
+    call CompareDeHl
+    jr nz, .reject
+    ld l, low brxq_global_ascii
+    ld b, 8
+    call CompareDeHl
+    jr nz, .reject
+    ld hl, (session_bytes_lo)
+    ld de, (session_bytes_hi)
+    jp .totals
+
 .reject:
     scf
     ret
 
-QueueLoadManifest:
-    ld hl, (Wifi.manifest_ptr)
-    ld de, queue_buf + QUEUE_MANIFEST_HEADER_BYTES
-    or a
+; In: HL = brxq_global_files, B = 0. CF=1 rejects; other results as .check_range.
+; global_files < 1000 and total <= global_files <= 99 * total.
+.check_counts:
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    ld hl, -1000
+    add hl, de
+    ret c
+    ld hl, (brxq_total_manifests)
+    ex de, hl
     sbc hl, de
-    jp c, .bad
+    ret c
+    ; One file per manifest is gone: take up to 98 more from each. The initial
+    ; carry makes an exact multiple of 98 end the loop.
+    ld c, 98
+    scf
+.fill_manifest:
+    dec de
+    sbc hl, bc
+    jr nc, .fill_manifest
+    inc d                       ; D = #FF: ran out of manifests, or total = 0;
+    ret z                       ; the loop left CF=1
 
-    ld hl, queue_buf
-    ld a, (hl) : cp 'B' : jp nz, .bad
-    inc hl
-    ld a, (hl) : cp 'R' : jp nz, .bad
-    inc hl
-    ld a, (hl) : cp 'X' : jp nz, .bad
-    inc hl
-    ld a, (hl) : cp 'Q' : jp nz, .bad
-    inc hl
-    ld a, (hl)
-    cp QUEUE_MANIFEST_VERSION
-    jp nz, .bad
-    inc hl
+; In: B = 0. CF=1 when the file range or the ordinal is out of bounds, or files
+; are left after the last manifest. Otherwise BC = offset + local files,
+; DE = ordinal - 1, A = 0 when no file is left, else #FF.
+.check_range:
+    ld a, (brxq_local_files)
+    ld c, a
+    ld hl, (brxq_offset)
+    add hl, bc
+    ret c
+    ld b, h
+    ld c, l
+    ld hl, (brxq_global_files)
+    sbc hl, bc
+    ret c
+    jr z, .no_file_left
+    scf                         ; files left need one more manifest
+.no_file_left:
+    sbc a, a
+; HL = total - ordinal - CF, with its Z and CF; DE = ordinal - 1.
+.manifests_left:
+    ld hl, (brxq_total_manifests)
+    ld de, (brxq_ordinal)
+    dec hl
+    dec de                      ; ordinal 0 wraps above any total
+    sbc hl, de
+    ret
+
+QueueLoadManifest:
+    call CheckBrxqHeader
+    jr c, OperationStateAcceptManifest.reject
     ld a, (hl)
     or a
-    jp z, .bad
+    jr z, OperationStateAcceptManifest.reject
     cp 100
-    jp nc, .bad
+    jr nc, OperationStateAcceptManifest.reject
     ld b, a
     ld a, (Wifi.batch_total)
     cp b
-    jr nz, .bad
+    jr nz, OperationStateAcceptManifest.reject
 
     ld a, b
     ld (UI.queue_parse_remaining), a
+    ; The new loader of an update must land on the drive with the system.
+    ; Only an idle standalone 1/1 manifest with the exact staged loader name
+    ; (bounded inside manifest_ptr) may switch drives.
+    ld a, (operation_state_active)
+    dec b
+    or b
+    jr nz, .keep_drive
+    ld hl, (queue_buf + 32)
+    dec hl
+    ld a, h
+    or l
+    jr nz, .keep_drive
+    ld hl, (Wifi.manifest_ptr)
+    ld de, queue_buf + QUEUE_MANIFEST_HEADER_BYTES + QUEUE_MANIFEST_ENTRY_BYTES + EsxDOS.STAGED_NAME_LEN
+    sbc hl, de
+    jr nz, .keep_drive
+    ld hl, queue_buf + QUEUE_MANIFEST_HEADER_BYTES + QUEUE_MANIFEST_NAME_LEN_OFF
+    ld a, (hl)
+    cp EsxDOS.STAGED_NAME_LEN
+    jr nz, .keep_drive
+    inc hl
+    ld de, EsxDOS.name_loader_staged
+    ld b, EsxDOS.STAGED_NAME_LEN
+    call CompareDeHl
+    call z, UI.GoHome
+.keep_drive:
     call EsxDOS.getCurrentDir
     jr c, .bad
     ld hl, queue_buf + QUEUE_MANIFEST_HEADER_BYTES
@@ -1935,8 +2186,15 @@ QueueLoadManifest:
     cp (hl)
     jr nz, .bad
 
-    ld de, QUEUE_MANIFEST_NAME_LEN_OFF
-    add hl, de
+    ; Reject embedded NUL in the 6-byte display size field (keeps QueueDrawFailures aligned).
+    ld b, QUEUE_MANIFEST_NAME_LEN_OFF - 1
+.size_nz:
+    inc hl
+    ld a, (hl)
+    or a
+    jr z, .bad
+    djnz .size_nz
+    inc hl
     ld a, (hl)
     cp 1
     jr c, .bad
@@ -1945,8 +2203,12 @@ QueueLoadManifest:
     ld c, a
     inc hl
     push hl
+    IFDEF NEXT_UART
+    add hl, a
+    ELSE
     ld b, 0
     add hl, bc
+    ENDIF
     ld de, (Wifi.manifest_ptr)
     or a
     sbc hl, de
@@ -1982,7 +2244,7 @@ QueueLoadManifest:
     ; CRC have been bounded; mismatched continuation metadata leaves the
     ; persistent operation untouched and reports failure to the caller.
     call OperationStateAcceptManifest
-    jr c, .bad
+    ret c
 
     jr QueueManifestReady
 .bad:
@@ -2005,11 +2267,10 @@ QueueManifestReady:
     endmodule
     module UI
 ; Publish a fully validated/prepared manifest in one local repaint. Static
-; chrome and the global progress track survive correlated continuations.
+; chrome and the speed chart survive correlated continuations.
 QueueCommitManifestView:
     call QueueDrawStaticTable
     call QueueDrawManifestPage
-    call QueueClearPagePaddingRow
     call QueueClearUnusedPageRows
     ld a, (queue_lower_panel_drawn)
     or a
@@ -2017,13 +2278,14 @@ QueueCommitManifestView:
     jp QueueDrawInfo
 
 QueueDrawManifestPage:
+    xor a
+    ld (entry_row), a           ; no visible file yet
     ld a, (Wifi.queue_manifest_loaded)
     or a
     ret z
     xor a
     ld (prev_dir_len), a        ; header state restarts with the walk
     ld (queue_page_start), a    ; 0 until the first visible entry is drawn
-    ld (queue_last_row_drawn), a
     call QueueLoadPagePointer
     ld a, (hl)
     and #7F
@@ -2090,10 +2352,15 @@ QueueLoadPagePointer:
     call QueuePageIndex
     jr nc, .fallback
     add a, a
+    IFDEF NEXT_UART
+    ld hl, queue_page_ptrs
+    add hl, a
+    ELSE
     ld e, a
     ld d, 0
     ld hl, queue_page_ptrs
     add hl, de
+    ENDIF
     ld e, (hl)
     inc hl
     ld d, (hl)
@@ -2132,6 +2399,7 @@ QueueDrawLeafAtDepth:
     ld c, a                     ; bounded indentation
     add a, QUEUE_NAME_COL
     ld (font64_col), a
+.draw:
     ld a, QUEUE_NAME_MAX
     sub c
     ld (elide_max), a
@@ -2154,10 +2422,15 @@ QueueDrawMiddleName:
     ld a, c
     sub e                       ; offset of the tail from the name start
     ld c, e                     ; preserve tail length across both draws
+    IFDEF NEXT_UART
+    push hl
+    add hl, a
+    ELSE
     ld e, a
     ld d, 0
     push hl
     add hl, de
+    ENDIF
     ex (sp), hl                 ; HL=start; stack=tail pointer
     ld a, b
     sub c                       ; ceil half = prefix length
@@ -2166,8 +2439,6 @@ QueueDrawMiddleName:
     ld hl, msg_ellipsis
     call putStr64
     pop hl
-    ld b, c
-    jp putStr64Max
 .qdmn_whole:
     ld b, c
     jp putStr64Max
@@ -2179,7 +2450,7 @@ QueueDrawElidedName:
     ld c, a                     ; C = length
     ld a, (elide_max)
     cp c
-    jr nc, .qden_whole
+    jr nc, QueueDrawMiddleName.qdmn_whole
     dec a
     ld b, a                     ; B = chars kept after the '~'
     ld a, c
@@ -2213,9 +2484,6 @@ QueueDrawElidedName:
     call putChar64              ; unlike putStr64, preserves the exact B bound
     pop hl
     jp putStr64Max
-.qden_whole:
-    ld b, c
-    jp putStr64Max
 
 ; Draw the directory header for the current entry when its directory differs
 ; from the previous one. Reads entry_name_ptr / entry_name_len / entry_idx.
@@ -2236,13 +2504,6 @@ QueueMaybeDrawDirHeader:
     dec a                       ; the header owns the line above the file
     call QueueRowForLineVisible
     ret c
-    cp QUEUE_FIRST_ROW + QUEUE_VISIBLE_FILES - 1
-    jr nz, .qmdh_row_ready
-    push af
-    ld a, 1
-    ld (queue_last_row_drawn), a
-    pop af
-.qmdh_row_ready:
     push af
     ld c, ATTR_DIR_HEADER
     call QueueClearRow
@@ -2286,24 +2547,75 @@ QueueMaybeDrawDirHeader:
     call putChar64
     pop hl
     ENDIF
-    ld a, QUEUE_NAME_MAX
-    sub c
-    ld (elide_max), a
-    ld a, b
-    call QueueDrawMiddleName
-    jp QueueResetElideMax
+    jp QueueDrawLeafAtDepth.draw
+
+FAILED_ROWS_BYTES = 32 * QUEUE_VISIBLE_FILES
+    ASSERT 2 + Wifi.QUEUE_MANIFEST_SIZE_BYTES + QUEUE_NAME_MAX == 32
+
+; HL = nonzero global failure count. Return the final status in HL.
+QueueDrawFailures:
+    ld b, QUEUE_VISIBLE_FILES
+    ld de, .more
+    ld a, h
+    or a
+    jr nz, .draw
+    ld a, l
+    cp QUEUE_VISIBLE_FILES + 1
+    jr nc, .draw
+    ld b, a
+    ld de, msg_status_done_errors
+.draw:
+    push de
+    ld c, QUEUE_FIRST_ROW
+    push bc
+    ld de, (QUEUE_FIRST_ROW << 8) | (QUEUE_FIRST_ROW + QUEUE_VISIBLE_FILES)
+    call QueueClearRange
+    pop bc
+    ld hl, failed_rows
+.row:
+    push bc
+    ld a, c
+    ld (entry_row), a
+    ld (font64_y), a
+    xor a
+    ld (font64_col), a
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    inc hl
+    push hl
+    ex de, hl
+    call DrawWord3_64
+    ld a, QUEUE_SIZE_COL
+    ld (font64_col), a
+    pop hl
+    ld b, Wifi.QUEUE_MANIFEST_SIZE_BYTES
+    call putStr64Max
+    ld a, QUEUE_NAME_COL
+    ld (font64_col), a
+    push hl
+    ld b, QUEUE_NAME_MAX
+    call putStr64Max
+    call QueueDrawManifestEntry.fail
+    pop hl
+    ld de, QUEUE_NAME_MAX
+    add hl, de
+    pop bc
+    inc c
+    djnz .row
+    pop hl
+    ret
+.more:
+    IFDEF NEXT_UART
+    db "First 8 errors - see PC", 0
+    ELSE
+    db "First 10 errors - see PC", 0
+    ENDIF
 
 QueueDrawManifestEntry:
     call QueueAttrForEntry
     ld c, a
     ld a, (entry_row)
-    cp QUEUE_FIRST_ROW + QUEUE_VISIBLE_FILES - 1
-    jr nz, .entry_row_ready
-    push af
-    ld a, 1
-    ld (queue_last_row_drawn), a
-    pop af
-.entry_row_ready:
     call QueueClearRow
     ld a, (entry_row)
     ld (font64_y), a
@@ -2335,6 +2647,7 @@ QueueDrawManifestEntry:
     ld a, (entry_row)
     call @L2.Far : db L2E_PENDING
     ENDIF
+.print_pending:
     ld hl, msg_crc_pending
     jp QueuePrintCrcAtCol
 .fail:
@@ -2405,7 +2718,7 @@ QueueClearRow:
     ex de, hl
     jp Display.clearRow
 
-; While the startup notice owns the empty track, idle repaints stop above it.
+; While the startup notice owns the chart rows, idle repaints stop above it.
 QueueClearIdleRange:
     IFNDEF NEXT_UART
     ld a, (Wifi.LFN_NOTICE_TICKS)
@@ -2442,21 +2755,11 @@ QueueDrawMiniBarCached:
     ret z
     IFDEF NEXT_UART
     ld (hl), a
+.paint:
     ld c, a
     ld a, (qmb_row)
-    ld (font64_y), a
-    push bc
-    call @L2.Far : db L2E_FILL
-    pop de
-    ld d, e
-    ld e, 100
-    mul d, e
-    ld l, d                      ; percent of the 0..254 fill end
-    ld a, QUEUE_PCT_COL
-    ld (font64_col), a
-    call DrawWordRight2_64
-    ld a, '%'
-    jp putChar64
+    call @L2.Far : db L2E_FILL   ; the bar and its percentage
+    ret
     ELSE
 
     ld b, a                      ; completed cells, 0..9
@@ -2603,6 +2906,11 @@ QueueCalcMiniBlocks:
     add hl, de                  ; *9
     ENDIF
     call Wifi.Div16
+    IFDEF NEXT_UART
+    ld a, h
+    or a
+    jr nz, .full                ; normalization can round a partial fill to 256
+    ENDIF
     ld a, l
     or a
     jr nz, .limit
@@ -2629,9 +2937,7 @@ QueueClearMiniBarAtRow:
     push bc
     ld e, QUEUE_MINIBAR_COL / 2
     ld c, QUEUE_MINIBAR_BYTES
-    call QueueClearRect8
-    pop bc
-    ret
+    jr QueueClearCrcAtRow.clear
     ENDIF
 
 QueueClearCrcAtRow:
@@ -2641,6 +2947,7 @@ QueueClearCrcAtRow:
     ELSE
     ld e, 30
     ld c, 2
+.clear:
     call QueueClearRect8
     ENDIF
     pop bc
@@ -2657,19 +2964,29 @@ OperationIncWord:
 ; A=wire-local 1-based file index. Draw operation-global DDD without changing
 ; any local queue navigation or manifest lookup state.
 DrawGlobalIndex3:
+    IFDEF NEXT_UART
+    ld hl, (queue_buf + 28)
+    add hl, a
+    ELSE
     ld e, a
     ld d, 0
     ld hl, (queue_buf + 28)
     add hl, de
+    ENDIF
     jr DrawWord3_64
 
 ; Footer-only compact global index. Rows keep their fixed three-column form,
 ; while ranges below 100 remain the original XX-XX/XX presentation.
 DrawGlobalIndexCompact:
+    IFDEF NEXT_UART
+    ld hl, (queue_buf + 28)
+    add hl, a
+    ELSE
     ld e, a
     ld d, 0
     ld hl, (queue_buf + 28)
     add hl, de
+    ENDIF
 
 DrawWord2Or3_64:
     ld a, h
@@ -2701,6 +3018,7 @@ DrawWord3_64:
     add a, '0'
 .draw_hundreds:
     push hl
+.put_low:
     call putChar64
     pop hl
     ld a, l
@@ -2763,7 +3081,7 @@ msg_destination: db "  > ", 0
 msg_status_crc_cont: db "CRC fail - next"
 msg_ellipsis: db "...", 0
 msg_queue_header:
-    db "No.   NAME                      PROGRESS            SIZE    CRC", 0
+    db 1,"N",0, 6,"NAME",0, 32,"PROGRESS",0, 52,"SIZE",0, 60,"CRC",0, 255
 msg_footer_files: db "FILES ", 0
 msg_files_unknown: db "--/--", 0
 msg_completion_files = msg_footer_files

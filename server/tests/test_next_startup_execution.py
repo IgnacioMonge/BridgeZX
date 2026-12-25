@@ -24,10 +24,7 @@ class StartupCpu(Cpu):
             self.write(name, 0xA5)
 
     def read_port(self, port):
-        if port == 0x243B:
-            assert self.selected is not None
-            value = self.selected
-        elif port == 0x253B:
+        if port == 0x253B:
             assert self.selected == 0x11
             value = self.mode
         elif port == 0x133B:
@@ -118,7 +115,6 @@ def configuration_trace(mode, divisor):
         ("out", 0x163B, 0x18),
         ("out", 0x243B, 0x11),
         ("in", 0x253B, mode),
-        ("in", 0x243B, 0x11),
         ("out", 0x153B, 0x30),
         ("out", 0x143B, divisor & 0x7F),
         ("out", 0x143B, 0x80 | (divisor >> 7)),
@@ -160,8 +156,9 @@ class TestNextStartupExecution(unittest.TestCase):
                 sp = cpu.sp
                 cpu.run("Uart.init", limit=10000)
                 status = int(pending is None or pending > 0)
-                self.assertEqual(cpu.trace[:9], configuration_trace(0, 243))
-                tail = cpu.trace[9:]
+                setup = configuration_trace(0, 243)
+                self.assertEqual(cpu.trace[:len(setup)], setup)
+                tail = cpu.trace[len(setup):]
                 self.assertEqual(tail.count(("halt",)), 10)
                 self.assertEqual(sum(t[:2] == ("in", 0x133B) for t in tail), polls)
                 self.assertEqual(tail.count(("in", 0x143B, 0x5A)), received)

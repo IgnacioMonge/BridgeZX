@@ -1,6 +1,6 @@
     module Display
 
-; ============================================
+; ULA display and Next startup warning
 ; BOWL text, queue scroll indicators and the NetManZX reload-error glyphs
 ; No ROM usage — all direct VRAM writes
 ; ============================================
@@ -8,12 +8,9 @@
 ; Color attribute constants for banner
 ATTR_BANNER_TOP  = 01000111b  ; White on black, BRIGHT (top)
 
-; Current ink attribute for character rendering
-; Updated by INK control codes in putStr
-currentAttr: db #47          ; Default: bright white on black
-
-; Cursor position: low=col(0-41), high=row(0-23)
-coords: dw 0
+    IFDEF NEXT_UART
+coords: dw 0                   ; missing-banner warning only
+    ENDIF
 
 ; ============================================
 ; setAttr - Set attribute for entire row
@@ -50,17 +47,11 @@ attrRowBase:
     and #E0
     ret
 
-; ============================================
-; putStr - Print zero-terminated string
-; Handles INK control code (16,n) for compatibility with wifi.asm messages
-; Input: HL = pointer to zero-terminated string
-; ============================================
+    IFDEF NEXT_UART
+; Print the missing-banner warning before Layer 2 is available.
 putStr:
 ; BOWL text on 64 columns. CR starts the next row.
     ld a, (hl) : inc hl : and a : ret z
-    IFNDEF NEXT_UART
-    cp 16 : jr z, .ink
-    ENDIF
     push hl
     ld b, a
     cp 13
@@ -69,17 +60,6 @@ putStr:
     cp 128 : jr c, .print
     ld b, ' '
 .print:
-    IFNDEF NEXT_UART
-    ld hl, (coords)
-    ld a, h
-    srl l
-    ld e, l
-    call attrRowBase
-    or e
-    ld l, a
-    ld a, (currentAttr)
-    ld (hl), a
-    ENDIF
     ld hl, (coords)             ; L = column, H = row
     ld a, l
     ld l, h
@@ -92,26 +72,11 @@ putStr:
     cp 64
     jr c, .next
 .cr:
-    call putC.cr
+    call .crLine
 .next:
     pop hl
     jr putStr
-    IFNDEF NEXT_UART
-.ink:
-    ld a, (hl) : inc hl
-    and 7
-    call UI.setInk
-    jr putStr
-    ENDIF
-
-; ============================================
-; QueueDrawScrollIndicators supplies the only two printable characters:
-; down at column 0 or up at column 41. Text uses putStr. A=13 advances the row.
-; ============================================
-putC:
-    cp 13
-    jr nz, drawC
-.cr:
+.crLine:
     ld hl, coords
     xor a : ld (hl), a
     inc hl
@@ -120,59 +85,6 @@ putC:
     ret nc
     inc (hl)
     ret
-drawC:
-    cp '{'
-    jr nz, .right
-    ld a, (currentAttr)
-    ld (UI.SCROLL_ATTR), a
-    ld hl, UI.SCROLL_BITMAP
-    ld de, scroll_down_glyph
-    ld b, 8
-.left_scan:
-    ld a, (hl)
-    and #03
-    ld c, a
-    ld a, (de)
-    or c
-    ld (hl), a
-    inc h
-    inc de
-    djnz .left_scan
-    ld hl, coords
-    inc (hl)
-    ret
-.right:
-    ld a, (currentAttr)
-    ld (UI.SCROLL_ATTR + 30), a
-    ld (UI.SCROLL_ATTR + 31), a
-    ld hl, UI.SCROLL_BITMAP + 30
-    ld de, scroll_up_shifted
-    ld b, 8
-.right_scan:
-    ld a, (hl)
-    and #FC
-    ld c, a
-    ld a, (de)
-    or c
-    ld (hl), a
-    inc l
-    inc de
-    ld a, (hl)
-    and #0F
-    ld c, a
-    ld a, (de)
-    or c
-    ld (hl), a
-    dec l
-    inc h
-    inc de
-    djnz .right_scan
-    jr putC.cr
-scroll_up_shifted:
-    IFDEF NEXT_UART
-    db 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 224, 1, 240, 0, 0
-    ELSE
-    db 0, 0, 0, 0, 0, 64, 0, 224, 1, 240, 0, 0, 0, 0, 0, 0
     ENDIF
 
 ; D = character row, E = byte column. Returns the first scanline in DE.
@@ -189,63 +101,6 @@ findAddr:
     or #40
     ld d, a
     ret
-
-; ============================================
-; Copy the requested reload-error glyph to scratch before replacing the payload.
-; Input: A = character. An absent character renders as a space.
-; Output: DE = glyph_buf (8 bytes)
-; Destroys: AF, BC, DE, HL
-; ============================================
-decompressChar:
-    ld c, a
-    ld hl, short_chars
-    ld de, short_glyphs
-    ld b, short_count
-.find:
-    ld a, (hl)
-    cp c
-    jr z, .copy
-    inc hl
-    ld a, e
-    add a, 8
-    ld e, a
-    jr nc, .advance
-    inc d
-.advance:
-    djnz .find
-    ld de, short_glyphs
-.copy:
-    ex de, hl
-    ld de, glyph_buf
-    ld bc, 8
-    ldir
-    ld de, glyph_buf
-    ret
-glyph_buf = #7F00
-short_chars:
-    db " -Radefilorst{"
-short_count = $ - short_chars
-short_glyphs:
-    db 0, 0, 0, 0, 0, 0, 0, 0
-    db 0, 0, 0, 124, 0, 0, 0, 0
-    db 120, 108, 108, 120, 108, 108, 108, 0
-    db 0, 0, 56, 12, 60, 108, 60, 0
-    db 12, 12, 60, 108, 108, 108, 60, 0
-    db 0, 0, 56, 108, 124, 96, 56, 0
-    db 28, 48, 124, 48, 48, 48, 48, 0
-    db 24, 0, 56, 24, 24, 24, 24, 0
-    db 48, 48, 48, 48, 48, 48, 24, 0
-    db 0, 0, 56, 108, 108, 108, 56, 0
-    db 0, 0, 108, 112, 96, 96, 96, 0
-    db 0, 0, 60, 96, 56, 12, 120, 0
-    db 16, 48, 124, 48, 48, 48, 28, 0
-scroll_down_glyph:
-    IFDEF NEXT_UART
-    db 0, 0, 0, 0, 124, 56, 16, 0
-    ELSE
-    db 0, 0, 124, 56, 16, 0, 0, 0
-    ENDIF
-    ASSERT $ - short_glyphs == short_count * 8
 
 ; ============================================
 ; clrscr - Clear entire screen + set attributes + border
@@ -274,8 +129,9 @@ clrscr:
     ld (hl), a
     ldir
 
-    ; Reset cursor (LDIR left BC = 0)
+    IFDEF NEXT_UART
     ld (coords), bc
+    ENDIF
     ret
 
     IFNDEF NEXT_UART
@@ -317,6 +173,11 @@ draw_hline_only:
 ; ============================================
 last_status_ptr: dw 0
 
+showStatusFail:
+    ld c, UI.ATTR_STATUS_FAIL
+    jr showStatus
+showStatusNeutral:
+    ld c, UI.ATTR_STATUS_NEUTRAL
 showStatus:
     ld (last_status_ptr), hl
     ld a, c
@@ -393,14 +254,31 @@ StatusMeasure:
 StatusWipe:
     ld a, b
     ld (last_status_len), a
+    IFNDEF NEXT_UART
+    ld hl, status_shown
+    ld b, STATUS_MAX
+.forget:
+    ld (hl), 0
+    inc l
+    djnz .forget
+    ENDIF
     ld hl, #50C0
     call clearRow
     ld hl, #50E0
-    jp clearRow
+    jr clearRow
+
+    IFNDEF NEXT_UART
+; 1px white line between the speed chart and the status: y=173, below the
+; startup notice.
+drawStatusSeparator:
+    ld a, 21 : ld e, 5
+    jp draw_hline_only
+    ENDIF
 
 ; The shown status and its suffix in BOWL glyphs, centred on 64 columns,
-; each glyph row drawn twice (lines 177..188, clear of the bottom). Spaces
-; are drawn too, so an equal length redraws in place. Returns Z.
+; each glyph row drawn twice (Next lines 177..188, Classic 178..189: half in
+; each row and clear of the separator). Spaces are drawn too, so an equal
+; length redraws in place. Returns Z.
 StatusDraw:
     ld a, (last_status_len)
     neg
@@ -411,6 +289,10 @@ StatusDraw:
     ld (UI.font64_y), hl        ; L = row, H = column
     ld a, 2
     ld (UI.draw64Pattern.scans), a
+    IFNDEF NEXT_UART
+    dec a
+    ld (UI.font64_y_offset), a
+    ENDIF
     call StatusText
     call .put
     IFDEF NEXT_UART
@@ -420,6 +302,9 @@ StatusDraw:
     ld a, 1
     ld (UI.draw64Pattern.scans), a
     xor a
+    IFNDEF NEXT_UART
+    ld (UI.font64_y_offset), a
+    ENDIF
     ret
 .put:
     ld a, (hl)
@@ -427,12 +312,31 @@ StatusDraw:
     ret z
     push hl
     ld b, a
+    IFNDEF NEXT_UART
+    ; A redraw in place skips the glyphs already shown.
+    ld a, (UI.font64_col)
+    add a, low status_shown - (64 - STATUS_MAX) / 2
+    ld l, a
+    ld h, high status_shown
+    ld a, b
+    cp (hl)
+    ld (hl), a
+    jr z, .next
+    ENDIF
     call UI.drawChar64.ula      ; B = character
+.next:
     ld hl, UI.font64_col
     inc (hl)
     pop hl
     inc hl
     jr .put
+
+    IFNDEF NEXT_UART
+; The status characters on screen, in uninitialized RAM: StatusWipe clears it.
+STATUS_MAX = 42
+status_shown = UI_EXTRA_SCRATCH
+    ASSERT status_shown + STATUS_MAX <= queue_buf, "Status copy overlaps queue buffer!"
+    ENDIF
 
 ; HL = a status message. If it is the one shown, redraws it and its suffix
 ; in place with no frame wait (rows are wiped only when its length changes)
@@ -450,6 +354,7 @@ RefreshStatus:
     jr StatusDraw
 
 clearRow:
+    IFDEF NEXT_UART
     ld b, 8
 .crScan:
     push hl
@@ -461,34 +366,31 @@ clearRow:
     ld bc, 31
     ldir
     pop bc
+    ELSE
+    ; A ULA row starts on a 32-byte boundary. INC L may wrap after byte 32.
+    ld d, 0
+    ld b, 8
+.crScan:
+    push hl
+    ld e, 4
+.group:
+    DUP 8
+    ld (hl), d
+    inc l
+    EDUP
+    dec e
+    jr nz, .group
+    ENDIF
     pop hl
     inc h
     djnz .crScan
     ret
-
-    IFNDEF NEXT_UART
-; ============================================
-; drawStatusSeparator - 1px white line between progress bar and status (row 21)
-; ============================================
-drawStatusSeparator:
-    ld a, 21 : ld e, 5
-    jp draw_hline_only
-    ENDIF
 
     endmodule
 
 ; ============================================
 ; Macros (outside module, available to all files)
 ; ============================================
-    macro printMsg ptr
-    ld hl, ptr : call Display.putStr
-    endm
-
-    macro gotoXY x, y
-    ld hl, x | (y << 8)
-    ld (Display.coords), hl
-    endm
-
     macro setLineColor line, color
     ld a, line : ld c, color
     call Display.setAttr

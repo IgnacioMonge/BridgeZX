@@ -5,6 +5,7 @@ Build the probe from server with sjasmplus --inc=. --sym=build/brzbaud.sym
 --lst=build/brzbaud.lst experiments/classic_baud_probe.asm.
 """
 
+import binascii
 import re
 import unittest
 from collections import deque
@@ -18,7 +19,7 @@ SERVER = Path(__file__).resolve().parents[1]
 
 class BootProbeCpu(Cpu):
     def __init__(self, next_uart=False, *, probe=False):
-        super().__init__(next_uart)
+        super().__init__(next_uart, mount_l2=False)
         self.ix = 0
         self.halts = 0
         self.esx_handler = None
@@ -87,47 +88,119 @@ class TestStagedLoader(unittest.TestCase):
         True: (b"BRZXN.LDR", b"/DOT/BRZXN.NEW", b"/DOT/BRZXN", b"/DOT/BRZXN.LBK"),
     }
 
-    def promote(self, next_uart, failed=(), header=None, *, error_code=5, read_len=None):
+    def loader_bytes(self, next_uart):
+        return (SERVER / ("build/next/brzxn" if next_uart else "build/brzx")).read_bytes()
+
+    def arrival_calls(self, next_uart, *, read_cap=None):
+        """The staged loader gets beside the live one: moved, or copied on Next."""
+        name, beside = self.PATHS[next_uart][:2]
+        if not next_uart:
+            return [(0xAD, beside), (0xB0, name, beside)]
+        calls, remaining = [(0x9A, name), (0x9A, beside)], len(self.loader_bytes(True))
+        while remaining:
+            actual = min(remaining, read_cap or 0x800, 0x800)
+            calls += [(0x9D, 0x800, actual), (0x9E, actual)]
+            remaining -= actual
+        return calls + [(0x9D, 0x800, 0), (0x9B,), (0x9B,), (0xAD, name)]
+
+    def validation_calls(self, next_uart, *, read_cap=None):
+        data = self.loader_bytes(next_uart)
+        chunk = 0x800
+        calls = [(0x9A, self.PATHS[next_uart][1])]
+        remaining = len(data)
+        while remaining:
+            requested = min(remaining, chunk)
+            actual = min(requested, read_cap or requested)
+            calls.append((0x9D, requested, actual))
+            remaining -= actual
+        return calls + [(0x9D, 1, 0), (0x9B,)]
+
+    def promote(self, next_uart, failed=(), data=None, *, error_code=5,
+                read_cap=None, over_read=False):
         cpu, calls = BootProbeCpu(next_uart), []
-        if header is None and next_uart:
-            header = bytes(cpu.mem[cpu.addr("L2.magic"):][:5])
+        original = self.loader_bytes(next_uart)
+        self.assertEqual(cpu.addr("LOADER_SIZE"), len(original))
+        self.assertEqual(cpu.addr("LOADER_CRC"), binascii.crc_hqx(original, 0xFFFF))
+        name, beside = self.PATHS[next_uart][:2]
+        files = {name: original if data is None else data}
+        handles, default = {}, "D"
+        self.assertIsNone(cpu.run("Wifi.CrcInitTable"))
 
         def text(c, address):
             return bytes(c.mem[address:address + 32]).split(b"\0", 1)[0]
 
         def esx(c, api):
+            nonlocal default
+            if api == 0x89:  # M_GETSETDRV
+                if c.r[7]:
+                    default = chr(65 + (c.r[7] >> 3))
+                c.r[7], c.f = ord(default) - 65 << 3, 0
+                return
+            bad, result = len(calls) + 1 in failed, 3
             if api in (0x9A, 0xAD, 0xB0):  # F_OPEN, F_UNLINK, F_RENAME
-                self.assertEqual(c.r[7], ord("*"))
+                path = text(c, c.ix)
+                # The staged file is in the receive directory, on any drive.
+                system = next_uart and path != name and api != 0xB0
+                self.assertEqual(c.r[7], ord("$" if system else "*"))
+                if next_uart and api == 0xB0:  # nothing else renames on NextZXOS 2.06
+                    self.assertEqual(default, "C")
                 self.assertEqual(c.ix, c.pair(2))
                 extra = (text(c, c.pair(1)),) if api == 0xB0 else ()
-                calls.append((api, text(c, c.ix)) + extra)
+                calls.append((api, path) + extra)
+                if api == 0x9A and not bad:
+                    mode = c.pair(0) >> 8
+                    create_mode = 0x0F if next_uart else 0x0E
+                    self.assertEqual(mode, create_mode if len(handles) else 1)
+                    if mode == create_mode:
+                        files[path] = b""
+                    result = 3 + len(handles)
+                    handles[result] = [path, 0]
+                elif api == 0xB0 and not bad and path in files:
+                    files[extra[0]] = files.pop(path)
             else:
-                self.assertEqual(c.r[7], 3)  # the handle F_OPEN returned
-                if api == 0x9F:  # F_SEEK to the driver after the first 8 KiB
-                    calls.append((api, c.pair(0) << 16 | c.pair(1)))
+                handle = c.r[7]
+                path, offset = handles[handle]
+                data = files.get(path, b"")
+                if api == 0x9E:
+                    count = c.pair(0)
+                    self.assertEqual((path, c.ix), (beside, c.addr("buffer")))
+                    if not bad:
+                        files[path] += bytes(c.mem[c.ix : c.ix + count])
+                    calls.append((api, count))
                 elif api == 0x9D:
-                    self.assertEqual(c.pair(0), len(header))
-                    actual = len(header) if read_len is None else read_len
-                    data = header[:actual]
-                    c.mem[c.ix:c.ix + len(data)] = data
+                    requested = c.pair(0)
+                    self.assertGreater(requested, 0)
+                    self.assertLessEqual(requested, c.addr("MAX_CHUNK"))
+                    self.assertEqual(c.ix, c.addr("buffer"))
+                    self.assertEqual(c.pair(2), c.ix)
+                    actual = min(requested, len(data) - offset)
+                    if read_cap is not None:
+                        actual = min(actual, read_cap)
+                    c.mem[c.ix:c.ix + actual] = data[offset:offset + actual]
+                    handles[handle][1] += actual
+                    if over_read and path == beside:
+                        actual = requested + 1
                     c.pair(0, actual)
-                    calls.append((api,))
+                    calls.append((api, requested, actual))
                 else:
+                    self.assertEqual(api, 0x9B)
                     calls.append((api,))
-            bad = len(calls) in failed
+                    del handles[handle]
             c.f = int(bad)
             code = failed.get(len(calls), error_code) if isinstance(failed, dict) else error_code
-            c.r[7] = code if bad else 3
+            c.r[7] = code if bad else result
 
         cpu.esx_handler = esx
-        self.assertIsNone(cpu.run("EsxDOS.promoteLoader"))
+        self.assertIsNone(cpu.run("EsxDOS.promoteLoader", limit=3000000))
         self.last_cf = bool(cpu.f & 1)
+        self.assertEqual((handles, default), ({}, "D"))
+        self.assertEqual(cpu.sp, 0xFB00)
         return calls
 
     def test_staged_loader_replaces_the_live_one_only_once_beside_it(self):
         for next_uart, (name, beside, live, lbk) in self.PATHS.items():
-            move = [(0xAD, beside), (0xB0, name, beside)]
-            check = [(0x9A, beside), (0x9F, 0x2000), (0x9D,), (0x9B,)] if next_uart else []
+            move = self.arrival_calls(next_uart)
+            check = self.validation_calls(next_uart)
             install = [(0xAD, lbk), (0xB0, live, lbk), (0xB0, beside, live), (0xAD, lbk)]
             with self.subTest(next_uart=next_uart):
                 self.assertEqual(self.promote(next_uart), move + check + install)
@@ -145,32 +218,75 @@ class TestStagedLoader(unittest.TestCase):
                 )
                 self.assertFalse(self.last_cf)
                 # Nothing staged: the live loader is never touched.
-                self.assertEqual(self.promote(next_uart, failed=(2,)), move)
+                absent = 1 if next_uart else 2
+                self.assertEqual(self.promote(next_uart, failed=(absent,)), move[:absent])
                 self.assertTrue(self.last_cf)
 
-    def test_next_keeps_its_loader_and_unlinks_temp_on_validation_failure(self):
+    def test_short_reads_validate_the_entire_loader(self):
+        for next_uart, (name, beside, live, lbk) in self.PATHS.items():
+            with self.subTest(next_uart=next_uart):
+                calls = self.promote(next_uart, read_cap=73)
+                self.assertFalse(self.last_cf)
+                self.assertEqual(
+                    calls[:-4],
+                    self.arrival_calls(next_uart, read_cap=73)
+                    + self.validation_calls(next_uart, read_cap=73),
+                )
+
+    def test_a_failed_copy_from_another_drive_keeps_the_live_loader(self):
         name, beside, live, lbk = self.PATHS[True]
-        move = [(0xAD, beside), (0xB0, name, beside)]
-        cases = (
-            ("bad_magic", {"header": b"BRL2\xff"}, [(0x9A, beside), (0x9F, 0x2000), (0x9D,), (0x9B,)]),
-            ("open_fail", {"failed": (3,)}, [(0x9A, beside)]),
-            ("seek_fail", {"failed": (4,)}, [(0x9A, beside), (0x9F, 0x2000), (0x9B,)]),
-            ("read_fail", {"failed": (5,)}, [(0x9A, beside), (0x9F, 0x2000), (0x9D,), (0x9B,)]),
-            ("short_read", {"read_len": 4}, [(0x9A, beside), (0x9F, 0x2000), (0x9D,), (0x9B,)]),
-            ("over_read", {"read_len": 6}, [(0x9A, beside), (0x9F, 0x2000), (0x9D,), (0x9B,)]),
-            ("close_fail", {"failed": (6,)}, [(0x9A, beside), (0x9F, 0x2000), (0x9D,), (0x9B,)]),
-        )
-        for label, kwargs, tail in cases:
-            with self.subTest(case=label):
-                calls = self.promote(True, **kwargs)
-                self.assertTrue(self.last_cf)
-                self.assertEqual(calls, move + tail + [(0xAD, beside)])
-                self.assertFalse(any(live in call[1:] or lbk in call[1:] for call in calls))
+        # Every call from creating the copy to its last close; a read error,
+        # a full system card and a failed close look the same from here.
+        for index in range(2, len(self.arrival_calls(True))):
+            with self.subTest(call=index):
+                calls = self.promote(True, failed=(index,), error_code=9)
+                copied = calls[index - 1] in ((0x9D, 0x800, 0), (0x9B,))
+                self.assertIn((0xAD, name), calls)
+                if calls[index - 1][0] in (0x9D, 0x9E):  # stops at the first error
+                    self.assertEqual(calls[index : index + 2], [(0x9B,), (0x9B,)])
+                if not copied:
+                    self.assertTrue(self.last_cf)
+                    self.assertFalse(any(live in c[1:] or lbk in c[1:] for c in calls))
+
+    def test_bad_loader_never_touches_live_or_backup(self):
+        for next_uart, (name, beside, live, lbk) in self.PATHS.items():
+            original = self.loader_bytes(next_uart)
+            cases = [b"", original[:1], original[:-1], original + b"\0"]
+            indexes = [0, len(original) // 2, len(original) - 1]
+            if next_uart:
+                indexes.append(0x2005)  # damage driver code past its valid magic
+            for index in indexes:
+                bad = bytearray(original)
+                bad[index] ^= 0x80
+                cases.append(bytes(bad))
+            for data in cases:
+                with self.subTest(next_uart=next_uart, length=len(data), tail=data[-4:]):
+                    calls = self.promote(next_uart, data=data)
+                    self.assertTrue(self.last_cf)
+                    self.assertEqual(calls[-2:], [(0x9B,), (0xAD, beside)])
+                    self.assertFalse(any(live in call[1:] or lbk in call[1:] for call in calls))
+
+    def test_validation_io_failures_unlink_only_new(self):
+        for next_uart, (name, beside, live, lbk) in self.PATHS.items():
+            check = self.validation_calls(next_uart)
+            first = len(self.arrival_calls(next_uart)) + 1
+            cases = [("open", {"failed": (first,)})]
+            cases += [(f"read_or_close_{i}", {"failed": (i + first,)})
+                      for i in range(1, len(check))]
+            cases += [("zero_read", {"read_cap": 0}), ("over_read", {"over_read": True})]
+            for label, kwargs in cases:
+                with self.subTest(next_uart=next_uart, case=label):
+                    calls = self.promote(next_uart, **kwargs)
+                    self.assertTrue(self.last_cf)
+                    self.assertEqual(calls[-1], (0xAD, beside))
+                    self.assertFalse(any(live in call[1:] or lbk in call[1:] for call in calls))
+                    self.assertEqual(sum(call[0] == 0x9B for call in calls),
+                                     (label != "open") + 2 * next_uart)
 
     def test_failed_backup_or_final_rename_keeps_or_restores_live_loader(self):
         for next_uart, (name, beside, live, lbk) in self.PATHS.items():
-            move = [(0xAD, beside), (0xB0, name, beside)]
-            check = [(0x9A, beside), (0x9F, 0x2000), (0x9D,), (0x9B,)] if next_uart else []
+            move = self.arrival_calls(next_uart)
+            check = self.validation_calls(next_uart)
             base = len(move + check)
             with self.subTest(next_uart=next_uart):
                 # I/O error unlinking stale backup never touches live loader.
@@ -219,22 +335,43 @@ class TestBootArguments(unittest.TestCase):
         )
         for next_uart in (False, True):
             for argument, port, directory in cases:
+                if next_uart and argument.startswith("!"):
+                    continue  # Next intercepts '!' in start -> RelaunchLoader
                 with self.subTest(next_uart=next_uart, argument=argument):
                     cpu = BootProbeCpu(next_uart)
                     data = argument.encode("ascii") + b"\0"
-                    cpu.mem[0x6000:0x6000 + len(data)] = data
-                    cpu.pair(2, 0x6000)
+                    base = cpu.addr("queue_buf") + 0x100 if argument.startswith("!") else 0x6000
+                    cpu.mem[base:base + len(data)] = data
+                    cpu.pair(2, base)
                     start = cpu.addr("Wifi.server_port_text")
                     following = bytes(cpu.mem[start + 6:start + 22])
                     cpu.run("ConfigureServerPort")
                     self.assertEqual(bytes(cpu.mem[start:start + 6]).split(b"\0", 1)[0], port)
                     self.assertEqual(bytes(cpu.mem[start + 6:start + 22]), following)
                     pointer = cpu.read("download_arg_ptr", 2)
-                    self.assertEqual(pointer, 0 if directory is None else 0x6000 + argument.index(directory))
-                    self.assertEqual(cpu.read("warm_restart_mode"), int(argument.startswith("!")) * 3)
+                    self.assertEqual(pointer, 0 if directory is None else base + argument.index(directory))
+                    if not next_uart:
+                        self.assertEqual(cpu.read("warm_restart_mode"), int(argument.startswith("!")) * 3)
+
+    def test_z06_bang_directory_name_outside_queue_buf_is_not_warm_reload(self):
+        for next_uart in (False, True):
+            with self.subTest(next_uart=next_uart):
+                cpu = BootProbeCpu(next_uart)
+                data = b"!GAMES\0"
+                cpu.mem[0x2900:0x2900 + len(data)] = data
+                cpu.pair(2, 0x2900)
+                if next_uart:
+                    relaunch = "RelaunchLoader"
+                    cfg = "ConfigureServerPort"
+                    stop = cpu.run("start", (relaunch, cfg))
+                    self.assertEqual(stop, cfg)
+                else:
+                    cpu.run("ConfigureServerPort")
+                    self.assertEqual(cpu.read("warm_restart_mode"), 0)
+                    self.assertEqual(cpu.read("download_arg_ptr", 2), 0x2900)
 
     def test_next_unsafe_combines_with_baud_options_in_either_order(self):
-        for args, preference in ((b"-unsafe -safe", "SAFE"), (b"-fast -unsafe", "FAST")):
+        for args, preference in ((b"-unsafe -safe", "SAFE"), (b"-fast -unsafe", "AUTO")):
             with self.subTest(args=args):
                 cpu = BootProbeCpu(next_uart=True)
                 line = args + b" 7001 /TMP\0"
@@ -332,6 +469,7 @@ class TestBootDestination(unittest.TestCase):
             ("", ((0x89, True),)),
             ("", ((0x89, False), (0xA8, True))),
             ("/A:B", ()),  # invalid destination fails before touching the disk
+            ("-sned", ()),  # leading '-' option token never creates a folder
         )
         for next_uart in (False, True):
             for argument, results in cases:
@@ -386,6 +524,53 @@ class TestBootDestination(unittest.TestCase):
         self.assertEqual(statuses, [])
         self.assertEqual([api for api, _ in calls], [0x9B] * 16)
 
+    def test_only_a_successful_paired_restart_advertises_the_ticket(self):
+        for next_uart in (False, True):
+            for ticket, fail in ((bytes(8), False), (b"0123abcd", True), (b"0123abcd", False)):
+                with self.subTest(next=next_uart, ticket=ticket, fail=fail):
+                    requested = any(ticket)
+                    installed = requested and not fail
+                    args = "!-safe 65535" if next_uart else "!65535"
+                    cpu, _, _ = self.startup(next_uart, args, ())
+                    qargs = cpu.addr("queue_buf") + 0x100
+                    raw_args = args.encode("ascii") + b"\0"
+                    cpu.mem[qargs:qargs + len(raw_args)] = raw_args
+                    cpu.pair(2, qargs)
+                    cpu.write("pair_ticket", int.from_bytes(ticket, "little"), 8)
+                    attempts = []
+
+                    def promote(c):
+                        attempts.append(True)
+                        self.assertNotEqual(c.read("Wifi.crc16_table", 256), 0)
+                        c.f = int(fail)
+
+                    cpu.hook("EsxDOS.promoteLoader", promote)
+                    if next_uart:
+                        cpu.hook("Uart.capDisarm")
+                        cpu.hook("L2.Check", lambda c: setattr(c, "f", 1))
+                        leave = "RelaunchLoader.leave"
+                        self.assertEqual(cpu.run("start", (leave,)), leave)
+                        command = cpu.read("queue_buf", 4) >> 16
+                        line = bytes(cpu.mem[command:command + 40]).split(b"\0", 1)[0]
+                        prefix = b"BRZXN -paired " if installed else b"BRZXN "
+                        self.assertEqual(line, prefix + b"-safe 65535")
+                        # M_EXECCMD reloads the payload, losing all in-memory edits.
+                        cpu = BootProbeCpu(True)
+                        cpu.write("pair_ticket", int.from_bytes(ticket, "little"), 8)
+                        opts = line[len(b"BRZXN "):] + b"\0"
+                        cpu.mem[0x6000:0x6000 + len(opts)] = opts
+                        cpu.pair(2, 0x6000)
+                        cpu.run("ConfigureServerPort")
+                        self.assertEqual(cpu.read("baud_preference"), cpu.addr("BAUD_PREF_SAFE"))
+                        self.assertEqual(bytes(cpu.mem[cpu.addr("Wifi.server_port_text"):][:6]), b"65535\0")
+                    else:
+                        stop = "start.warm_restore"
+                        self.assertEqual(cpu.run("start.warm_restart", (stop,)), stop)
+                    self.assertEqual(len(attempts), int(requested))
+                    reply = bytes(cpu.mem[cpu.addr("Wifi.probe_payload"):cpu.addr("Wifi.probe_payload_end")])
+                    self.assertLessEqual(len(reply), 64)
+                    self.assertEqual(b",pair0123abcd" in reply, installed)
+
     def test_relaunch_bounds_options_and_resets_tilemap(self):
         cpu = BootProbeCpu(True)
         regs = []
@@ -393,16 +578,17 @@ class TestBootDestination(unittest.TestCase):
         for label in ("EsxDOS.promoteLoader", "Uart.capDisarm"):
             cpu.hook(label)
         cpu.hook("L2.Check", lambda c: setattr(c, "f", c.f | 1))
-        args = b"!-fast 65535_EXTRA\0"
+        args = b"!-safe 65535_EXTRA\0"
         cpu.mem[0x6000:0x6000 + len(args)] = args
         cpu.pair(2, 0x6000)
         end = cpu.addr("relaunch_code.end")
         sentinel = bytes(cpu.mem[end:end + 16])
         self.assertEqual(cpu.run("RelaunchLoader", ("RelaunchLoader.leave",)), "RelaunchLoader.leave")
+        self.assertEqual(cpu.sp, cpu.addr("stack_top"))
         self.assertEqual(bytes(cpu.mem[end:end + 16]), sentinel)
         base = cpu.addr("queue_buf")
         cmd = cpu.mem[base + 2] | cpu.mem[base + 3] << 8
-        self.assertEqual(bytes(cpu.mem[cmd:cmd + 19]), b"BRZXN -fast 65535_\0")
+        self.assertEqual(bytes(cpu.mem[cmd:cmd + 19]), b"BRZXN -safe 65535_\0")
         self.assertEqual(regs, [(0x69, 0), (0x15, 0), (0x68, 0), (0x43, 0), (0x6B, 0)])
 
     def test_wait_key_return_waits_for_release_and_is_bounded(self):

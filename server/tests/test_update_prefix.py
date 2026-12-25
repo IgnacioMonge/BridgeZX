@@ -7,7 +7,9 @@ from pathlib import Path
 
 HEADER_BYTES = 9
 PAYLOAD_ADDR = 0x8000
-SIGNATURES = (b"BRX1", b"BRN1")
+PAYLOAD_CORE_ADDR = 0x8080
+RAM_CEILING = {b"BRX2": 0x8000 + 0x57C0, b"BRN2": 0x8000 + 0x56C0}
+SIGNATURES = (b"BRX2", b"BRN2")
 NET_SOURCE = (
     Path(__file__).resolve().parents[1] / "modules" / "net.asm"
 ).read_text(encoding="utf-8")
@@ -26,15 +28,15 @@ def validate_prefix(
                 prefix[0] == 0xC3
                 and prefix[3:7] == signature
                 and int.from_bytes(prefix[7:9], "little") == total_size
-                and PAYLOAD_ADDR + HEADER_BYTES <= entry < PAYLOAD_ADDR + total_size
+                and PAYLOAD_CORE_ADDR <= entry < RAM_CEILING[signature]
             )
     return None
 
 
-def payload(signature: bytes, size: int = 32) -> bytes:
+def payload(signature: bytes, size: int = 64) -> bytes:
     data = bytearray(size)
     data[0] = 0xC3
-    data[1:3] = (PAYLOAD_ADDR + HEADER_BYTES).to_bytes(2, "little")
+    data[1:3] = PAYLOAD_CORE_ADDR.to_bytes(2, "little")
     data[3:7] = signature
     data[7:9] = size.to_bytes(2, "little")
     return bytes(data)
@@ -48,9 +50,9 @@ class TestUpdatePrefix(unittest.TestCase):
         signature = restart.split(".signature:", 1)[1].split(".handle:", 1)[0]
         markers = (
             "IFDEF NEXT_UART",
-            'db "BRN1"',
+            'db "BRN2"',
             "ELSE",
-            'db "BRX1"',
+            'db "BRX2"',
             "ENDIF",
         )
         for marker in markers:
@@ -62,9 +64,9 @@ class TestUpdatePrefix(unittest.TestCase):
         )[0]
         markers = (
             "IFDEF NEXT_UART",
-            "ld de, 'N' | ('1' << 8)",
+            "ld de, 'N' | ('2' << 8)",
             "ELSE",
-            "ld de, 'X' | ('1' << 8)",
+            "ld de, 'X' | ('2' << 8)",
             "ENDIF",
         )
         for marker in markers:
@@ -107,7 +109,7 @@ class TestUpdatePrefix(unittest.TestCase):
     def test_rejects_entry_outside_payload(self):
         for signature in SIGNATURES:
             data = bytearray(payload(signature))
-            for entry in (PAYLOAD_ADDR + HEADER_BYTES - 1, PAYLOAD_ADDR + len(data)):
+            for entry in (PAYLOAD_CORE_ADDR - 1, RAM_CEILING[signature]):
                 with self.subTest(signature=signature, entry=entry):
                     data[1:3] = entry.to_bytes(2, "little")
                     self.assertFalse(

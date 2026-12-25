@@ -5,6 +5,144 @@ All notable BridgeZX changes are documented here. The format follows
 client, Spectrum server, and wire capability versions are explicit and may
 advance independently.
 
+## [1.4.0] - 2026-12-25
+
+**Direct Link** (1.4.0) adds direct Wi-Fi file transfers between two ZX
+Spectrums (`Classic ↔ Next`, `Classic ↔ Classic`, and `Next ↔ Next` with no
+computer running), lifts the single-file and queue limit from 2 MiB to
+`4,294,967,295` bytes (`4 GiB - 1 B`), adds two-SD drive switching (`D`),
+gives Classic a live speed chart in both directions, and brings major Next
+speedups alongside reliability and desktop fixes across the entire cycle
+since `1.3.0`.
+
+> [!IMPORTANT]
+> Moving from `1.3.0` to `1.4.0` changes the Spectrum server file format and
+> requires a one-time manual copy of both Spectrum files (`/BIN/BRZX` +
+> `/BIN/BRZX.BIN` on Classic, or `/DOT/BRZXN` + `/DOT/BRZXN.BIN` on Next)
+> onto the SD card alongside updating the desktop client. Subsequent releases
+> continue paired over-the-air updates through **Check Updates** and
+> `bridgezx update`.
+
+### Added
+
+- **Direct Link (`Spectrum ↔ Spectrum`) P2P transfers:** `.brzx -send` and
+  `.brzxn -send` detect whether the destination is a computer (`[PC]`), a
+  Classic (`[ZX]`), or a Spectrum Next (`[NX]`) without disturbing a listening
+  desktop client, adapt long names or collision-safe 8.3 aliases across the
+  entire queue, transfer files in one pass with trailing CRC-16 checks,
+  support empty (`0`-byte) files between `1.4.0+` Spectrums, and stop
+  immediately when BREAK is pressed. Direct sends targeting a `1.3.0`
+  Spectrum receiver fail cleanly with `Update receiver to 1.4.0+`.
+- **Sender origin badge (`[PC]`, `[ZX]`, `[NX]`):** Both Spectrum servers show
+  who is sending right before the IP address in the top status bar.
+- **Up to 4 GiB minus 1 byte:** Single files and queues of up to 999 files can
+  now reach `4,294,967,295` bytes in either direction when both peers are
+  updated, lifting the 2 MiB ceiling. When targeting an updated Classic,
+  compressible files between 2 MiB and 2 GiB sent from the PC are compressed
+  in transit while leaving the SD card copy unchanged.
+- **Two SD card switching (`D` key):** With two SD cards (such as a Next KS3, a
+  KS1/KS2 with a second card, or a dual-slot divMMC), pressing `D` while waiting
+  switches the receiving drive (`C:>`/`D:>` on Next, `hd0`/`hd1` on Classic).
+  The destination, free space, and usage bar follow the active drive, and
+  leaving BridgeZX restores the original drive.
+- **Live speed chart in both directions on Classic:** Classic replaces its
+  old overall progress bar with a real-time dotted UART speed graph during
+  both receive and `-send` operations (over 10 visible queue lines per page),
+  tracking the full queue and true UART transfer speed.
+- **Direct SD sector reception on Next:** Receiving files of 4 KiB or larger
+  writes contiguous clusters directly to the SD card with 16 KiB banked
+  receive buffers where supported, reaching **122 KiB/s** (`2.0 MiB` in
+  `16.8 s`) on a physical KS2 with ESP-AT `1.2.0.0` (up from `84 KiB/s` with
+  2 KiB blocks and `47 KiB/s` with 1 KiB blocks).
+
+### Changed
+
+- **Desktop client, Classic server, and Next server all report version `1.4.0`**
+  (**Direct Link**).
+- **Fast Next startup & UI parity:** Next starts much faster by running server
+  loading, CRC verification, and decompression at 28 MHz (restoring caller CPU
+  speed on exit), adopts the dual-brightness `bridgezx` wordmark and `N` index
+  column header matching Classic, renders mid-scale chart dots clearly inside
+  filled columns, and plays the completion sound once at the end of a queue
+  (errors still sound immediately).
+- **2 Mbaud sending on older Next ESP firmware:** KS2 and KS3 boards whose ESP
+  firmware has no passive receive (such as ESP-AT `1.2.0.0`) now send at
+  2 Mbaud with hardware RTS/CTS flow control, transferring 4 MiB intact at
+  **93 KiB/s** on a physical KS2; earlier Next boards without hardware flow
+  control fall back cleanly to `230400` baud.
+- **Faster Classic transfers in both directions:** Faster UART reading and
+  transmission, aligned SD writes, faster CRC checks, SD read-ahead while
+  sending, and lighter queue redraws shorten real transfer times in both
+  directions (~`10.0 KiB/s` steady UART rate at 115200 baud when receiving on
+  a divTIESUS; `128 KiB` test send down from `18.27 s` to `16.60 s`).
+- **UART-based speed matching & chart scaling:** On `1.4.0+` Classic, desktop
+  `VEL`/`AVG` match the Spectrum's UART-active counter (reporting between
+  compressed blocks or at file completion, while decompression and SD writes
+  still count in `TIME` and `ETA`). Next charts rescale dynamically up to
+  `199 KB/s` in `10 KB/s` steps with retroactive redraw and darker active-row
+  highlighting; uncompressed desktop receives omit initial socket-buffer bursts
+  (`-- KB/s` for the first ~30 KiB).
+- **Safer exit confirmation & error reporting:** Pressing BREAK while idle asks
+  for confirmation before exiting; failed files across all batches of a large
+  queue remain listed in the final summary (up to 10 on Classic, 8 on Next);
+  cancelled transfers clear stale ETA and hold the last file progress and
+  chart while reconnecting; multi-gigabyte queue totals format in `GB`; and
+  legacy ESP Next boards show `OLD ESP FIRMWARE` in the desktop client.
+- **Desktop staging for large files:** Outgoing computer files over 2 MiB are
+  staged temporarily on disk (ensure free temporary storage equal to their
+  combined size).
+- **For maintainers:** Server binaries use a compressed indexed multi-section
+  container and updated Next driver interface documented in
+  [the protocol guide](docs/protocol-brxq-v3-global.md); `make -C server test`
+  builds and runs the Z80/source suite in parallel via `server/run_tests.py`.
+
+### Removed
+
+- `.brzxn -fast` option on Next (automatic mode already uses 2 Mbaud when
+  supported and falls back otherwise; `-fast` remains accepted as a no-op,
+  while `-safe` stays for forced safe receive speed).
+
+### Fixed
+
+- **Mac client startup crash ([issue 4](https://github.com/IgnacioMonge/BridgeZX/issues/4)):**
+  Desktop packages now bundle Qt 6.11.3, resolving crashes at launch on recent
+  macOS versions (1.2.0 and 1.3.0 installs on affected Macs must be replaced
+  manually).
+- **Next sends containing long runs of `FF` bytes:** Files such as flash or
+  ROM images no longer stall mid-transfer when sent from Next; Next scrambles
+  payload bytes transparently for `1.4.0+` desktop clients (sending a 4 MiB
+  image intact at **93 KiB/s** on physical hardware) and paces `FF`-heavy
+  blocks cleanly in bursts (`36 KiB/s` on KS3) for older clients.
+- **Next 2 Mbaud receive reliability:** Fixed mid-queue aborts and stalls at
+  ~10 KiB/s by draining UART FIFO bursts cleanly, serializing active credits
+  after SD writes, restoring the high baud rate after any ESP reset back to
+  115200, and tightening desktop wait timeouts to 15 s so aborts surface
+  promptly.
+- **KS3 2 Mbaud handshake timeouts & SD reliability:** Accepted trailing
+  doubled-byte glitches on short KS3 ESP replies at 2 Mbaud; waited cleanly for
+  SD readiness during direct writes; fixed Next Wi-Fi updates, saved PC host
+  saves, and browser menu installation failing when started outside `C:`;
+  guarded +3DOS queries with interrupts disabled; and kept the `SAFE MODE`
+  banner intact across incoming probes.
+- **Chart, capacity bar & progress glitches:** Fixed Next charts starting flat
+  at `0 KB/s`, drawing 1-pixel slits on tiny files, retaining rejected update
+  charts, or flickering percentages; updated the disk bar to track the card
+  selected for receiving; restored the destination header after failed
+  updates; excluded failed Classic updates from subsequent speed averages; and
+  kept large Next file progress near 100% until completion.
+- **Classic BREAK, listener recovery & CLI validation:** Prevented buffered
+  data during Classic BREAK from sending `AT` instead of cancellation to the
+  PC; waited up to 25 frames before showing `Waiting for PC` (`AVG -- KB/s` if
+  delivery remained unconfirmed); rejected unknown CLI `-option` flags (such as
+  `.brzxn -sned`) instead of creating bogus directories; cleared failed `.BIN`
+  entries on return to idle; and guarded `!`-prefixed directory names from
+  triggering internal server relaunches.
+- **Update & container verification hardening:** Retried the post-update check
+  while the Spectrum reopens its socket; validated loader signatures, backup
+  presence, stack bounds (`CLEAR` safety), cross-section reply matching in
+  `-send`, full-operation 8.3 collision uniqueness across batches, trailing
+  empty files in P2P queues, and single-batch byte budgets.
+
 ## [1.3.0] - 2026-12-09
 
 **Round Trip** (1.3.0) lets a Classic ZX Spectrum and a Spectrum Next send
@@ -788,6 +926,7 @@ explain the accepted result.
 - Initial public BridgeZX release with an esxDOS server, Windows client,
   CRC-16 verification, direct SD writes and visual transfer feedback.
 
+[1.4.0]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/IgnacioMonge/BridgeZX/compare/v1.1.1...v1.1.2

@@ -1,3 +1,4 @@
+    IFDEF BUILD_SEC_CORE
 ; ============================================
 ; BOOT — Entry point and visual banner
 ; Ported from NetManZX
@@ -26,12 +27,7 @@ DISK_GLYPH_EMPTY = 132
 DISK_FIELD_ADDR = #4240 + DISK_FIELD_CELL
 
 BAUD_PREF_AUTO = 0
-BAUD_PREF_FAST = 1
-BAUD_PREF_SAFE = 2
-
-    IFNDEF NEXT_UART
-    include "banner_logo.inc"
-    ENDIF
+BAUD_PREF_SAFE = 1
 
 start:
     IFNDEF NEXT_UART
@@ -46,8 +42,7 @@ start:
     ld a, h
     or l
     jr z, .cold
-    ld a, (hl)
-    cp '!'
+    call isWarmReloadArgs
     jp z, RelaunchLoader         ; a reloaded image restarts through its own loader
 .cold:
     ENDIF
@@ -61,12 +56,15 @@ start:
     ld a, h
     or l
     jp nz, missingBannerLoader
+    ; Install IM2 before L2.Load/L2E_INIT remap MMU2 (#4000-#5FFF) away from Bank 5.
+    call Wifi.setup_im2
     call NEXT_BANNER_SHOW_ADDR
     call L2.Load                 ; before .close_handles drops the dot's file
     jp c, missingBannerLoader
     call L2.Far : db L2E_INIT
-    ENDIF
+    ELSE
     call Wifi.setup_im2
+    ENDIF
     setLineColor 0, Display.ATTR_BANNER_TOP
     setLineColor 1, Display.ATTR_BANNER_TOP
     IFNDEF NEXT_UART
@@ -87,8 +85,7 @@ start:
     call EsxDOS.configureDownloadDir
     jr nc, .dir_ready
     ld hl, msg_dir_error
-    ld c, UI.ATTR_STATUS_FAIL
-    call Display.showStatus
+    call Display.showStatusFail
     IFDEF NEXT_UART
     jp waitKeyReturnToLoader     ; UART has not been initialized
     ELSE
@@ -127,21 +124,25 @@ start:
     jr nz, .warm_restart
     ENDIF
     call showInitMsg
-    db "Initializing UART...", 0
+    db "UART...", 0
     call Uart.init
     call Wifi.CrcInitTable
 
     call showInitMsg
-    db "Initializing Wi-Fi...", 0
+    db "Wi-Fi...", 0
+    IFNDEF NEXT_UART
+.warm_fallback:
+    ENDIF
     call Wifi.init
     IFNDEF NEXT_UART
     jr .ready
 
 .warm_restart:
-    call EsxDOS.promoteLoader    ; the loader is not resident: the next .brzx loads it
-    call showInitMsg
-    db "Applying update...", 0
     call Wifi.CrcInitTable
+    call TryPromoteLoader
+    call nc, ConfirmLoader       ; Classic uses the new loader on the next .brzx
+    call showInitMsg
+    db "Updating...", 0
 .warm_restore:
     call Wifi.Wifi_RestoreListen
     jr nc, .warm_ready
@@ -154,9 +155,6 @@ start:
     halt
     djnz .warm_retry_wait
     jr .warm_restore
-.warm_fallback:
-    call Wifi.init
-    jr .ready
 .warm_ready:
     call Wifi.showListeningInfo
     ENDIF
@@ -164,8 +162,8 @@ start:
 .ready:
     IFDEF NEXT_UART
     ld a, (baud_preference)
-    cp BAUD_PREF_SAFE
-    jr z, .selectSafeBaud
+    or a
+    jr nz, .selectSafeBaud
     call Wifi.Enable2000000
     jr nc, .fastBaudResult
     call Wifi.init
@@ -173,9 +171,6 @@ start:
 .fastBaudResult:
     or a
     jr nz, .recv
-    ld a, (baud_preference)
-    cp BAUD_PREF_FAST
-    jr z, .fastBaudUnavailable
 .selectSafeBaud:
     call Wifi.Enable230400
     jr nc, .safeBaudReady
@@ -183,18 +178,39 @@ start:
 .safeBaudReady:
     ld a, 1
     ld (safe_mode_notice_pending), a
-    jr .recv
-.fastBaudUnavailable:
-    ld hl, msg_fast_unavailable
-    ld c, UI.ATTR_STATUS_FAIL
-    call Display.showStatus
-    call UI.WaitKey
-    jp Wifi.ExitToNextZXOS
     ENDIF
 .recv:
     ei
     jp Wifi.recv
 
+; A bare BRZX restart must leave any previously staged .LDR alone.
+; Carry clear means this update requested and installed its matching loader.
+TryPromoteLoader:
+    ld a, (pair_ticket)
+    or a
+    scf
+    ret z
+    IFDEF NEXT_UART
+    call Wifi.CrcInitTable
+    ENDIF
+    jp EsxDOS.promoteLoader
+
+ConfirmLoader:
+    ld hl, pair_ticket
+    ld de, Wifi.probe_receipt
+    ld bc, PAIR_TICKET_LEN
+    ldir
+    ret
+
+    ENDIF                       ; BUILD_SEC_CORE (split before ConfigureServerPort on Classic)
+    IFDEF NEXT_UART
+        DEFINE BOOT_CFG_HERE
+    ELSE
+        IFDEF BUILD_SEC_INIT
+            DEFINE BOOT_CFG_HERE
+        ENDIF
+    ENDIF
+    IFDEF BOOT_CFG_HERE
 ; HL = esxDOS/NextZXOS dot-command arguments, or 0.
 ; Receive options precede the optional TCP port and download directory.
 ; Invalid port values keep the compiled default (6144).
@@ -213,12 +229,13 @@ ConfigureServerPort:
     ld a, h
     or l
     ret z
-    ld a, (hl)
-    cp '!'                        ; internal marker from payload self-reload
+    IFNDEF NEXT_UART
+    call isWarmReloadArgs         ; internal marker from payload self-reload in queue_buf
     jr nz, .skipSpaces
     ld a, 3                       ; warm restore attempts before asking for a key
     ld (warm_restart_mode), a
     inc hl
+    ENDIF
 .skipSpaces:
     ld a, (hl)
     cp ' '
@@ -238,10 +255,21 @@ ConfigureServerPort:
     jp z, .sendOption
     ld de, .optFast
     call .matchOption
-    jp z, .fastOption
+    jr z, .skipSpaces            ; up to 1.3.0 it forced what AUTO does; now ignored
     ld de, .optSafe
     call .matchOption
     jp z, .safeOption
+    ld de, .optPair
+    call .matchOption
+    jr nz, .checkUnsafe
+    ld a, (pair_ticket)
+    or a
+    jr z, .skipSpaces
+    push hl
+    call ConfirmLoader
+    pop hl
+    jr .skipSpaces
+.checkUnsafe:
     ENDIF
     ld de, .optUnsafe
     call .matchOption
@@ -356,12 +384,8 @@ ConfigureServerPort:
 .sendOption:
     ld (send_arg_ptr), hl
     ret
-.fastOption:
-    ld a, BAUD_PREF_FAST
-    jr .storeSpeedOption
 .safeOption:
     ld a, BAUD_PREF_SAFE
-.storeSpeedOption:
     ld (baud_preference), a
     jp .skipSpaces
     ENDIF
@@ -403,24 +427,28 @@ ConfigureServerPort:
 .optFast: db "FAST", 0
 .optSafe: db "SAFE", 0
 .optSend: db "SEND", 0
+.optPair: db "PAIRED", 0
     ENDIF
+    ENDIF                       ; BOOT_CFG_HERE
+    IFDEF BOOT_CFG_HERE
+        UNDEFINE BOOT_CFG_HERE
+    ENDIF
+    IFDEF BUILD_SEC_CORE
 
 port_arg_start:
     dw 0
 download_arg_ptr:
     dw 0
 allow_system_dirs: db 0
+    IFNDEF NEXT_UART
 warm_restart_mode: db 0
-    IFDEF NEXT_UART
+    ELSE
 baud_preference: db BAUD_PREF_AUTO
 send_arg_ptr: dw 0
 safe_mode_notice_pending: db 0
     ENDIF
 BOOT_ARG_STATE_BYTES = $ - download_arg_ptr   ; all zero before parsing
     ASSERT BAUD_PREF_AUTO == 0
-    IFDEF NEXT_UART
-msg_fast_unavailable: db "FAST unavailable", 0
-    ENDIF
 msg_dir_error:
     IFDEF NEXT_UART
     db "DIR ERR - press key", 0
@@ -483,49 +511,21 @@ drawBadge:
     pop bc
     djnz .scanLoop
     ret
-
-; Unpack the wordmark into the idle receive buffer with the wire decoder,
-; copy its 16 scanlines to rows 0-1 and give "zx" its cyan cells.
-drawLogo:
-    ld hl, logo_lz_end
-    ld (Wifi.compressed_end), hl
-    ld hl, logo_lz
-    ld de, buffer
-    call Wifi.DecompressBlock
-    ld hl, buffer
-    ld de, #4000
-    ld a, LOGO_ROWS
-.row:
-    push af
-    push de
-    ld bc, LOGO_BYTES
-    ldir
-    pop de
-    ex de, hl
-    call UI.font64NextScan
-    ex de, hl
-    pop af
-    dec a
-    jr nz, .row
-    ld hl, #5800 + LOGO_CYAN_CELL
-    call .cyan
-    ld l, #20 + LOGO_CYAN_CELL
-    call .cyan
-    ld l, 0                     ; HL = #5800
-    ld b, LOGO_BYTES
-.shade:
-    res 6, (hl)                 ; upper logo cells only; metadata stays bright
-    inc l
-    djnz .shade
-    ret
-.cyan:
-    ld b, LOGO_CYAN_CELLS
-.cell:
-    ld (hl), 01000101b      ; P=black I=cyan BRIGHT
-    inc l
-    djnz .cell
-    ret
     ENDIF
+
+; Z=1 iff HL points inside queue_buf (#E300..#F2FF) and (HL) == '!'.
+; User dot arguments live in command_line_buffer (< #4000), so "!GAMES" stays a path.
+isWarmReloadArgs:
+    ld a, h
+    sub high queue_buf
+    cp high QUEUE_BUF_SIZE
+    jr nc, .no
+    ld a, (hl)
+    cp '!'
+    ret
+.no:
+    or 1
+    ret
 
     IFNDEF NEXT_UART
 ; HL = arguments, preserved. start has stored the dot entry SP and IX. Keep
@@ -534,8 +534,7 @@ drawLogo:
 ; predecessor parked. caller_sp = 0 means idle BREAK cannot return.
 SaveCaller:
     push hl
-    ld a, (hl)
-    cp '!'
+    call isWarmReloadArgs
     jr nz, .cold
     ld hl, CALLER_PARK
     ld a, (hl)
@@ -629,13 +628,12 @@ return_error: db 0
     ENDIF
 
     IFDEF NEXT_UART
-; One-shot SAFE MODE notice: the first transfer clears it with the lower panel.
+; SAFE MODE notice. Every return to the waiting screen clears it and draws it
+; again, until the first transfer covers it with the lower panel.
 drawSafeModeIfPending:
     ld a, (safe_mode_notice_pending)
     or a
     ret z
-    xor a
-    ld (safe_mode_notice_pending), a
 
     ld a, 1
     ld (UI.font64_reduced), a
@@ -645,9 +643,8 @@ drawSafeModeIfPending:
     ld e, SAFE_MODE_COL64
     ld hl, msg_safe_mode
     call UI.drawStr64At
-    xor a
-    ld (UI.font64_reduced), a
-    ld (UI.font64_y_offset), a
+    ld hl, 0
+    ld (UI.font64_y_offset), hl ; clears font64_y_offset and font64_reduced
     ret
 msg_safe_mode: db "SAFE MODE", 0
     ENDIF
@@ -712,7 +709,7 @@ drawBannerPlatform:
         jr nz, .version
 .supported:
         call .version               ; finish the version before moving the text cursor
-        jp showSupportedLfnNotice
+        jr showSupportedLfnNotice
 .version:
         call maybePutEsxVersion
     ENDIF
@@ -724,7 +721,7 @@ drawBannerPlatform:
 showSupportedLfnNotice:
     ld a, 6                     ; first ink at y=167, above the rule at y=173
     ld (UI.font64_y_offset), a
-    ld a, UI.QUEUE_PROGRESS_ROW
+    ld a, UI.QUEUE_PROGRESS_ROW + 1
     ld e, LFN_NOTICE_COL64
     ld hl, msg_lfn_supported
     call UI.drawStr64At
@@ -742,20 +739,17 @@ drawDiskUsage:
     ld hl, EsxDOS.disk_total
     ld b, 4
     call Wifi.OrBytes
-    jr nz, .known
-    ld a, (EsxDOS.disk_virtual)
-    or a
+    ld hl, EsxDOS.disk_virtual
+    or (hl)
     jr z, .done
-    ld hl, msg_disk_virtual
-    ld a, 2
-    ld e, DISK_FIELD_COL64
-    call UI.drawStr64At
-    jr .done
-.known:
     ld hl, msg_disk_prefix
     ld a, 2
     ld e, DISK_FIELD_COL64
     call UI.drawStr64At
+    ld a, (EsxDOS.disk_virtual)
+    or a
+    ld hl, msg_disk_virtual
+    jr nz, .virtual
     call putDiskTotal
     ld a, DISK_BAR_COL64
     ld (UI.font64_col), a
@@ -768,6 +762,9 @@ drawDiskUsage:
     jr c, .done
     ld (disk_bar_quarters), a
     call drawDiskUsageBar
+    jr .done
+.virtual:
+    call UI.putStr64
 .done:
     xor a
     ld (UI.font64_y_offset), a
@@ -951,7 +948,7 @@ putDiskTotal:
     ld a, l
     cp 10
     jr nc, .number
-    ld a, DISK_FIELD_COL64 + 4  ; skip the transparent pad without clobbering HL
+    ld a, DISK_FIELD_COL64 + msg_disk_prefix.end - msg_disk_prefix + 1 ; skip the transparent pad without clobbering HL
     ld (UI.font64_col), a
 .number:
     call putU16
@@ -1038,10 +1035,23 @@ msg_platform_classic:
     ELSE
     db " (esxDOS", 0
     ENDIF
-msg_disk_prefix: db "SD:", 0
-msg_disk_virtual: db "SD:virtual", 0
+; The active drive: "C:>32GB", or "hd0 32G" where its name takes a cell more.
+msg_disk_prefix:
+    IFDEF NEXT_UART
+.drive: db "C:>"
+    ELSE
+    db "hd"
+.drive: db "0 "
+    ENDIF
+.end: db 0
+msg_disk_virtual: db "virtual", 0
+    IFDEF NEXT_UART
 msg_unit_gb: db "GB", 0
 msg_unit_tb: db "TB", 0
+    ELSE
+msg_unit_gb: db "G", 0
+msg_unit_tb: db "T", 0
+    ENDIF
 
 ; Show init message in the fixed top status band.
 ; String follows the CALL inline (null-terminated)
@@ -1064,7 +1074,19 @@ showInitMsg:
 M_EXECCMD = #8F
 RelaunchLoader:
     inc hl
+    push hl                      ; reload options live in queue_buf, outside RX
+    call TryPromoteLoader
+    pop hl
     ld de, relaunch_code.options
+    jr c, .args
+    ; The new dot command reloads the payload from disk, including the ticket.
+    ; Only a successful rename carries the receipt across M_EXECCMD.
+    push hl
+    ld hl, .paired
+    ld bc, .paired_end - .paired
+    ldir
+    pop hl
+.args:
     ld b, 12
 .copy:
     ld a, (hl)
@@ -1077,7 +1099,6 @@ RelaunchLoader:
     xor a
     ld (de), a
 .copy_done:
-    call EsxDOS.promoteLoader
     ld a, (L2.PAGE_PARK)         ; return the previous image's driver page
     ld (L2.page), a
     call L2.Check
@@ -1094,16 +1115,20 @@ RelaunchLoader:
     ld de, queue_buf
     ld bc, relaunch_code.end - relaunch_code
     ldir
-    ld sp, queue_buf
+    ld sp, stack_top
     ld hl, queue_buf
+    ld iy, #5C3A
+    ei
 .leave:
     rst #20                      ; NextZXOS: unpage dot memory, then jump to HL
+.paired: db "-paired "
+.paired_end:
 relaunch_code:                   ; runs at queue_buf
     ld ix, queue_buf + .command - relaunch_code
     rst #8 : db M_EXECCMD        ; returns only if BRZXN did not start or failed
     nextreg #02, #01             ; soft reset: the NextZXOS menu, never a dead screen
 .command: db "BRZXN "
-.options: ds 13                  ; "-fast " or "-safe ", port digits, NUL
+.options: ds 13 + RelaunchLoader.paired_end - RelaunchLoader.paired
 .end:
 
 missingBannerLoader:
@@ -1112,11 +1137,8 @@ missingBannerLoader:
 waitKeyReturnToLoader:
     ld de, 4000                  ; bounded release wait without relying on HALT/EI
 .release:
-    ld bc, #00FE
-    in a, (c)
-    cpl
-    and #1F
-    jr z, .wait
+    call UI.AnyKeyDown
+    jr nc, .wait
     ld b, 0
 .delay:
     djnz .delay
@@ -1125,14 +1147,241 @@ waitKeyReturnToLoader:
     or e
     jr nz, .release
 .wait:
-    ld bc, #00FE
-    in a, (c)
-    cpl
-    and #1F
-    jr z, .wait
+    call UI.AnyKeyDown
+    jr nc, .wait
+    IFDEF NEXT_DUAL_RECV
+    call Wifi.RxBankFree
+    ENDIF
     call L2.Free
     jp NEXTZXOS_RETURN_ADDR
 msg_banner_loader_required:
     db "Reinstall /DOT/BRZXN and BRZXN.BIN.", 13
     db "Press a key to return to NextZXOS.", 0
     ENDIF
+
+    IFNDEF NEXT_UART
+; Load an on-demand BRX2 overlay section (A = sec_id) from live /BIN/BRZX.BIN
+; (or relative BRZX.BIN) into its table-declared RAM address (#C000..#D7BF).
+; Verifies the 17-byte container fingerprint (#8000..#8010) and section CRC16
+; before any ZX0 decompression so corrupt or mismatched binaries never run.
+; Out: CF=0 ok, CF=1 fail.
+LoadOverlay:
+    ld c, a
+    ld a, (sec_count)
+    or a
+    jr z, .fail
+    cp MAX_SECTIONS + 1
+    jr nc, .fail
+    ld b, a
+    ld hl, sec_table
+.find:
+    ld a, (hl)
+    cp c
+    jr z, .found
+    ld de, SEC_ENTRY_SIZE
+    add hl, de
+    djnz .find
+.fail:
+    scf
+    ret
+.found:
+    ; Entry layout at HL: +0 id, +1 flags, +2 file_off, +4 disk, +6 addr, +8 raw, +10 crc
+    inc hl
+    ld a, (hl)
+    ld (.sec_flags), a
+    inc hl
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    ld (.file_off), de
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    ld (.disk_size), de
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    ld (.load_addr), de
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    ld (.raw_size), de
+    ld e, (hl) : inc hl : ld d, (hl)
+    ld (.sec_crc), de
+    ; Validate disk_size vs raw_size
+    ld hl, (.disk_size)
+    ld de, (.raw_size)
+    ld a, (.sec_flags)
+    and SEC_FLAG_ZX0
+    jr nz, .chk_zx0
+    or a
+    sbc hl, de
+    jr nz, .fail
+    jr .chk_ram
+.chk_zx0:
+    ld a, h
+    or l
+    jr z, .fail
+    or a
+    sbc hl, de
+    jr nc, .fail
+.chk_ram:
+    ; Require load_addr >= buffer (#C000) and end_bound <= #D7C0
+    ld hl, (.load_addr)
+    ld de, buffer
+    or a
+    sbc hl, de
+    jr c, .fail
+    ld hl, (.load_addr)
+    ld de, (.raw_size)
+    add hl, de
+    jr c, .fail
+    ld a, (.sec_flags)
+    and SEC_FLAG_ZX0
+    jr z, .chk_ceil
+    ld de, ZX0_INPLACE_DELTA
+    add hl, de
+    jr c, .fail
+.chk_ceil:
+    ex de, hl
+    ld hl, PAYLOAD_ADDR + PAYLOAD_RAM_MAX_CLASSIC
+    or a
+    sbc hl, de
+    jp c, .fail
+    ex de, hl
+    ld de, (.disk_size)
+    or a
+    sbc hl, de
+    ld (.stage_addr), hl
+    ; Require file_off + disk_size <= total_file_size
+    ld hl, (.file_off)
+    ld de, (.disk_size)
+    add hl, de
+    jp c, .fail
+    ex de, hl
+    ld hl, (PAYLOAD_ADDR + PAYLOAD_LEN_OFF)
+    or a
+    sbc hl, de
+    jp c, .fail
+    ; Open live /BIN/BRZX.BIN (fallback relative BRZX.BIN on current drive)
+    ld hl, EsxDOS.path_update_final
+    call .open_ro
+    jr nc, .opened
+    ld hl, EsxDOS.live_payload_name
+    call .open_ro
+    ret c
+.opened:
+    ld (.handle), a
+    ; Read first 17 bytes into idle RX buffer (#C000) and verify fingerprint against #8000..#8010
+    ld hl, buffer
+    ld (.read_ptr), hl
+    ld bc, PAIR_TICKET_OFF
+    call .read_exact
+    jp c, .close_fail
+    ld hl, buffer
+    ld de, PAYLOAD_ADDR
+    ld b, PAIR_TICKET_OFF
+.cmp_fp:
+    ld a, (de)
+    cp (hl)
+    jp nz, .close_fail
+    inc hl
+    inc de
+    djnz .cmp_fp
+    ; Seek to section file_off and read disk_size bytes into stage_addr
+    ld bc, (.disk_size)
+    ld a, b
+    or c
+    jr z, .read_ok
+    ld a, (.handle)
+    ld bc, 0
+    ld de, (.file_off)
+    ld l, b
+    ld ix, 0
+    ld iy, #5C3A
+    rst #8 : db #9F             ; ESX_FSEEK
+    jr c, .close_fail
+    ld hl, (.stage_addr)
+    ld (.read_ptr), hl
+    ld bc, (.disk_size)
+    call .read_exact
+    jr c, .close_fail
+.read_ok:
+    call .close
+    ; Verify section CRC16 before any ZX0 decompression
+    call Wifi.CrcInitTable
+    ld hl, #FFFF
+    ld (Wifi.crc_cur), hl
+    ld hl, (.stage_addr)
+    ld bc, (.disk_size)
+    call Wifi.CrcUpdateBuf
+    ld hl, (Wifi.crc_cur)
+    ld de, (.sec_crc)
+    or a
+    sbc hl, de
+    jp nz, .fail
+    ld a, (.sec_flags)
+    and SEC_FLAG_ZX0
+    jr z, .ok
+    ld hl, (.stage_addr)
+    ld de, (.load_addr)
+    call .dzx0_v2
+    ld hl, (.load_addr)
+    ld bc, (.raw_size)
+    add hl, bc
+    or a
+    sbc hl, de
+    jp nz, .fail
+.ok:
+    or a
+    ret
+.close_fail:
+    call .close
+    scf
+    ret
+.open_ro:
+    push hl : pop ix
+    ld b, #01                   ; FA_READ
+    ld a, '*'
+    ld iy, #5C3A
+    rst #8 : db #9A             ; ESX_FOPEN
+    ret
+.close:
+    ld a, (.handle)
+    ld iy, #5C3A
+    rst #8 : db #9B             ; ESX_FCLOSE
+    ret
+.read_exact:
+    ld a, b
+    or c
+    ret z
+    push bc
+    ld hl, (.read_ptr)
+    push hl : pop ix
+    ld a, (.handle)
+    ld iy, #5C3A
+    rst #8 : db #9D             ; ESX_FREAD
+    jr c, .re_err
+    ld d, b
+    ld e, c
+    ld a, d
+    or e
+    jr z, .re_err
+    pop hl
+    sbc hl, de
+    ret c
+    push hl
+    ld hl, (.read_ptr)
+    add hl, de
+    ld (.read_ptr), hl
+    pop bc
+    jr .read_exact
+.re_err:
+    pop bc
+    scf
+    ret
+.dzx0_v2:
+    include "dzx0_v2.inc"
+.handle: db 0
+.sec_flags: db 0
+.file_off: dw 0
+.disk_size: dw 0
+.load_addr: dw 0
+.raw_size: dw 0
+.sec_crc: dw 0
+.stage_addr: dw 0
+.read_ptr: dw 0
+    ENDIF
+    ENDIF                       ; BUILD_SEC_CORE

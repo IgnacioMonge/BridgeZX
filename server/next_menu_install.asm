@@ -654,12 +654,8 @@ close:
     ld a, (handle)
     ESX #9B
     ret
-rename:
-    push hl
-    pop ix
-    ld a, '$'
-    ESX #B0
-    ret
+    include "next_rename.inc"
+rename = rename_on_c
 unlink:
     push hl
     pop ix

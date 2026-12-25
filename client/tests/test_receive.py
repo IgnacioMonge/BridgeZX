@@ -159,16 +159,6 @@ class ReceiveLoopbackTests(unittest.TestCase):
         bad_header = struct.pack(
             "<4sIH2sBBB", b"NOPE", 0, 0xFFFF, b"FN", 1, 1, 1
         ) + b"X"
-        oversize = struct.pack(
-            "<4sIH2sBBB",
-            b"LAIN",
-            C.MAX_SINGLE_FILE_BYTES + 1,
-            0,
-            b"FN",
-            1,
-            1,
-            1,
-        ) + b"X"
         cases = {
             "bad-crc": file_frame("BAD.BIN", b"payload", crc=0),
             "bad-header": bad_header,
@@ -177,7 +167,6 @@ class ReceiveLoopbackTests(unittest.TestCase):
             "windows-alias": file_frame("con.txt", b""),
             "windows-alias-space": file_frame("COM1 .tap", b""),
             "windows-suffix": file_frame("BAD. ", b""),
-            "oversize": oversize,
         }
         for label, frame in cases.items():
             with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
@@ -341,14 +330,15 @@ class ReceiveLoopbackTests(unittest.TestCase):
             self.assertTrue(result.outcome_unknown)
             self.assertEqual((output / "SAVED.BIN").read_bytes(), b"safe")
 
-    def test_exact_size_limit_is_accepted(self):
-        with tempfile.TemporaryDirectory() as td:
-            output = Path(td)
-            payload = b"Z" * C.MAX_SINGLE_FILE_BYTES
-            result, reply = self.exchange(output, file_frame("MAX.BIN", payload))
-            self.assertTrue(result.ok)
-            self.assertEqual(reply, b"OK\r\n")
-            self.assertEqual((output / "MAX.BIN").stat().st_size, len(payload))
+    def test_file_above_old_two_mib_limit_is_accepted(self):
+        payload = b"Z" * (2 * 1048576 + 17)
+        for frame in (file_frame, one_pass_frame):
+            with self.subTest(frame=frame.__name__), tempfile.TemporaryDirectory() as td:
+                output = Path(td)
+                result, reply = self.exchange(output, frame("MAX.BIN", payload))
+                self.assertTrue(result.ok)
+                self.assertEqual(reply, b"OK\r\n")
+                self.assertEqual((output / "MAX.BIN").stat().st_size, len(payload))
 
     def test_ack_failure_keeps_published_file_and_reports_uncertainty(self):
         with tempfile.TemporaryDirectory() as td:
@@ -518,6 +508,50 @@ class ReceiveLoopbackTests(unittest.TestCase):
             self.assertEqual(ready, [address])
             self.assertTrue(results[0].ok)
             self.assertEqual((output / "ONCE").read_bytes(), b"one")
+
+    def test_listener_once_answers_p2p_ping_and_keeps_waiting_for_real_transfer(self):
+        from bridgezx import versions as V
+
+        with tempfile.TemporaryDirectory() as td:
+            output = Path(td)
+            listener = socket.socket()
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(2)
+            address = listener.getsockname()
+            seen_results: list[ReceiveResult] = []
+            final: list[ReceiveResult | None] = []
+
+            with patch("bridgezx.transfer._listen", return_value=listener):
+                thread = threading.Thread(
+                    target=lambda: final.append(
+                        listen_for_files(
+                            output, bind="127.0.0.1", port=0, once=True,
+                            on_result=seen_results.append,
+                        )
+                    )
+                )
+                thread.start()
+                # Connection 1: non-destructive P2P PING (index=0, total=1, size=0, "PING")
+                ping = lain_data_header(0, 0xFFFF, index=0, total=1, name="PING")
+                with socket.create_connection(address, timeout=2) as probe_sock:
+                    probe_sock.sendall(ping)
+                    reply = probe_sock.recv(128)
+                self.assertEqual(
+                    reply,
+                    f"OK\r\nBRIDGEZX/2 pc {V.CLIENT_VERSION} q3,lfn,u32\r\n".encode("ascii"),
+                )
+                self.assertEqual(list(output.iterdir()), [])
+                self.assertEqual(seen_results, [])
+                # Connection 2: actual file transfer still handled under once=True!
+                with socket.create_connection(address, timeout=2) as client:
+                    client.sendall(file_frame("REAL.BIN", b"payload"))
+                    self.assertEqual(client.recv(16), b"OK\r\n")
+                thread.join(2)
+
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(seen_results), 1)
+            self.assertTrue(final[0].ok)
+            self.assertEqual((output / "REAL.BIN").read_bytes(), b"payload")
 
     def test_cancel_race_after_accept_never_waits_on_the_new_connection(self):
         class CancelOnConnection(list):

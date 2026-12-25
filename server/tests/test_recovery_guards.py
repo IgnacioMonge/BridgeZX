@@ -74,7 +74,9 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("ld a, (nextzxos_bordcr)\n    ld (23624), a", loader)
         self.assertIn("ld a, 2\n    ld (23659), a", loader)
         cancel = section("modules/net.asm", "CheckUserCancel:", "; Z=0 when")
-        self.assertIn("jp z, ExitToNextZXOS", cancel)
+        self.assertIn("call UI.AskExit", cancel)
+        self.assertIn("call CheckUserCancel   ; BREAK aborts active transfer/queue; Z: idle BREAK\n    call z, AskIdleExit", net)
+        self.assertNotIn("ExitTo", cancel.split("IFDEF NEXT_UART\nExitToNextZXOS:")[0])
         self.assertIn("jp Wifi_UserCancel", cancel)
         user_cancel = section("modules/net.asm", "Wifi_UserCancel:", "Wifi_ManifestIdleAbort:")
         self.assertLess(
@@ -93,7 +95,7 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertNotIn("(23693)", exit_path)
         self.assertNotIn("(23624)", exit_path)
         self.assertIn("jp NEXTZXOS_RETURN_ADDR", exit_path)
-        self.assertIn('msg_status_exit: db "Returning to NextZXOS...", 0', net)
+        self.assertIn('msg_status_exit: db "Returning to NextZXOS", 0', net)
         self.assertNotIn("BREAK:", ui)
 
     def test_peer_close_is_cancelled_but_transport_failures_stay_aborted(self) -> None:
@@ -115,8 +117,8 @@ class TestRecoveryGuards(unittest.TestCase):
         timeout = aborts.split("Wifi_PayloadTimeoutAbort:", 1)[1].split(
             "CheckDiscardLease:", 1
         )[0]
-        self.assertIn("cp 4\n    jp z, DropUnrelatedSocket", timeout)
-        self.assertIn("jp generic_abort", timeout)
+        self.assertIn("cp 4\n    jr z, DropUnrelatedSocket", timeout)
+        self.assertIn("jr Wifi_ProtoAbort", timeout)
 
     def test_next_install_paths_use_dot_and_classic_stays_in_bin(self) -> None:
         loader = source("brzx_loader.asm")
@@ -136,7 +138,13 @@ class TestRecoveryGuards(unittest.TestCase):
         client = source("../client/bridgezx/constants.py")
         for assembly_name, client_name in (
             ("PAYLOAD_ADDR", "BRZX_PAYLOAD_ADDRESS"),
+            ("PAYLOAD_CORE_ADDR", "BRZX_PAYLOAD_CORE_ADDRESS"),
+            ("PAYLOAD_PREFIX_LEN", "BRZX_PAYLOAD_PREFIX_BYTES"),
             ("PAYLOAD_HEADER_LEN", "BRZX_PAYLOAD_HEADER_BYTES"),
+            ("PAYLOAD_RAM_MAX_CLASSIC", "BRZX_PAYLOAD_RAM_MAX_BYTES"),
+            ("PAYLOAD_RAM_MAX_NEXT", "BRZXN_PAYLOAD_RAM_MAX_BYTES"),
+            ("SEC_ENTRY_SIZE", "BRZX_SECTION_ENTRY_BYTES"),
+            ("MAX_SECTIONS", "BRZX_MAX_SECTIONS"),
         ):
             with self.subTest(assembly_name=assembly_name):
                 self.assertEqual(
@@ -156,9 +164,9 @@ class TestRecoveryGuards(unittest.TestCase):
     def test_assembler_owns_memory_layout_bounds(self) -> None:
         dot = source("dot.asm")
         for assertion in (
-            "ASSERT PAYLOAD_ADDR + PAYLOAD_MAX + CODE_RX_MIN_GAP <= send_tx_buffer",
-            "ASSERT $ <= PAYLOAD_ADDR + PAYLOAD_MAX",
-            "ASSERT $ + CODE_RX_MIN_GAP <= buffer",
+            "ASSERT PAYLOAD_ADDR + PAYLOAD_RAM_MAX + CODE_RX_MIN_GAP <= send_tx_buffer",
+            "ASSERT rcv_end + CODE_RX_MIN_GAP <= buffer",
+            "ASSERT snd_end + CODE_RX_MIN_GAP <= send_tx_buffer",
             "ASSERT buffer + MAX_CHUNK <= Wifi.crc16_table",
             "ASSERT Wifi.crc16_table + Wifi.CRC16_TABLE_SIZE <= UI.file_line",
             "ASSERT UI.file_line + UI.QUEUE_MAX_FILES + 1 <= queue_buf",
@@ -188,6 +196,7 @@ class TestRecoveryGuards(unittest.TestCase):
             "modules/net.asm", ".finalize_transfer:", ".finalize_close_fail:"
         )
         ordered = (
+            "call @LoadOverlay",
             "call EsxDOS.installUpdate",
             "call sendAck",
             "call checkSendOkErr",
@@ -236,8 +245,8 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("ld hl, #5AC0", fatal)
         self.assertIn("ld a, UI.ATTR_STATUS_FAIL", fatal)
         cache = section("modules/net.asm", "RestartInstalledPayload:", "restart_blob_src:")
-        self.assertLess(cache.index("ldir"), cache.index("call Display.decompressChar"))
-        self.assertLess(cache.index("call Display.decompressChar"), cache.index("jp queue_buf"))
+        self.assertLess(cache.index("ldir"), cache.index("call EsxDOS.expandReloadMessage"))
+        self.assertLess(cache.index("call EsxDOS.expandReloadMessage"), cache.index("jp queue_buf"))
         self.assertIn("ld de, restart_blob_src.error_glyphs", cache)
         self.assertIn(".error_glyphs = .args + 13", restart)
         # A committed update always reaches the reload: no stop screen is left.
@@ -264,8 +273,7 @@ class TestRecoveryGuards(unittest.TestCase):
 
     def test_all_foreign_discard_entries_share_size_and_socket_guards(self) -> None:
         gate = section("modules/net.asm", "StartDiscardUnrelated:", "DropUnrelatedSocket:")
-        self.assertLess(gate.index("call EsxDOS.checkFileSizeLimit"), gate.index("ld (discard_mode), a"))
-        self.assertIn("jp c, DropUnrelatedSocket", gate)
+        self.assertLess(gate.index("jr c, DropUnrelatedSocket"), gate.index("ld (discard_mode), a"))
         for start, end in (
             (".p3_reject_unrelated:", ".p3_update_idle:"),
             ("StartQueueManifest:", "StartCancelFrame:"),
@@ -284,7 +292,7 @@ class TestRecoveryGuards(unittest.TestCase):
     def test_update_install_has_recoverable_rename_order(self) -> None:
         install = section("modules/esxdos.asm", "installUpdate:", "; HL = path (ASCIIZ).")
         steps = (
-            "ld hl, path_update_final\n    push hl : pop ix",
+            "ld hl, path_update_final\n    ld b, FMODE_READ\n    ld a, BIN_PATH_DRIVE\n    call openFile",
             "ld hl, path_update_bak\n    call unlink_path",
             "ld hl, path_update_final\n    ld de, path_update_bak",
             "ld hl, path_update_tmp\n    ld de, path_update_final",
@@ -496,8 +504,8 @@ class TestRecoveryGuards(unittest.TestCase):
             "cp 10",
             "cp ','",
             "call checkOkErr",
-            '.error_tail: db "RROR", 0',
-            '.fail_tail: db "AIL", 0',
+            "ld hl, checkAtReply.errTail",
+            "ld hl, checkAtReply.failTail",
             "call Wifi_FlushSilence\n    or a\n    ret",
         ):
             self.assertIn(token, verify)
@@ -589,11 +597,6 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("ld (safe_mode_notice_pending), a", ready)
         self.assertNotIn("call drawSafeMode", ready)
         self.assertNotIn("drawFastSpeedBadge", ready)
-        self.assertIn("cp BAUD_PREF_FAST\n    jr z, .fastBaudUnavailable", ready)
-        unavailable = ready.split(".fastBaudUnavailable:", 1)[1]
-        self.assertIn("call Display.showStatus", unavailable)
-        self.assertIn("call UI.WaitKey", unavailable)
-        self.assertIn("jp Wifi.ExitToNextZXOS", unavailable)
         self.assertNotIn("call Wifi.init\n    jr .ready", ready)
 
         parser = section("boot.asm", "ConfigureServerPort:", "port_arg_start:")
@@ -721,7 +724,8 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("ld a, b\n    or a\n    ret z", checker)
         self.assertIn("probe_flow_suffix: db ','", net)
         dual_receive = section("modules/net.asm", ".haveData:", ".passiveRequest:")
-        self.assertIn("ld (data_avail), de\n        jp .readChunk", dual_receive)
+        self.assertIn("ld de, (block_part)", dual_receive)
+        self.assertIn("ld (data_avail), hl\n        ex de, hl\n        jp .readChunk", dual_receive)
         slow_wait = section("modules/net.asm", ".waitIPD_slow:", ".slow_timeout_abort:")
         self.assertIn("ld a, (legacy_flow_mode)", slow_wait)
         self.assertIn("jr nz, .slow_timeout_abort", slow_wait)
@@ -760,7 +764,7 @@ class TestRecoveryGuards(unittest.TestCase):
         )
         file_header = section("modules/net.asm", ".session_tick_ready:", ".payload:")
         self.assertIn(
-            "ld a, 4 : ld (hdr_phase), a\n    IFDEF NEXT_DUAL_RECV\n"
+            "IFDEF NEXT_DUAL_RECV\n    ld a, 4 : ld (hdr_phase), a\n"
             "    call SendLegacyFlowCredit",
             file_header,
         )
@@ -769,10 +773,9 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertNotIn("speedBadgeFastGlyph", banner)
         safe_mode = section("boot.asm", "drawSafeModeIfPending:", "drawBannerMeta:")
         self.assertIn(
-            "ld a, (safe_mode_notice_pending)\n    or a\n    ret z\n"
-            "    xor a\n    ld (safe_mode_notice_pending), a",
-            safe_mode,
+            "ld a, (safe_mode_notice_pending)\n    or a\n    ret z\n", safe_mode
         )
+        self.assertNotIn("ld (safe_mode_notice_pending), a", safe_mode)
         self.assertIn("ld (UI.font64_reduced), a", safe_mode)
         self.assertIn("ld a, 5", safe_mode)
         self.assertIn("ld (UI.font64_y_offset), a", safe_mode)
@@ -789,7 +792,7 @@ class TestRecoveryGuards(unittest.TestCase):
         )
         self.assertLess(
             waiting.index("call @drawSafeModeIfPending"),
-            waiting.index("jp Display.showStatus"),
+            waiting.index("jp showStatusConnecting.neutral"),
         )
 
     def test_wifi_events_preserve_an_idle_continuation_lease(self) -> None:
@@ -803,14 +806,8 @@ class TestRecoveryGuards(unittest.TestCase):
         self.assertIn("call TransferSocketStateActive", event)
         self.assertNotIn("call TransferStateActive", event)
         self.assertNotIn("call Wifi.init", event)
-        for field in (
-            "file_opened",
-            "manifest_mode",
-            "hdr_phase",
-            "hdr_pos",
-            "queue_manifest_loaded",
-        ):
-            self.assertIn(f"({field})", local_state)
+        self.assertIn("call HeaderOrFileActive", local_state)
+        self.assertIn("(queue_manifest_loaded)", local_state)
         self.assertNotIn("operation_state_active", local_state)
         self.assertIn("call TransferSocketStateActive", global_state)
         self.assertIn("(operation_state_active)", global_state)
@@ -916,7 +913,7 @@ class TestRecoveryGuards(unittest.TestCase):
         net = source("modules/net.asm")
         update = section("modules/net.asm", "IsAutoUpdateAtHL:", "IsQueueManifest:")
         self.assertIn("ld de, msg_autoupdate_name", update)
-        self.assertIn("jr CompareAsciiz", update)
+        self.assertIn("jp CompareAsciiz", update)
         self.assertIn('msg_autoupdate_name: db "BRZX", 0', net)
         compare = section("modules/net.asm", "CompareAsciiz:", "ValidateCancelPayload:")
         self.assertIn("ld a, (de)", compare)
@@ -948,7 +945,7 @@ class TestRecoveryGuards(unittest.TestCase):
             "ld a, 1\n    ld (batch_curr), a",
             "call UI.showStatusReceivingFile",
             "xor a\n    ld (batch_curr), a",
-            "call sendAck",
+            "call sendManifestAck",
         )
         positions = [ready.index(token) for token in ordered]
         self.assertEqual(positions, sorted(positions))
@@ -956,8 +953,12 @@ class TestRecoveryGuards(unittest.TestCase):
         receiving = section(
             "modules/ui.asm", "showStatusReceivingFile:", "last_status_global_current:"
         )
-        self.assertIn("call Display.RefreshStatus  ; shown already: no frame wait mid-stream\n    ret z", receiving)
-        self.assertIn("jp Display.showStatus", receiving)
+        for refresh in ("Display.RefreshStatus", "StatusPercent.refresh"):  # Next, Classic
+            self.assertRegex(
+                receiving, rf"call {refresh}  ; shown already: no frame wait mid-stream\n(    ENDIF\n|    ELSE\n)"
+            )
+        self.assertIn("    ENDIF\n    ret z\n", receiving)
+        self.assertIn("jp showStatusConnecting.neutral", receiving)
 
     def test_delete_cleanup_reports_unlink_and_never_retries_close(self) -> None:
         esxdos = source("modules/esxdos.asm")
@@ -993,8 +994,8 @@ class TestRecoveryGuards(unittest.TestCase):
         layout = source("payload_layout.inc")
         verify = section("brzx_loader.asm", "verify_payload:", "open_payload:")
         for token in (
-            "PAYLOAD_JP_OPCODE = #C3",
-            "PAYLOAD_ENTRY_OFF = 1",
+            "PAYLOAD_JP_OPCODE  = #C3",
+            "PAYLOAD_ENTRY_OFF  = 1",
             "PAYLOAD_SIG_OFF    = 3",
             "PAYLOAD_LEN_OFF    = 7",
         ):

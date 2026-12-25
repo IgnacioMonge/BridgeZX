@@ -19,12 +19,12 @@
     device ZXSPECTRUM48
     include "next_l2abi.inc"
 
-; Payload layout this driver version draws (ABI version 3).
+; Payload layout this driver version draws (ABI version 12).
 QUEUE_FIRST_ROW = 6
 QUEUE_VISIBLE_FILES = 8
 QUEUE_INFO_ROW = 17
 QUEUE_MINIBAR_COL = 32             ; PROGRESS column
-QUEUE_PCT_COL = 40                 ; the payload's "NN%" there
+QUEUE_PCT_COL = 40                 ; "NN%" centred there
 QUEUE_SIZE_COL = 52
 QUEUE_CRC_COL = 60
 ATTR_MARKER_FAIL = #42
@@ -49,7 +49,9 @@ L2_CHART_X = 0                  ; chart_x #FF: no column yet
 L2_LABEL_X = 244                ; scale labels in the last three columns
 L2_CHART_END = L2_LABEL_X - 3
 L2_CHART_BASE = 169
-L2_CHART_HMAX = 17              ; the fail cap (top - 4) stays below the rule
+L2_CHART_HMAX = 16              ; the top grid line, the scale's KB/s
+L2_CHART_STEP = 12              ; >= 240 ms at 50 Hz (200 ms at 60 Hz), as Classic
+L2_SPEED_MAX  = 199             ; matches Next display ceiling
 L2_STATUS_RULE = 174            ; faint rule over the status line
 L2_MMU3 = 11                    ; slot 3 holds bank 5's upper page
 L2_PAL_RW = %01010110           ; write L2 second; L2 and ULA second active
@@ -72,6 +74,7 @@ L2_FAIL_CAP = L2_RED
 L2_WHITE = #33
 L2_HEAD = #34                   ; chart head column below its white tip
 L2_HALO = #35                   ; blinks beside the tip
+L2_SHADE_ALT = #36              ; every other pixel of the active row's shade
 L2_PALE_MARK = #26
 L2_TEXT_MIN = #40
 L2_ICON_OK = #40
@@ -106,7 +109,7 @@ drv_start:
     jp L2ActiveFill
     jp L2Char64
     jp L2ChartInit
-    jp L2ChartTo
+    jp L2ChartSample
     jp L2ChartFail
     jp L2FileStart
     jp L2Uncertain
@@ -117,6 +120,16 @@ drv_start:
     jp L2Send
     jp split_selection
     jp match_selection
+    jp DiskOpen
+    jp DiskWrite
+    jp DiskEnd
+    jp DriveSelect
+    jp L2FormatSize
+    jp L2CompletionStats
+    jp L2TransferStats
+    jp L2CalcEta
+    jp L2ConvertSeconds32
+    jp L2UsedDiskQuarters
     ASSERT $ - drv_start = L2E_END, "Driver entry table and ABI differ!"
     include "font64_bowl.inc"
 
@@ -303,6 +316,7 @@ L2PaintBand:
     ld e, a
     ld a, #FF
     ld (bar_line), a
+    ld (fail_bar_line), a
     ld a, e
     call L2ListY
     sub 2
@@ -317,6 +331,23 @@ L2PaintBand:
     ld l, 0
     ld b, l                     ; 256 pixels
     call L2Fill
+    ld a, c
+    cp L2_SET_ACTIVE + 10
+    jr nz, .next
+    ld a, e                     ; a checkerboard: the palette has no blue
+    and 1                       ; between its two darkest
+    ld l, a
+    ld b, 128
+.alt:
+    ld a, (hl)
+    cp c
+    jr nz, .keep
+    ld (hl), L2_SHADE_ALT
+.keep:
+    inc l
+    inc l
+    djnz .alt
+.next:
     inc e
     dec d
     jr nz, .line
@@ -388,10 +419,7 @@ L2Bar:
     jr c, .hi
     ld a, 7 << 4
 .hi:
-    rrca
-    rrca
-    rrca
-    rrca
+    swapnib
     and 7
 .band = $ + 1
     add a, 0
@@ -556,10 +584,7 @@ L2Spinner:
     ld a, (hl)
     inc hl
     ld e, a
-    rrca
-    rrca
-    rrca
-    rrca
+    swapnib
     and 7
     add a, b
     push hl
@@ -722,29 +747,62 @@ L2ResultMarker:
     pop de
     pop af
     sub QUEUE_FIRST_ROW
-    jp L2PaintBand
+    push af
+    push de
+    call L2PaintBand
+    pop de
+    pop af
+    ld c, a
+    ld a, d
+    cp L2_SET_RED
+    ret nz
+    ld a, c
+    ld (fail_bar_line), a
+    ret
 
 ; A = screen row, C = fill end (0..254): the active line's band once, then
-; its PROGRESS bar under a cleared field for the payload's percentage.
+; its PROGRESS bar around the percentage, which stays on screen until it
+; changes: clearing it for every bar would make it flicker.
+; Immediately after L2ResultMarker(FAIL) on the same row, keep the red error
+; band and draw the restored bar in L2_SET_RED instead of repainting blue.
 L2ActiveFill:
     sub QUEUE_FIRST_ROW
+    ld d, L2_SET_ACTIVE
+    ld hl, fail_bar_line
+    cp (hl)
+    jr nz, .active
+    ld (hl), #FF
+    ld (bar_line), a
+    ld d, L2_SET_RED
+    jr .reset_pct
+.active:
     ld hl, bar_line
     cp (hl)
     jr z, .bar
     push af
     push bc
-    ld d, L2_SET_ACTIVE
+    push de
     call L2PaintBand
+    pop de
     pop bc
     pop af
     ld (bar_line), a
+.reset_pct:
+    push af
+    ld a, #FF
+    ld (bar_percent), a
+    pop af
 .bar:
+    push de
     push af
     push bc
-    call L2ListY
-    ld e, L2_PCT_X
-    ld bc, #060C                ; "NN%"
-    call L2ClearRect
+    ld d, c
+    ld e, 100
+    mul d, e
+    ld a, d                     ; percent, 0..99
+    ld hl, bar_percent
+    cp (hl)
+    call nz, L2Percent
     pop bc
     ld a, c
     sub 15                      ; the last 6% is received, not yet written
@@ -760,8 +818,76 @@ L2ActiveFill:
     mul d, e
     ld c, d
     pop af
-    ld d, L2_SET_ACTIVE
+    pop de
+    ld hl, bar_line
+    ld e, a
+    ld a, d
+    cp L2_SET_RED
+    ld a, e
+    jr nz, .draw
+    ld (hl), #FF                ; do not leave a failed row marked as active blue
+.draw:
     jp L2Bar
+
+; A = percent, HL = bar_percent: replaces the active line's figure. Only its old
+; ink becomes holes, which the bar drawn next fills.
+L2Percent:
+    ld (hl), a
+    push af
+    ld a, (bar_line)
+    add a, L2_MAIN
+    ld (L2Glyph.colour), a
+    sub L2_MAIN
+    call L2ListY
+    ld d, a
+    ld e, L2_PCT_X
+    push de
+    ld b, 6
+.line:
+    ld a, d
+    call L2SetY
+    ld l, e
+    ld c, 12
+.px:
+    ld a, (hl)
+    cp L2_TEXT_MIN
+    jr c, .keep
+    ld (hl), 0
+.keep:
+    inc l
+    dec c
+    jr nz, .px
+    inc d
+    djnz .line
+    pop de
+    pop af
+    ld c, '0' - 1
+.tens:
+    inc c
+    sub 10
+    jr nc, .tens
+    add a, '0' + 10
+    ld b, a
+    ld a, c
+    cp '0'
+    jr nz, .two
+    ld a, ' '
+.two:
+    call .char
+    ld a, b
+    call .char
+    ld a, '%'
+.char:
+    push bc
+    push de
+    call L2GlyphPtr
+    call L2Glyph
+    pop de
+    ld a, e
+    add a, 4
+    ld e, a
+    pop bc
+    ret
 
 ; A = character 33..127, L = screen row 4..13 or 17, H = column, C = info
 ; ink (0 label, 1 value, 2 alert). List text uses the row and zone colour
@@ -939,21 +1065,30 @@ L2Tiny:
     ld e, a
     jr L2Tiny
 
-; A = baud level (0 115200, 1 230400, 2 2 Mbaud). Info rules, cleared
-; chart area, two dotted grid lines, dotted baseline and three scale labels.
-; The info line between the rules keeps its text.
+; Info rules and an empty chart; its first speed sets the scale. The info
+; line between the rules keeps its text.
 L2ChartInit:
-    cp 3
-    jr c, .level
-    ld a, 2
-.level:
-    ld (chart_fast), a
     xor a
     ld (head_y), a
     ld (chart_h), a
     ld (file_x), a
+    ld (chart_top), a
+    ld (chart_rate), a
+    ld hl, chart_rates          ; chart_rates, chart_marks, chart_win_bytes, chart_win_ticks
+    ld de, chart_rates + 1
+    ld bc, 2 * L2_CHART_END + 8 - 1
+    ld (hl), a
+    ldir
     dec a
     ld (chart_x), a
+    ld a, #05                   ; Peripheral 1: bit 2 selects 50/60 Hz
+    call ReadReg
+    and #04
+    ld a, 50
+    jr z, .hz_ok
+    ld a, 60
+.hz_ok:
+    ld (chart_hz), a
     ld a, L2_PANEL_Y
     ld e, 0
     ld bc, ((192 - L2_PANEL_Y) << 8) | 0
@@ -964,6 +1099,8 @@ L2ChartInit:
     call L2Rule
     ld a, L2_STATUS_RULE
     call L2Rule
+; Two dotted grid lines, a dotted baseline and the labels of the scale.
+L2ChartGrid:
     ld a, L2_CHART_BASE - 16
     call .grid
     ld a, L2_CHART_BASE - 8
@@ -983,16 +1120,21 @@ L2ChartInit:
     jr c, .base
     ld a, L2_DIM
     ld (L2Glyph.colour), a
-    ld a, (chart_fast)
+    ld a, (chart_top)
+    or a
+    jr z, .zero                 ; no speed yet
+    ld d, a
+    ld e, 5
+    mul d, e
+    ld a, e
+    push af
     add a, a
-    add a, a
-    add a, a
-    ld hl, l2_scales
-    add hl, a
     ld de, ((L2_CHART_BASE - 18) << 8) | L2_LABEL_X
-    call L2Tiny
+    call L2ScaleLabel
+    pop af
     ld de, ((L2_CHART_BASE - 10) << 8) | L2_LABEL_X
-    call L2Tiny
+    call L2ScaleLabel
+.zero:
     ld hl, l2_scale_zero
     ld de, ((L2_CHART_BASE - 2) << 8) | L2_LABEL_X
     call L2Tiny
@@ -1009,7 +1151,384 @@ L2ChartInit:
     jr c, .dot
     ret
 
+; A = KB/s 1..200, D = top line, E = x: "5K", "70K" or "120", flush right.
+L2ScaleLabel:
+    ld hl, l2_label
+    ld bc, #FF                  ; B = 0 hundreds, C = tens
+.tens:
+    inc c
+    sub 10
+    jr nc, .tens
+    add a, 10 + 1               ; the glyph of digit n is n + 1
+    push af
+    ld a, c
+.hundreds:
+    cp 10
+    jr c, .split
+    sub 10
+    inc b
+    jr .hundreds
+.split:
+    inc b
+    dec b
+    jr nz, .three
+    or a
+    jr z, .blank
+    inc a
+.blank:
+    ld (hl), a
+    inc hl
+    pop af
+    ld (hl), a
+    inc hl
+    ld (hl), L2_TINY_K
+    jr .draw
+.three:
+    inc b
+    ld (hl), b
+    inc hl
+    inc a
+    ld (hl), a
+    inc hl
+    pop af
+    ld (hl), a
+.draw:
+    ld hl, l2_label
+    jp L2Tiny
+
+; A = KB/s, at most 10 x chart_top. Sets chart_h and the column's gradient.
+L2RateHeight:
+    or a
+    jr z, .set
+    ld d, a
+    ld e, 16
+    mul d, e
+    ex de, hl
+    ld a, (chart_top)
+    ld d, a
+    ld e, 5
+    mul d, e
+    add hl, de                  ; round to nearest
+    ex de, hl
+    add hl, hl
+    ex de, hl                   ; DE = KB/s at the top, carry clear
+    ld a, -1
+.divide:
+    inc a
+    sbc hl, de
+    jr nc, .divide
+.set:
+    ld (chart_h), a
+    ld hl, chart_steps
+    add hl, a
+    ld a, (hl)
+    ld (L2Column.k), a
+    ret
+
+; The scale grew: every column and failure tick again on the new one.
+L2ChartRedraw:
+    ld a, L2_PANEL_Y
+    ld e, 0
+    ld bc, ((L2_STATUS_RULE - L2_PANEL_Y) << 8) | 0
+    call L2ClearRect
+    call L2ChartGrid
+    ld a, L2_FAIL_CAP
+    ld (L2ChartMark.cap), a
+    ld e, 0
+.column:
+    push de
+    ld hl, chart_rates
+    ld a, e
+    add hl, a
+    ld a, (hl)
+    call L2RateHeight
+    pop de
+    ld a, (chart_x)
+    cp e
+    call nc, L2Column
+    ld hl, chart_marks
+    ld a, e
+    add hl, a
+    ld a, (hl)
+    or a
+    ld c, L2_FAIL_MARK
+    call nz, L2ChartMark.at
+    inc e
+    ld a, e
+    cp L2_CHART_END
+    jr c, .column
+    ld a, (chart_rate)
+    jr L2RateHeight
+
+; A = global progress 0..255, C = manifest flag, HL = &Wifi.session_bytes_lo.
+; Samples active elapsed speed across >= L2_CHART_STEP ticks (even across many
+; tiny files) using the same clock as TIME and AVG, then advances L2ChartTo.
+L2ChartSample:
+    ld (sample_prog), a
+    ld a, c
+    ld (sample_manifest), a
+    ld (sample_sess), hl
+    ld hl, L2_FILE_SIZE
+    ld de, sample_bytes
+    call Copy32
+    ld hl, sample_bytes
+    ld de, L2_XFER_REM
+    call Sub32Clamp
+    ld a, (sample_manifest)
+    or a
+    jr z, .sample_clock
+    ld hl, sample_bytes
+    ld de, (sample_sess)
+    call Add32
+.sample_clock:
+    ld de, (L2_IM2_TICKS + 2)
+    ld hl, (L2_IM2_TICKS)
+    ld bc, (L2_IM2_TICKS + 2)
+    ld a, d
+    cp b
+    jr nz, .sample_clock
+    ld a, e
+    cp c
+    jr nz, .sample_clock
+    ld (sample_ticks), hl
+    ld (sample_ticks + 2), de
+    ld hl, sample_ticks
+    ld de, L2_XFER_START
+    call Sub32
+    ld a, (sample_manifest)
+    or a
+    jr z, .sample_deltas
+    ld hl, (sample_sess)
+    ld bc, 8
+    add hl, bc                  ; &session_elapsed_ticks
+    ld c, (hl)
+    ld de, -4
+    add hl, de                  ; &session_elapsed_sec
+    ld de, tmp32
+    call Mul32Hz
+    ld hl, sample_ticks
+    ld de, tmp32
+    call Add32
+.sample_deltas:
+    ld hl, sample_bytes
+    ld de, delta_bytes
+    call Copy32
+    ld hl, delta_bytes
+    ld de, chart_win_bytes
+    call Sub32Clamp
+    ld hl, sample_ticks
+    ld de, delta_ticks
+    call Copy32
+    ld hl, delta_ticks
+    ld de, chart_win_ticks
+    call Sub32Clamp
+    ld hl, delta_ticks + 1
+    ld a, (hl)
+    inc hl
+    or (hl)
+    inc hl
+    or (hl)
+    jr nz, .compute_rate
+    ld a, (delta_ticks)
+    cp L2_CHART_STEP
+    jr nc, .compute_rate
+    ld a, (sample_prog)
+    inc a
+    ret nz
+    ld a, (chart_x)
+    inc a
+    jr z, .short_op
+    ld a, 255
+    ld c, a
+    jp L2ChartTo
+.short_op:
+    ld a, (delta_ticks)
+    or a
+    jr nz, .compute_rate
+    inc a
+    ld (delta_ticks), a
+.compute_rate:
+.shift_check:
+    ld a, (delta_bytes + 3)
+    ld b, a
+    ld a, (delta_bytes + 2)
+    and #FE
+    or b
+    jr nz, .shift_both
+    ld a, (delta_ticks + 3)
+    ld b, a
+    ld a, (delta_ticks + 2)
+    and #E0
+    or b
+    jr z, .shift_done
+.shift_both:
+    ld hl, delta_bytes + 3
+    call .shr32
+    ld hl, delta_ticks + 3
+    call .shr32
+    jr .shift_check
+.shr32:
+    ld b, 4
+    or a
+.shr_loop:
+    rr (hl)
+    dec hl
+    djnz .shr_loop
+    ret
+.shift_done:
+    ld hl, delta_ticks
+    ld a, (hl)
+    inc hl
+    or (hl)
+    inc hl
+    or (hl)
+    inc hl
+    or (hl)
+    jr nz, .ticks_nz
+    inc a
+    ld (delta_ticks), a
+.ticks_nz:
+    ld hl, delta_bytes
+    ld de, rate_num
+    ld c, 0
+    call Mul32Hz
+    xor a
+    ld (half_den), a
+    ld hl, (delta_ticks)
+    ld (half_den + 1), hl
+    ld a, (delta_ticks + 2)
+    ld (half_den + 3), a
+    ld hl, half_den
+    call .shl32
+    ld hl, half_den
+    ld de, rate_den
+    call Copy32
+    ld hl, rate_den
+    call .shl32
+    ld hl, rate_num
+    ld de, tmp32
+    call Copy32
+    ld hl, tmp32
+    ld de, rate_den
+    call Sub32
+    ld a, 0
+    jr c, .have_rate
+    ld hl, rate_num
+    ld de, half_den
+    call Add32
+    ld e, 0
+.div_loop:
+    push de
+    ld hl, rate_num
+    ld de, rate_den
+    call Sub32
+    pop de
+    jr c, .div_done
+    inc e
+    ld a, e
+    cp L2_SPEED_MAX
+    jr c, .div_loop
+.div_done:
+    ld a, e
+.have_rate:
+    ld c, a
+    ld a, (chart_x)
+    inc a
+    ld a, c
+    jr z, .commit_sample
+    ld hl, chart_rate
+    add a, (hl)
+    rra
+.commit_sample:
+    push af
+    ld hl, sample_bytes
+    ld de, chart_win_bytes
+    call Copy32
+    ld hl, sample_ticks
+    ld de, chart_win_ticks
+    call Copy32
+    pop bc
+    ld c, b
+    ld a, (sample_prog)
+    jp L2ChartTo
+.shl32:
+    ld b, 4
+    or a
+.shl_loop:
+    rl (hl)
+    inc hl
+    djnz .shl_loop
+    ret
+
+Copy32:
+    ld bc, 4
+    ldir
+    ret
+
+Add32:
+    ld b, 4
+    or a
+.loop:
+    ld a, (de)
+    adc a, (hl)
+    ld (hl), a
+    inc de
+    inc hl
+    djnz .loop
+    ret
+
+Sub32:
+    ld b, 4
+    or a
+.loop:
+    ld a, (de)
+    ld c, a
+    ld a, (hl)
+    sbc a, c
+    ld (hl), a
+    inc de
+    inc hl
+    djnz .loop
+    ret
+
+Sub32Clamp:
+    call Sub32
+    ret nc
+    ld b, 4
+    xor a
+.zero:
+    dec hl
+    ld (hl), a
+    djnz .zero
+    ret
+
+Mul32Hz:
+    ld a, (chart_hz)
+    ld b, 4
+.byte:
+    push af
+    push de
+    ld e, a
+    ld d, (hl)
+    inc hl
+    ex (sp), hl
+    push hl
+    mul d, e
+    ld l, c
+    ld h, 0
+    add hl, de
+    ld c, h
+    ld a, l
+    pop de
+    ld (de), a
+    inc de
+    pop hl
+    pop af
+    djnz .byte
+    ret
+
 ; A = global progress 0..255, C = KB/s (255 = unknown, keeps the height).
+; The top of the scale is the next multiple of 10 KB/s above every column.
 ; Adds columns up to its x; the head marks the last column until the chart
 ; is full.
 L2ChartTo:
@@ -1036,45 +1555,53 @@ L2ChartTo:
     inc b
     push bc                     ; B = first x
     ld a, c
-    cp 255
-    jr z, .height_ready
-    ld d, a
-    ld e, 13
-    mul d, e                    ; 26 lines = 16, 32 or 128 KB/s; drawn up to 21
-    ld a, (chart_fast)
-    add a, 3
-    cp 5                        ; 2 Mbaud skips 64: ~63 KB/s filled the chart
-    ccf
-    adc a, 0
-    ld b, a
-.scale:
-    srl d
-    rr e
-    djnz .scale
-    ld a, d
-    or a
-    jr nz, .cap
-    ld a, e
-    cp L2_CHART_HMAX + 1
-    jr c, .height
-.cap:
-    ld a, L2_CHART_HMAX
-.height:
-    ld (chart_h), a
-    ld hl, chart_steps
-    add hl, a
-    ld a, (hl)
-    ld (L2Column.k), a
-.height_ready:
+    inc a
+    jr z, .store                ; unknown: as the last columns
+    ld a, c
+    ld (chart_rate), a
+.store:
+    ld a, (chart_rate)
+    ld c, a
     pop de                      ; D = first x
     ld e, d
-    pop bc                      ; B = columns
+    pop af
+    ld b, a                     ; columns
+    ld hl, chart_rates
+    ld a, e
+    add hl, a
+    push bc
+.rate:
+    ld (hl), c
+    inc hl
+    djnz .rate
+    ld a, c
+    add a, 9
+.top:
+    inc b
+    sub 10
+    jr nc, .top
+    dec b                       ; B = KB/s / 10, rounded up
+    ld hl, chart_top
+    ld a, (hl)
+    cp b
+    jr nc, .same_scale
+    ld (hl), b
+    pop bc
+    call L2ChartRedraw
+    jr .head
+.same_scale:
+    ld a, c
+    push de
+    call L2RateHeight
+    pop de
+    pop bc
 .column:
     push bc
     call L2Column
     inc e
     pop bc
     djnz .column
+.head:
     ld a, (chart_x)
     dec a
     cp L2_CHART_END - 2         ; no head on column 0 (its halo would wrap)
@@ -1160,8 +1687,19 @@ L2HeadErase:
     call L2Column
     jp L2Unmap
 
-; E = x. A column of chart_h lines: line entry on top, gradient below.
+; E = x. A column of chart_h lines: line entry on top, gradient below,
+; with a black middle scale dot at (x % 3 == 0, y == L2_CHART_BASE - 8) inside the fill.
 L2Column:
+    ld a, e
+.mod3:
+    sub 3
+    jr nc, .mod3
+    add a, 3
+    ld a, 0
+    jr nz, .no_mid
+    ld a, L2_CHART_BASE - 8
+.no_mid:
+    ld (.mid_y), a
     ld a, (chart_h)
     neg
     add a, L2_CHART_BASE
@@ -1173,6 +1711,12 @@ L2Column:
     ld a, b
     or a
     ld a, L2_CHART_LINE
+    jr z, .put
+    ld a, d
+    add a, b
+.mid_y = $ + 1
+    cp 0
+    ld a, 0                     ; black middle scale dot inside the fill
     jr z, .put
     push de
     ld d, b
@@ -1246,6 +1790,7 @@ L2ChartMark:
 .x:
     dec a
     ld e, a
+.at:                            ; E = x, C = line entry
     ld a, (chart_h)
     neg
     add a, L2_CHART_BASE - 4
@@ -1276,7 +1821,12 @@ L2ChartMark:
 L2ChartFail:
     ld a, L2_FAIL_CAP
     ld c, L2_FAIL_MARK
-    jr L2ChartMark
+    call L2ChartMark
+    ld hl, chart_marks          ; for a redraw
+    ld a, e
+    add hl, a
+    ld (hl), 1
+    ret
 
 ; The current file starts at the next chart column.
 L2FileStart:
@@ -1413,11 +1963,15 @@ L2Animate:
     ret
 
 bar_line: db #FF               ; list line whose active band is painted
+fail_bar_line: db #FF          ; list line painted red, pending one fail-bar restore
+bar_percent: db #FF            ; the figure shown on it
 anim_tick: db 0
 anim_phase: db 0
 chart_x: db #FF                 ; last column drawn; #FF none
 chart_h: db 0
-chart_fast: db 0
+chart_top: db 0                 ; tens of KB/s at the top; 0 before the first speed
+chart_rate: db 0                ; KB/s of the last columns
+chart_hz: db 50                 ; 50 or 60 Hz sampled at L2ChartInit
 file_x: db L2_CHART_X
 leader_line: db #FF             ; list line of the last folder drawn
 head_x: db 0
@@ -1432,17 +1986,689 @@ chart_steps:                    ; min(255, 448 / height), with 255 for height 0
     ALIGN 16                    ; L2Bar indexes rows by the low byte
 l2_dither:                      ; 15 - Bayer 4x4
     db 15, 7, 13, 5, 3, 11, 1, 9, 12, 4, 14, 6, 0, 8, 2, 10
-; 3x5 scale glyphs as font64 rows: space, 0, 1, 2, 4, 5, 8, K.
+; 3x5 scale glyphs as font64 rows: space, 0 to 9, K.
+L2_TINY_K = 11
 l2_tiny:
     db #00, #00, #00, #4A, #AA, #40, #4C, #44, #E0, #C2, #48, #E0
-    db #AA, #E2, #20, #E8, #C2, #C0, #4A, #4A, #40, #AA, #CA, #A0
-l2_scales:                      ; top and middle labels per baud level
-    db 2, 1, 7, #FF, 0, 5, 7, #FF   ; 10K,  5K
-    db 3, 1, 7, #FF, 2, 1, 7, #FF   ; 20K, 10K
-    db 6, 1, 7, #FF, 4, 1, 7, #FF   ; 80K, 40K
+    db #C2, #42, #C0, #AA, #E2, #20, #E8, #C2, #C0, #68, #CA, #40
+    db #E2, #44, #40, #4A, #4A, #40, #4A, #62, #C0, #AA, #CA, #A0
+l2_label: db 0, 0, 0, #FF
 l2_scale_zero: db 0, 0, 1, #FF     ; "  0" on the baseline
     include "next_ui_c.inc"
     include "send_selection.inc"
+    include "next_direct.inc"
+    include "next_drives.inc"
+
+; -----------------------------------------------------------------------------
+; L2FormatSize — Next-only Sender.format_size in the Layer 2 driver page.
+; A = 0: DEHL = bytes, BC = ASCIIZ dest (outside #4000-#5FFF) -> DE = NUL.
+; A = 1: C = file_size+2 -> round saved whole MiB (bit 3 of C) + "M" at saved dest.
+; -----------------------------------------------------------------------------
+L2FormatSize:
+    or a
+    jr z, .full
+    ld hl, (l2_size_whole)
+    bit 3, c
+    jr z, .rounded_whole
+    inc hl
+.rounded_whole:
+    ld a, 'M'
+    jr .integer
+.full:
+    ld (l2_size_dest), bc
+    ld a, d
+    or a
+    jr nz, .mega
+    ld a, e
+    cp 16
+    jr nc, .mega
+    or a
+    jr nz, .kilo
+    ld a, h
+    cp 4
+    jr nc, .kilo
+    ld a, 'B'
+    jr .integer
+.kilo:
+    ld bc, 1023
+    add hl, bc
+    jr nc, .shift
+    inc de
+.shift:
+    ld b, 10
+.shr:
+    srl d
+    rr e
+    rr h
+    rr l
+    djnz .shr
+    ld a, 'K'
+.integer:
+    push af
+    ld de, (l2_size_dest)
+    call .append_number
+    pop af
+    jr .suffix
+.mega:
+    ld a, e
+    and 15
+    ld c, a
+    ld b, 4
+.whole:
+    srl d
+    rr e
+    djnz .whole
+    ld (l2_size_whole), de
+    ld e, c
+    ld d, 0
+    ; Fraction is at most 20 bits; fraction*10 + 0.5 MiB fits 24 bits.
+    add hl, hl : rl e : rl d
+    push de
+    push hl
+    add hl, hl : rl e : rl d
+    add hl, hl : rl e : rl d
+    pop bc
+    add hl, bc
+    ex de, hl
+    pop bc
+    adc hl, bc
+    ex de, hl
+    ; Match ties-to-even at exact .25/.75 MiB boundaries.
+    ld a, h
+    or l
+    jr nz, .round
+    ld a, e
+    and 31
+    cp 8
+    ld a, e
+    jr z, .rounded
+.round:
+    ld a, e
+    add a, 8
+.rounded:
+    swapnib
+    and 15
+    ld hl, (l2_size_whole)
+    cp 10
+    jr c, .fraction
+    inc hl
+    xor a
+.fraction:
+    push af
+    ld de, (l2_size_dest)
+    call .append_number
+    ld a, '.'
+    ld (de), a
+    inc de
+    pop af
+    add a, '0'
+    ld (de), a
+    inc de
+    ld a, 'M'
+.suffix:
+    ld (de), a
+    inc de
+    xor a
+    ld (de), a
+    ret
+
+.append_number:
+    xor a
+    ld (l2_num_started), a
+    ld bc, -1000
+    call .digit
+    ld bc, -100
+    call .digit
+    ld c, -10
+    call .digit
+    ld a, l
+    add a, '0'
+    ld (de), a
+    inc de
+    xor a
+    ld (de), a
+    ret
+.digit:
+    ld a, '0' - 1
+.subtract:
+    inc a
+    add hl, bc
+    jr c, .subtract
+    sbc hl, bc
+    ld (de), a
+    cp '0'
+    jr nz, .keep
+    ld a, (l2_num_started)
+    or a
+    ret z
+.keep:
+    ld (l2_num_started), a
+    inc de
+    ret
+
+; -----------------------------------------------------------------------------
+; Shared 16-bit unsigned divider: HL / BC -> HL quotient, DE remainder. BC != 0.
+; -----------------------------------------------------------------------------
+L2Div16:
+    ld de, 0
+    ld a, 16
+.loop:
+    add hl, hl
+    ex de, hl
+    adc hl, hl
+    sbc hl, bc
+    jr nc, .ok
+    add hl, bc
+    ex de, hl
+    jr .next
+.ok:
+    ex de, hl
+    inc l
+.next:
+    dec a
+    jr nz, .loop
+    ret
+
+; -----------------------------------------------------------------------------
+; L2CompletionStats — Next QueuePrepareCompletionStats.
+; In: HL = &Wifi.session_bytes_lo (bytes:4, sec:4, ticks:1), B = Hz, C = unconf.
+; Out: HL = completion_avg_kbs (0, #FF00 unknown, #FFFF <1, or 1..L2_SPEED_MAX).
+; -----------------------------------------------------------------------------
+L2CompletionStats:
+    ld a, b
+    ld (l2_hz), a
+    ld a, c
+    ld (l2_unconf), a
+    ld de, l2_done_lo
+    ld bc, 4
+    ldir                        ; HL now points to session_elapsed_sec
+    ld a, (l2_done_lo)
+    ld de, (l2_done_lo + 1)
+    or d
+    or e
+    ld d, a
+    ld a, (l2_done_hi + 1)
+    or d
+    jp z, .rate_zero
+
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    push de
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    ld a, (hl)                  ; session_elapsed_ticks
+    ld (l2_ticks), a
+    pop hl                      ; DEHL = session_elapsed_sec
+    or h : or l : or d : or e
+    jr z, .rate_unknown
+
+    ld b, 10
+.scale_sec:
+    add hl, hl
+    rl e
+    rl d
+    jr c, .rate_min
+    djnz .scale_sec
+    ld (l2_tot_lo), hl
+    ld (l2_tot_hi), de
+
+    ld a, (l2_ticks)
+    or a
+    jr z, .den_ready
+    add a, a
+    add a, a
+    ld h, a
+    ld l, 0                     ; (ticks & 63) * 1024
+    ld a, (l2_hz)
+    or a
+    jr z, .rate_unknown
+    ld c, a
+    ld b, 0
+    ld d, b
+    ld e, a
+    dec de
+    add hl, de                  ; ceil(ticks * 1024 / tick_hz)
+    call L2Div16
+    ld bc, (l2_tot_lo)
+    add hl, bc
+    ld (l2_tot_lo), hl
+    ld hl, (l2_tot_hi)
+    jr nc, .hi_ready
+    inc hl
+.hi_ready:
+    ld (l2_tot_hi), hl
+.den_ready:
+    ld bc, 0
+.rate_loop:
+    ld hl, (l2_done_lo)
+    ld de, (l2_tot_lo)
+    or a
+    sbc hl, de
+    push hl
+    ld hl, (l2_done_hi)
+    ld de, (l2_tot_hi)
+    sbc hl, de
+    pop de
+    jr c, .rate_done
+    ld (l2_done_hi), hl
+    ld (l2_done_lo), de
+    inc bc
+    ld a, c
+    cp L2_SPEED_MAX
+    jr c, .rate_loop
+    ld hl, L2_SPEED_MAX
+    ret
+.rate_done:
+    ld a, b
+    or c
+    jr z, .rate_min
+    ld h, b
+    ld l, c
+    ret
+.rate_min:
+    ld hl, #FFFF
+    ret
+.rate_zero:
+    ld hl, 0
+    ld a, (l2_unconf)
+    or a
+    ret z
+.rate_unknown:
+    ld hl, #FF00
+    ret
+
+; -----------------------------------------------------------------------------
+; L2TransferStats — Next UpdateTransferInfoAtTicks computation.
+; In: (L2_ETA_PRODUCT) = nonzero 32-bit ticks, B = Hz, C = manifest_loaded,
+;     HL = &Wifi.session_bytes_lo, DE = &UI.xfer_speed_kbs (4 bytes).
+; Out: Z=1 if done==0 (skip paint); Z=0 if speed and HH:MM:SS written at (DE).
+; -----------------------------------------------------------------------------
+L2TransferStats:
+    ld (l2_sess_ptr), hl
+    ld (l2_dest_ptr), de
+    ld a, b
+    ld (l2_hz), a
+    ld a, c
+    ld (l2_man), a
+
+    ld hl, (L2_FILE_SIZE)
+    ld de, (L2_XFER_REM)
+    or a
+    sbc hl, de
+    ld (l2_done_lo), hl
+    ex de, hl                   ; DE = done_lo; CF preserved
+    ld hl, (L2_FILE_SIZE + 2)
+    ld bc, (L2_XFER_REM + 2)
+    sbc hl, bc
+    ld (l2_done_hi), hl
+    ld a, d
+    or e
+    or h
+    or l
+    ret z                       ; done == 0 -> Z=1
+
+    ld b, 25
+    ld a, (l2_hz)
+    cp 60
+    jr nz, .mul_rate
+    ld b, 30
+.mul_rate:
+    xor a
+    ld h, a : ld l, a : ld d, a : ld e, a
+.rate_mul:
+    push bc
+    ld bc, (l2_done_lo) : add hl, bc : ex de, hl
+    ld bc, (l2_done_hi) : adc hl, bc : ex de, hl
+    adc a, 0
+    pop bc
+    djnz .rate_mul
+    ld (l2_rate_high), a
+    ld (L2_RATE_BYTES), hl
+    ld (L2_RATE_BYTES + 2), de
+
+    ld hl, (L2_ETA_PRODUCT)
+    ld de, (L2_ETA_PRODUCT + 2)
+    xor a
+    ld b, 9
+.den_shift:
+    add hl, hl : rl e : rl d : rla
+    djnz .den_shift
+    jr c, .speed_subone
+    ld (l2_den_high), a
+    ld (l2_tot_lo), hl
+    ld (l2_tot_hi), de
+
+    ld hl, (L2_RATE_BYTES)
+    ld de, (L2_RATE_BYTES + 2)
+    ld bc, (l2_tot_lo)
+    or a : sbc hl, bc
+    ex de, hl
+    ld bc, (l2_tot_hi)
+    sbc hl, bc
+    ld a, (l2_den_high) : ld c, a
+    ld a, (l2_rate_high) : sbc a, c
+    jr c, .speed_subone
+
+    ld hl, (L2_RATE_BYTES)
+    ld de, (L2_RATE_BYTES + 2)
+    ld c, 0
+    ld a, (L2_ETA_PRODUCT)
+    ld b, a
+    add hl, bc
+    ex de, hl
+    ld bc, (L2_ETA_PRODUCT + 1)
+    adc hl, bc
+    ex de, hl
+    ld a, (L2_ETA_PRODUCT + 3) : ld c, a
+    ld a, (l2_rate_high) : adc a, c
+    ld (l2_rem_high), a
+    ld bc, 0
+.speed_div_loop:
+    push bc
+    ld bc, (l2_tot_lo)
+    or a : sbc hl, bc
+    ex de, hl
+    ld bc, (l2_tot_hi)
+    sbc hl, bc
+    ex de, hl
+    ld a, (l2_den_high) : ld c, a
+    ld a, (l2_rem_high) : sbc a, c
+    ld (l2_rem_high), a
+    pop bc
+    jr c, .speed_div_done
+    inc c
+    ld a, c : cp L2_SPEED_MAX : jr c, .speed_div_loop
+.speed_div_done:
+    ld a, c
+    jr .speed_ready
+.speed_subone:
+    xor a
+.speed_ready:
+    ld hl, (l2_dest_ptr)
+    ld (hl), a
+
+    ld a, (l2_man)
+    or a
+    jr z, .eta_file_rem
+    ld hl, (l2_sess_ptr)
+    ld e, (hl) : inc hl : ld d, (hl) : inc hl
+    push hl
+    ld hl, (L2_OP_TOTAL)
+    or a : sbc hl, de
+    ld (l2_tot_lo), hl
+    pop hl
+    ld e, (hl) : inc hl : ld d, (hl)
+    ld hl, (L2_OP_TOTAL + 2)
+    sbc hl, de
+    jr c, .eta_zero
+    ex de, hl
+    ld hl, (l2_tot_lo)
+    jr .eta_rem
+.eta_file_rem:
+    ld hl, (L2_FILE_SIZE)
+    ld de, (L2_FILE_SIZE + 2)
+.eta_rem:
+    ld bc, (l2_done_lo)
+    or a : sbc hl, bc
+    ex de, hl
+    ld bc, (l2_done_hi)
+    sbc hl, bc
+    ex de, hl
+    jr c, .eta_zero
+    call L2CalcEta.with_rate
+    call L2ConvertSeconds32
+    ld d, a
+    ld a, l
+    ld hl, (l2_dest_ptr)
+    inc hl
+    ld (hl), d
+    inc hl
+    ld (hl), a
+    inc hl
+    ld (hl), e
+    or 1                        ; Z=0 (updated)
+    ret
+.eta_zero:
+    ld hl, (l2_dest_ptr)
+    inc hl
+    xor a
+    ld (hl), a : inc hl : ld (hl), a : inc hl : ld (hl), a
+    inc a                       ; Z=0 (updated)
+    ret
+
+; -----------------------------------------------------------------------------
+; L2CalcEta — Exact 64/40 ETA seconds.
+; In: DEHL = remaining, A = rate_high, (L2_ETA_PRODUCT) = ticks,
+;     (L2_RATE_BYTES) = low 32 bits of done * (Hz/2).
+; Out: DEHL = ETA seconds (saturated to #FFFFFFFF on overflow).
+; -----------------------------------------------------------------------------
+L2CalcEta:
+    ld (l2_rate_high), a
+.with_rate:
+    ld (l2_tot_lo), hl : ld (l2_tot_hi), de
+    xor a
+    ld h, a : ld l, a : ld d, a : ld e, a
+    ld b, 32
+.multiply:
+    push bc
+    ld a, (L2_ETA_PRODUCT)
+    rrca
+    jr nc, .shift_product
+    ld bc, (l2_tot_lo)
+    add hl, bc
+    ex de, hl
+    ld bc, (l2_tot_hi)
+    adc hl, bc
+    ex de, hl
+.shift_product:
+    rr d : rr e : rr h : rr l
+    push hl
+    ld hl, L2_ETA_PRODUCT + 3
+    rr (hl) : dec hl
+    rr (hl) : dec hl
+    rr (hl) : dec hl
+    rr (hl)
+    pop hl
+    pop bc
+    djnz .multiply
+
+    xor a
+    ld (l2_rem_high), a
+    call .subtract
+    jr nc, .saturated
+    ld b, 32
+.divide:
+    push bc
+    or a
+    push hl
+    ld hl, L2_ETA_PRODUCT
+    rl (hl) : inc hl
+    rl (hl) : inc hl
+    rl (hl) : inc hl
+    rl (hl)
+    pop hl
+    rl l : rl h : rl e : rl d
+    ld a, (l2_rem_high) : rla : ld (l2_rem_high), a
+    call .subtract
+    jr c, .next
+    ld a, (L2_ETA_PRODUCT)
+    inc a
+    ld (L2_ETA_PRODUCT), a
+.next:
+    pop bc
+    djnz .divide
+    ld hl, (L2_ETA_PRODUCT) : ld de, (L2_ETA_PRODUCT + 2)
+    srl d : rr e : rr h : rr l
+    ret
+.subtract:
+    push hl : push de
+    ld bc, (L2_RATE_BYTES)
+    or a : sbc hl, bc
+    ex de, hl
+    ld bc, (L2_RATE_BYTES + 2)
+    sbc hl, bc
+    ex de, hl
+    ld a, (l2_rate_high) : ld c, a
+    ld a, (l2_rem_high) : sbc a, c
+    jr c, .restore
+    ld (l2_rem_high), a
+    pop bc : pop bc
+    ret
+.restore:
+    pop de : pop hl
+    ret
+.saturated:
+    ld hl, #FFFF : ld d, h : ld e, l
+    ret
+
+; -----------------------------------------------------------------------------
+; L2ConvertSeconds32 — Saturated HH:MM:SS conversion.
+; In: DEHL = unsigned seconds. Out: A = hours (0..99), L = min, E = sec (0..59).
+; -----------------------------------------------------------------------------
+L2ConvertSeconds32:
+    ld a, d
+    or a
+    jr nz, .max
+    ld a, e
+    cp 6
+    jr nc, .max
+    ld d, 100
+    ld bc, -3600
+.hour_loop:
+    add hl, bc
+    jr c, .hour_next
+    ld a, e
+    or a
+    jr z, .hour_done
+    dec e
+.hour_next:
+    dec d
+    jr nz, .hour_loop
+.max:
+    ld a, 99
+    ld l, 59
+    ld e, l
+    ret
+.hour_done:
+    sbc hl, bc
+    ld a, d
+    ld (l2_ticks), a
+    ld bc, 60
+    call L2Div16
+    ld a, (l2_ticks)
+    ld b, a
+    ld a, 100
+    sub b
+    ret
+
+; -----------------------------------------------------------------------------
+; L2UsedDiskQuarters — Occupied quarter-segments on Next.
+; In: A = available quarters (<= 52), HL = &EsxDOS.disk_have_free.
+; Out: A = occupied quarters, CF = 1 when unknown.
+; -----------------------------------------------------------------------------
+L2UsedDiskQuarters:
+    push af
+    ld a, (hl)
+    or a
+    jr z, .unknown
+    ld de, l2_done_lo           ; 8 bytes: disk_free (4) then disk_total (4)
+    inc hl
+    inc hl
+    inc hl
+    ld bc, 8
+    ldir
+    ld a, (l2_tot_hi + 1)
+    or a
+    jr z, .middle
+    ld bc, (l2_tot_hi)
+    ld hl, (l2_done_hi)
+    jr .normalize
+.middle:
+    ld a, (l2_tot_hi)
+    or a
+    jr z, .low
+    ld bc, (l2_tot_lo + 1)
+    ld hl, (l2_done_lo + 1)
+    jr .normalize
+.low:
+    ld bc, (l2_tot_lo)
+    ld hl, (l2_done_lo)
+.normalize:
+    ld a, b
+    and #FC
+    jr nz, .shift
+    ld a, b
+    or c
+    jr z, .zero
+    or a
+    sbc hl, bc
+    jr nc, .zero
+    add hl, bc
+    pop af
+    push af
+    push bc
+    ld c, a
+    ld d, h
+    ld e, c
+    mul d, e
+    ld h, e
+    ld d, l
+    ld e, c
+    mul d, e
+    ld l, 0
+    add hl, de
+    pop bc
+    call L2Div16
+    pop af
+    sub l
+    ret
+.shift:
+    srl b
+    rr c
+    srl h
+    rr l
+    jr .normalize
+.zero:
+    pop af
+    xor a
+    ret
+.unknown:
+    pop af
+    scf
+    ret
 drv_end:
-    ASSERT drv_end <= L2_DRV_ADDR + #2000, "Driver exceeds its page!"
+; Work RAM of the chart and the direct SD write, not part of the file.
+chart_rates     = drv_end               ; KB/s of each column
+chart_marks     = chart_rates + L2_CHART_END ; 1: a failed file's tick
+chart_win_bytes = chart_marks + L2_CHART_END ; 4 bytes: accumulated bytes at last sample
+chart_win_ticks = chart_win_bytes + 4   ; 4 bytes: accumulated active ticks at last sample
+sample_bytes    = chart_win_ticks + 4   ; 4 bytes
+sample_ticks    = sample_bytes + 4      ; 4 bytes
+delta_bytes     = sample_ticks + 4      ; 4 bytes
+delta_ticks     = delta_bytes + 4       ; 4 bytes
+rate_num        = delta_ticks + 4       ; 4 bytes
+rate_den        = rate_num + 4          ; 4 bytes
+half_den        = rate_den + 4          ; 4 bytes
+tmp32           = half_den + 4          ; 4 bytes
+sample_prog     = tmp32 + 4             ; 1 byte
+sample_manifest = sample_prog + 1       ; 1 byte
+sample_sess     = sample_manifest + 1   ; 2 bytes
+l2_size_dest    = sample_sess + 2       ; 2 bytes
+l2_size_whole   = l2_size_dest + 2      ; 2 bytes
+l2_num_started  = l2_size_whole + 2     ; 1 byte
+l2_done_lo      = l2_num_started + 1    ; 2 bytes
+l2_done_hi      = l2_done_lo + 2        ; 2 bytes
+l2_tot_lo       = l2_done_hi + 2        ; 2 bytes
+l2_tot_hi       = l2_tot_lo + 2         ; 2 bytes
+l2_sess_ptr     = l2_tot_hi + 2         ; 2 bytes
+l2_dest_ptr     = l2_sess_ptr + 2       ; 2 bytes
+l2_hz           = l2_dest_ptr + 2       ; 1 byte
+l2_man          = l2_hz + 1             ; 1 byte
+l2_unconf       = l2_man + 1            ; 1 byte
+l2_ticks        = l2_unconf + 1         ; 1 byte
+l2_rate_high    = l2_ticks + 1          ; 1 byte
+l2_den_high     = l2_rate_high + 1      ; 1 byte
+l2_rem_high     = l2_den_high + 1       ; 1 byte
+L2_DRV_RAM_END  = l2_rem_high + 1
+d_partial = L2_DRV_ADDR + #2000 - 512
+d_first = d_partial - 512
+    ASSERT L2_DRV_RAM_END <= d_first && low d_first = 0, "Driver exceeds its page!"
     savebin "next_l2drv.bin", drv_start, drv_end - drv_start

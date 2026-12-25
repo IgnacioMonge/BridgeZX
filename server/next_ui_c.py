@@ -17,7 +17,7 @@ OUTPUT = ROOT / "next_ui_c.inc"
 LV = (0, 36, 73, 109, 146, 182, 219, 255)
 
 BLACK, WHITE = (0, 0, 0), (255, 255, 255)
-NAVY1, NAVY2 = (0, 0, 36), (0, 0, 73)
+NAVY1, NAVY2 = (0, 0, 73), (0, 0, 109)
 RED_BAND, PALE = (73, 0, 0), (255, 219, 146)
 TEXT, MID, DIM, FAINT = (219, 219, 219), (146, 146, 182), (109, 109, 146), (73, 73, 109)
 CYAN, GREEN, RED = (0, 219, 255), (36, 219, 109), (255, 73, 73)
@@ -226,7 +226,8 @@ def build():
         (146, 219, 255),
         (146, 255, 255),
     ]
-    assert len(static) == 0x36, hex(len(static))
+    static.append((0, 0, 36))  # L2_SHADE_ALT, with NAVY1
+    assert len(static) == 0x37, hex(len(static))
     static += [BLACK] * (0x40 - len(static))
     data = {}
     masks = icon_masks()
@@ -246,6 +247,7 @@ def send_palette(static):
     send[0x1D] = SEND_LINE
     send[0x1E:0x26] = gradient(*SEND_CHART)
     send[0x34] = SEND_BAND[9]
+    send[0x36] = SEND_BAND[10]
     return send
 
 

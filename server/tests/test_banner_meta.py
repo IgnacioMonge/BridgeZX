@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 import unittest
 
+from test_sender_execution import SenderCpu
+
 
 SERVER = Path(__file__).resolve().parents[1]
 ROOT = SERVER.parent
@@ -34,14 +36,17 @@ def used_quarters(free: int, total: int, quarters: int) -> int:
     return 0 if not total or free >= total else quarters - free * quarters // total
 
 
-def disk_total_label(total: int) -> str:
+def disk_total_label(total: int, drive: str = "C:>") -> str:
     gb = total >> 21
     if gb >= 1000:
         size = "1TB"
     else:
         size = f"{gb}GB"
     prefix = " " if len(size) == 3 else ""
-    return f"SD:{prefix}{size}".ljust(DISK_BAR_COL64 - DISK_FIELD_COL64)
+    if drive.startswith("hd"):  # the name takes a cell more, the unit one less
+        size = size[:-1]
+        prefix += " "
+    return f"{drive}{prefix}{size}".ljust(DISK_BAR_COL64 - DISK_FIELD_COL64)
 
 
 def disk_bar_glyphs(used: int, segments: int) -> list[int]:
@@ -131,12 +136,25 @@ class TestBannerMeta(unittest.TestCase):
         self.assertEqual(field_col64 + field_cells * 2, field_end_col64)
         self.assertEqual(bar_col64 - field_col64, 8)
         self.assertEqual(bar_col64 + bar_segments, field_end_col64)
-        self.assertEqual(disk_total_label(7 << 21), "SD: 7GB ")
-        self.assertEqual(disk_total_label(32 << 21), "SD:32GB ")
-        self.assertEqual(disk_total_label(128 << 21), "SD:128GB")
-        self.assertEqual(disk_total_label(999 << 21), "SD:999GB")
-        self.assertEqual(disk_total_label(1000 << 21), "SD: 1TB ")
-        self.assertEqual(disk_total_label(1024 << 21), "SD: 1TB ")
+        for gb, on_next, on_classic in (
+            (7, "C:> 7GB ", "hd0  7G "), (32, "C:>32GB ", "hd0 32G "),
+            (128, "C:>128GB", "hd0 128G"), (999, "C:>999GB", "hd0 999G"),
+            (1000, "C:> 1TB ", "hd0  1T "), (1024, "C:> 1TB ", "hd0  1T "),
+        ):
+            for next_uart, drive, label in ((True, "C:>", on_next), (False, "hd0", on_classic)):
+                self.assertEqual(disk_total_label(gb << 21, drive), label)
+                cpu = SenderCpu(next_uart, embedded=True)
+                drawn = bytearray(b" " * 64)
+
+                def put(c, drawn=drawn):
+                    drawn[c.read("UI.font64_col")] = c.r[7]
+
+                cpu.hook("clearDiskUsageField")
+                cpu.hook("drawDiskUsageBar")
+                cpu.hook("UI.drawChar64", put)
+                cpu.write("EsxDOS.disk_total", gb << 21, 4)
+                cpu.run("drawDiskUsage")
+                self.assertEqual(drawn[field_col64:bar_col64].decode(), label)
         self.assertEqual(used_quarters(23 << 21, 32 << 21, 48), 14)
         self.assertEqual(
             disk_bar_glyphs(15, 12),
@@ -174,8 +192,6 @@ class TestBannerMeta(unittest.TestCase):
                     exact = 0 if free >= total else quarters - free * quarters // total
                     self.assertLessEqual(abs(used_quarters(free, total, quarters) - exact), 1)
         self.assertIn("call EsxDOS.usedDiskQuarters", boot)
-        self.assertIn('msg_disk_prefix: db "SD:", 0', boot)
-        self.assertIn('msg_disk_virtual: db "SD:virtual", 0', boot)
         self.assertNotIn("DISK_BAR_ATTR", boot)
 
         bar = boot.split("drawDiskUsageBar:", 1)[1].split("; disk_total contains", 1)[0]
@@ -233,18 +249,13 @@ class TestBannerMeta(unittest.TestCase):
         self.assertLess(query.index("disk_virtual"), query.index("ESX ESX_DOSVERSION"))
         self.assertLess(query.index("disk_total"), query.index("ESX ESX_DOSVERSION"))
         self.assertIn("ESX ESX_DRIVEINFO", esx)
-        drive_info = esx.split("queryDiskUsage:", 1)[1].split(".ok:", 1)[0]
-        self.assertIn(
-            "ld hl, path_buf\n"
-            "    push hl : pop ix             ; external esxDOS calls take pointers in IX\n"
-            "    ESX ESX_DRIVEINFO",
-            drive_info,
-        )
+        # Classic reads the mounted drives of esxDOS (test_classic_drives) into
+        # send_tx_buffer (2 KiB) so many drives never overflow into dir_buffer.
+        drive_info = esx.split("queryDiskUsage:", 1)[1].split("nextDriveEntry:", 1)[0]
+        self.assertIn("ld hl, send_tx_buffer\n    ESX ESX_DRIVEINFO", drive_info)
         self.assertNotIn("dir_buffer", drive_info)
-        classic_usage = esx.split(".store_total:", 1)[1].split("ENDIF", 1)[0]
-        self.assertIn("call refreshDiskFree", classic_usage)
-        self.assertLess(esx.index("refreshDiskFree:"), esx.index("IFDEF NEXT_UART\n; A=unit"))
-        self.assertIn("ESX ESX_P3DOS", esx)
+        # Next asks the driver for the card of the default drive (test_next_drives).
+        self.assertIn("call @L2.Far : db L2E_DRIVE", esx)
         self.assertNotIn("ld sp, dir_buffer", esx)
         platform = boot.split("drawBannerPlatform:", 1)[1].split("drawDiskUsage:", 1)[0]
         # Long-name detection runs once at startup and only on esxDOS 0.9.0+.

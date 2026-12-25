@@ -50,7 +50,7 @@ def _hash_file_blocks(
 ) -> tuple[bytes, int]:
     payload = bytearray() if collect else None
     crc = 0xFFFF
-    for block in _file_blocks(path, chunk_size, expected_size, cancel):
+    for block in file_blocks(path, chunk_size, expected_size, cancel):
         if payload is not None:
             payload.extend(block)
         crc = crc16_ccitt_update(crc, block)
@@ -59,7 +59,7 @@ def _hash_file_blocks(
     return bytes(payload) if payload is not None else b"", crc
 
 
-def _file_blocks(
+def file_blocks(
     path: Union[str, Path],
     chunk_size: int,
     expected_size: int | None,

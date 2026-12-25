@@ -10,22 +10,24 @@ import secrets
 import select
 import socket
 import stat
+import struct
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Collection, Iterator, List, Optional, Sequence, Tuple, TypeVar
 
-from . import constants as C
-from .compression import compressed_blocks
-from .crc import crc16_ccitt_update
+from . import constants as C, versions as V
+from .compression import BLOCK_SIZE, compressed_blocks, iter_packed_blocks
+from .crc import crc16_ccitt_bytes, crc16_ccitt_update, file_blocks
 from .names import (
     RequestedRemoteNames,
     adapt_remote_component,
     adapt_remote_path,
+    format_manifest_file_size,
     format_spectrum_size,
     is_brzx_autoupdate_name,
     leaf_of,
@@ -38,7 +40,9 @@ from .names import (
     validate_remote_path,
 )
 from .protocol import (
+    COMPRESSED_SIZE_FLAG,
     LAIN_HEADER_SIZE,
+    MASKING_NEXT,
     RECEIVED_SENDERS,
     compressed_file_header,
     build_file_frame,
@@ -47,12 +51,15 @@ from .protocol import (
     build_queue_manifest_header,
     count_remote_directories,
     decode_received_name,
+    is_received_ping_header,
     lain_data_header,
     lain_handshake_packet,
     parse_received_file_header,
     parse_received_envelope,
     parse_received_manifest,
     queue_manifest_payload_size,
+    received_file_is_masked,
+    unmask_received,
     validate_queue_manifest_payload,
 )
 from .transport import (
@@ -110,6 +117,25 @@ def _connect_failure(exc: OSError, ip: str, port: int) -> ProbeResult:
     )
 
 
+def _rx_rate(wire: int, ticks: int) -> float:
+    return wire * 50 / (ticks * 1024) if ticks >= 5 else -1.0
+
+
+def _rx_display(wire: int, ticks: int, *, average: bool) -> str:
+    """Match Classic VEL (nearest) and AVG (whole units, denominator rounded up)."""
+    if average and not wire:
+        return "0"
+    if ticks < 5:
+        return "--"
+    if average:
+        rate = wire // ((ticks * 1024 + 49) // 50)
+    elif wire * 50 < ticks * 1024:
+        return "<1"
+    else:
+        rate = (wire * 50 + ticks * 512) // (ticks * 1024)
+    return str(min(99, rate)) if rate else "<1"
+
+
 @dataclass
 class TransferResult:
     ok: bool
@@ -122,6 +148,25 @@ class TransferResult:
     queue_invalid: bool = False
     completed_with_errors: bool = False
     wire_bytes_sent: int | None = None
+    loader_receipt: str | None = None
+    rx_ticks: int | None = None
+
+    @property
+    def rx_display(self) -> str | None:
+        if self.rx_ticks is None or self.wire_bytes_sent is None:
+            return None
+        return _rx_display(self.wire_bytes_sent, self.rx_ticks, average=True)
+
+    @property
+    def speed_kbs(self) -> float:
+        if self.outcome_unknown or not (self.ok or self.completed_with_errors):
+            return -1.0
+        if self.rx_ticks is not None:
+            if self.wire_bytes_sent is None:
+                return -1.0
+            return _rx_rate(self.wire_bytes_sent, self.rx_ticks)
+        count = self.bytes_sent if self.wire_bytes_sent is None else self.wire_bytes_sent
+        return count / self.elapsed_s / 1024 if self.elapsed_s > 0 else -1.0
 
 
 @dataclass(frozen=True)
@@ -149,6 +194,7 @@ class _PreparedBatch:
     manifest_body: bytes | None
     manifest_header: bytes | None = None
     ordinal: int = 0
+    snapshots: dict[int, tuple[Path, int, bool]] = field(default_factory=dict)
 
 
 @dataclass
@@ -157,6 +203,35 @@ class _TransferProgress:
     bytes_prepared: int = 0
     bytes_sent: int = 0
     wire_bytes_sent: int = 0
+    confirmed_wire_bytes: int = 0
+    speed_kbs: float = -1.0
+    rx_ticks: int | None = None
+    rx_display: str | None = None
+
+    def confirm_payload(self) -> None:
+        if self.wire_bytes_sent <= self.confirmed_wire_bytes:
+            return
+        self.confirmed_wire_bytes = self.wire_bytes_sent
+        if self.rx_ticks is not None:
+            return
+        elapsed = time.monotonic() - self.started_at
+        self.speed_kbs = self.confirmed_wire_bytes / elapsed / 1024 if elapsed > 0 else -1.0
+
+    def estimate_payload(self) -> None:
+        """Rate inside a raw file, which has no receipt until its end.
+
+        Bytes that may still wait in the socket buffer are left out. A Classic
+        measurement always wins over this estimate.
+        """
+        if self.rx_ticks is not None and self.rx_display not in {None, "--"}:
+            return
+        left = self.wire_bytes_sent - C.SOCKET_BUFFER_SIZE - C.CHUNK_SIZE
+        elapsed = time.monotonic() - self.started_at
+        rate = left / elapsed / 1024 if elapsed > 0 else -1.0
+        # 2 Mbaud carry 195 KiB/s: above that the peer, an emulator, is buffering.
+        if left > self.confirmed_wire_bytes and 0 < rate < 196:
+            self.speed_kbs = rate
+            self.rx_display = None
 
 
 @dataclass
@@ -225,11 +300,12 @@ class ProgressSnapshot:
     bytes_prepared: int = 0
     bytes_sent: int = 0  # file bytes advanced in the current direction
     bytes_total: int = 0
-    speed_kbs: float = 0.0  # original file bytes advanced / elapsed time
+    speed_kbs: float = 0.0  # wire KiB/s, estimated inside a raw file; -1 unknown
     eta_s: float = -1.0  # -1 unknown
     receive_queue: tuple[tuple[str, str], ...] = ()  # (leaf, displayed size)
     file_size: int = 0  # exact current-file bytes, separate from operation total
     sender: str = ""  # receive queue: "classic" or "next" when the manifest names it
+    rx_display: str | None = None
 
 
 ProgressCb = Callable[[str], None]
@@ -424,7 +500,7 @@ def _receive_file(
         # Only a queued file may sit in the folder its manifest announced.
         (validate_received_leaf if expected is None else validate_received_path)(name)
         if expected is not None:
-            if name != expected[0] or format_spectrum_size(size) != expected[1]:
+            if name != expected[0] or format_manifest_file_size(size) != expected[1]:
                 raise ValueError("File name/size does not match the announced queue")
             if size > expected[4] or (index == total and size != expected[4]):
                 raise ValueError("File size does not match the announced batch total")
@@ -461,6 +537,7 @@ def _receive_file(
         )
         temporary = Path(stream.name)
         crc = 0xFFFF
+        masked = received_file_is_masked(header)
         remaining = size
         next_progress = time.monotonic()
         idle_s = _ms_to_s(idle_timeout_ms)
@@ -490,8 +567,10 @@ def _receive_file(
                     raise InterruptedError("Receiver stopped")
                 raise EOFError("Connection closed before the file was complete")
             idle_deadline = time.monotonic() + idle_s
+            crc = crc16_ccitt_update(crc, block)  # a masked file's covers its bytes as sent
+            if masked:
+                block = unmask_received(block, size - remaining)
             stream.write(block)
-            crc = crc16_ccitt_update(crc, block)
             remaining -= len(block)
             now = time.monotonic()
             if remaining and now >= next_progress:
@@ -665,7 +744,7 @@ def listen_for_files(
                         active_sock.remove(connection)
                 if cancel and cancel():
                     raise InterruptedError("Receiver stopped")
-                if once:
+                if once and result is not None:
                     return result
         finally:
             if active_sock is not None and listener in active_sock:
@@ -678,12 +757,8 @@ def _receive_connection(
     on_result: Callable[[ReceiveResult], None] | None,
     cancel: Callable[[], bool] | None,
     queue_header_timeout_ms: int = C.RECEIVE_QUEUE_HEADER_TIMEOUT_MS,
-) -> ReceiveResult:
-    """A legacy file, or all manifests followed by all files on this one socket.
-
-    Connection ownership correlates the reverse operation. No queue state can
-    leak into another peer's connection or change the forward q3 lifecycle.
-    """
+) -> ReceiveResult | None:
+    """A legacy file, a non-destructive P2P PING probe, or a reverse queue."""
     file_index = 0
     files = global_bytes = advanced_bytes = 0
 
@@ -703,6 +778,14 @@ def _receive_connection(
         sock.settimeout(_ms_to_s(idle_timeout_ms))
         emit(ProgressSnapshot(phase="connecting", message="Spectrum connected — reading transfer…"))
         header = _recv_exact(sock, LAIN_HEADER_SIZE, cancel=cancel)
+        if is_received_ping_header(header):
+            name = decode_received_name(_recv_exact(sock, 4, cancel=cancel), 4)
+            if name != "PING":
+                raise ValueError("Expected PING or queue manifest")
+            reply = f"OK\r\nBRIDGEZX/2 pc {V.CLIENT_VERSION} q3,lfn,u32\r\n".encode("ascii")
+            _send_receive_reply(sock, reply, cancel=cancel)
+            emit(ProgressSnapshot(phase="listening", message="Listening for files…"))
+            return None
         if parse_received_envelope(header)[2] != 0:
             result = _receive_file(
                 sock, directory, idle_timeout_ms=idle_timeout_ms, progress=progress,
@@ -746,8 +829,6 @@ def _receive_connection(
             ):
                 raise ValueError("Queue manifest continuity/totals do not match")
             local_bytes = manifest.local_bytes
-            if local_bytes > count * C.MAX_SINGLE_FILE_BYTES:
-                raise ValueError("Queue exceeds the 2 MiB per-file limit")
             for leaf, _size_text in manifest.entries:
                 validate_received_path(leaf)
                 _receive_folder(directory, leaf)
@@ -772,6 +853,7 @@ def _receive_connection(
                         )
                     folders.add(folder.casefold())
                 names.add(leaf.casefold())
+            accepted = b"OX\r\n" if manifest.op_id == MASKING_NEXT else b"OK\r\n"
             manifests.append((manifest.entries, local_bytes))
             queue.extend(manifest.entries)
             total_bytes += local_bytes
@@ -790,11 +872,11 @@ def _receive_connection(
                 ))
                 if progress:
                     progress(f"Queue: {files} files ({global_bytes} bytes)")
-                sock.sendall(b"OK\r\n")
+                sock.sendall(accepted)
                 break
             if cancel and cancel():
                 raise InterruptedError("Receiver stopped")
-            sock.sendall(b"OK\r\n")
+            sock.sendall(accepted)
             header = _recv_exact(sock, LAIN_HEADER_SIZE, cancel=cancel)
 
         started = time.monotonic()
@@ -877,6 +959,7 @@ def _recv_reply(
     *,
     cancel: Optional[Callable[[], bool]] = None,
     pending_reply: bytearray | None = None,
+    on_ticks: Callable[[int], None] | None = None,
 ) -> str:
     """Wait for Spectrum reply and retain the failure boundary."""
     if cancel and cancel():
@@ -921,6 +1004,27 @@ def _recv_reply(
             raw.clear()
             continue
         raw.extend(data)
+        if on_ticks is not None:
+            # rx1 file OK/ER carry four opaque bytes, even if they look like CA.
+            if raw == b"CA\r\n":
+                return "cancelled"
+            if len(raw) < 8:
+                continue
+            unit, tail = bytes(raw[:4]), bytes(raw[8:])
+            if unit not in (b"OK\r\n", b"ER\r\n") or not b"CA\r\n".startswith(tail):
+                contaminated = True
+                continue
+            if tail and len(tail) < 4:
+                continue
+            if pending_reply is not None:
+                pending_reply.extend(tail)
+            on_ticks(int.from_bytes(raw[4:8], "little"))
+            return reply_outcomes[unit]
+        # The same damaged ends as _PROBE_METADATA_RE. Text replies only: rx1
+        # above carries binary bytes.
+        raw = raw.replace(b"\r\r", b"\r\n")
+        for unit in (b"OK", b"ER", b"CA"):
+            raw = raw.replace(unit + unit[1:] * 2, unit + b"\r\n")
         # Binary ACK is an exact initial raw reply unit.  Any prior or
         # trailing byte makes it foreign data, never an embedded ACK marker.
         if raw == b"\x06":
@@ -955,8 +1059,11 @@ def _recv_reply(
         raw.clear()
 
 
+# A KS3 with ESP-AT 1.2.0.0 at 2 Mbaud repeats a byte over the last one or two:
+# CR CR 48 times and "inactiveee" 12 times in 150 replies, 2026-12-22.
 _PROBE_METADATA_RE = re.compile(
-    rb"\AOK\r\nBRIDGEZX/(\d+) (classic|next) (\d+(?:\.\d+)+)(?: ([a-z0-9,]+))?\r\n\Z"
+    rb"\AOK\r\nBRIDGEZX/(\d+) (classic|next) (\d+(?:\.\d+)+)"
+    rb"(?:(?: ([a-z0-9,]+))?\r[\r\n]| ([a-z0-9,]*([a-z0-9]))\6\6)\Z"
 )
 
 
@@ -974,7 +1081,8 @@ def _parse_probe_identity(
     generation = int(match.group(1))
     target = match.group(2).decode("ascii")
     version = match.group(3).decode("ascii")
-    capabilities = frozenset((match.group(4) or b"").decode("ascii").split(","))
+    listed = match.group(4) or match.group(5) or b""
+    capabilities = frozenset(listed.decode("ascii").split(","))
     capabilities = capabilities - {""}
     if generation != 2:
         return False, generation, target, version, capabilities | {"manual-install"}
@@ -1109,6 +1217,26 @@ def _send_all(
     )
 
 
+@contextmanager
+def _snapshot_groups(
+    path: Path, size: int, cancel: Callable[[], bool] | None,
+) -> Iterator[Iterator[bytes]]:
+    with closing(file_blocks(path, BLOCK_SIZE, size, cancel)) as segments:
+        yield iter_packed_blocks(segments, grouped=True)
+
+
+def _z2_saves_half(path: Path, size: int, cancel: Callable[[], bool] | None) -> bool:
+    # Decide before connecting. Re-encode one group at a time from the same
+    # snapshot during send, keeping RAW available without a second temp file.
+    remaining = size // 2
+    with _snapshot_groups(path, size, cancel) as groups:
+        for group in groups:
+            remaining -= len(group)
+            if remaining < 0:
+                return False
+    return True
+
+
 def _send_file_payload(
     sock: socket.socket,
     path: Path,
@@ -1167,7 +1295,7 @@ def _send_file_payload(
 
 def _send_flow_controlled_payload(
     sock: socket.socket,
-    payload: bytes,
+    payload: bytes | Path,
     *,
     expected_size: int,
     stall_timeout_s: float,
@@ -1175,15 +1303,21 @@ def _send_flow_controlled_payload(
     block_bytes: int = C.LEGACY_FLOW_BLOCK_BYTES,
     wait_for_credit: bool = False,
     on_chunk: Optional[Callable[[int], None]] = None,
+    on_ack: Optional[Callable[[], None]] = None,
     cancel: Optional[Callable[[], bool]] = None,
     pending_reply: bytearray | None = None,
 ) -> None:
-    """Send q3f blocks; every non-final block must be durably acknowledged."""
-    if len(payload) != expected_size:
+    """Send q3f blocks; each one waits for a credit, which may precede the SD write."""
+    if (payload.stat().st_size if isinstance(payload, Path) else len(payload)) != expected_size:
         raise _LocalFileChanged(
             f"payload changed during transfer (expected {expected_size} bytes)"
         )
-    view = memoryview(payload)
+    blocks = (
+        file_blocks(payload, block_bytes, expected_size, cancel)
+        if isinstance(payload, Path) else
+        (memoryview(payload)[offset:offset + block_bytes]
+         for offset in range(0, expected_size, block_bytes))
+    )
     if wait_for_credit:
         reply = _recv_reply(
             sock, ack_timeout_s, cancel=cancel, pending_reply=pending_reply
@@ -1192,27 +1326,31 @@ def _send_flow_controlled_payload(
             raise InterruptedError("Transfer cancelled on Spectrum")
         if reply != "ok":
             raise ConnectionError(f"Flow-control credit unavailable ({reply})")
-    for offset in range(0, len(view), block_bytes):
-        end = min(offset + block_bytes, len(view))
-        _send_all(
-            sock,
-            view[offset:end],
-            stall_timeout_s=stall_timeout_s,
-            on_chunk=on_chunk,
-            cancel=cancel,
-            pending_reply=pending_reply,
-        )
-        _fault_pace("payload", end - offset)
-        if end < len(view):
-            reply = _recv_reply(
-                sock, ack_timeout_s, cancel=cancel, pending_reply=pending_reply
+    sent = 0
+    with closing(blocks):
+        for block in blocks:
+            sent += len(block)
+            _send_all(
+                sock,
+                block,
+                stall_timeout_s=stall_timeout_s,
+                on_chunk=on_chunk,
+                cancel=cancel,
+                pending_reply=pending_reply,
             )
-            if reply == "cancelled":
-                raise InterruptedError("Transfer cancelled on Spectrum")
-            if reply != "ok":
-                raise ConnectionError(
-                    f"Flow-control acknowledgement unavailable ({reply})"
+            _fault_pace("payload", len(block))
+            if sent < expected_size:
+                reply = _recv_reply(
+                    sock, ack_timeout_s, cancel=cancel, pending_reply=pending_reply
                 )
+                if reply == "cancelled":
+                    raise InterruptedError("Transfer cancelled on Spectrum")
+                if reply != "ok":
+                    raise ConnectionError(
+                        f"Flow-control acknowledgement unavailable ({reply})"
+                    )
+                if on_ack is not None:
+                    on_ack()
 
 
 def probe(
@@ -1445,7 +1583,7 @@ def _validate_transfer_file(path: Path) -> int:
     if not stat.S_ISREG(stat_result.st_mode) or size <= 0:
         raise ValueError(f"{path.name} is empty or unavailable")
     if size > C.MAX_SINGLE_FILE_BYTES:
-        raise ValueError(f"{path.name} exceeds {C.MAX_SINGLE_FILE_MB:g} MB limit")
+        raise ValueError(f"{path.name} exceeds the {C.MAX_SINGLE_FILE_BYTES:,}-byte protocol limit")
     return size
 
 
@@ -1712,34 +1850,60 @@ def _validated_queue_sizes(paths: Sequence[Path]) -> list[int]:
         raise ValueError("No files to send")
     if len(paths) > C.MAX_QUEUE_FILES:
         raise ValueError(f"Queue limit is {C.MAX_QUEUE_FILES} files")
-    return [_validate_transfer_file(path) for path in paths]
+    sizes = [_validate_transfer_file(path) for path in paths]
+    if sum(sizes) > C.MAX_SINGLE_FILE_BYTES:
+        raise ValueError(f"Queue exceeds the {C.MAX_SINGLE_FILE_BYTES:,}-byte protocol limit")
+    return sizes
 
 
-def validate_server_payload(path: str | Path, *, target: str | None = None) -> None:
-    """Reject files that cannot be loaded as a BridgeZX server payload."""
+_PAIR_RECORD = struct.Struct("<4sHH8s")  # magic, loader size, CRC16, update ticket
+_SECTION_ENTRY = struct.Struct("<BBHHHHH")  # id, flags, file_off, disk, addr, raw, crc16
+_TICKET_OFFSET = C.BRZX_PAYLOAD_PREFIX_BYTES + _PAIR_RECORD.size - 8
+
+
+def validate_server_payload(
+    path: str | Path,
+    *,
+    target: str | None = None,
+    expected_capabilities: Collection[str] = (),
+) -> tuple[int, int] | None:
+    """Validate a BRX2/BRN2 container and return its companion loader's (size, CRC)."""
     payload = Path(path)
     size = payload.stat().st_size
     if size < C.BRZX_PAYLOAD_HEADER_BYTES:
         raise ValueError(
             f"{payload.name} is shorter than the {C.BRZX_PAYLOAD_HEADER_BYTES}-byte "
-            "BridgeZX header"
+            "BridgeZX container header"
         )
-    with payload.open("rb") as stream:
-        header = stream.read(C.BRZX_PAYLOAD_HEADER_BYTES)
-    if len(header) != C.BRZX_PAYLOAD_HEADER_BYTES:
-        raise ValueError(f"{payload.name} has a truncated BridgeZX header")
+    max_cap = max(C.BRZX_PAYLOAD_MAX_BYTES, C.BRZXN_PAYLOAD_MAX_BYTES)
+    if size > max_cap:
+        raise ValueError(
+            f"{payload.name} exceeds the {max_cap}-byte BridgeZX server limit"
+        )
+    data = payload.read_bytes()
+    if len(data) != size:
+        raise ValueError(f"{payload.name} changed size while being validated")
+    header = data[: C.BRZX_PAYLOAD_PREFIX_BYTES]
+    record = data[
+        C.BRZX_PAYLOAD_PREFIX_BYTES : C.BRZX_PAYLOAD_PREFIX_BYTES + _PAIR_RECORD.size
+    ]
     signature = header[3:7]
-    if signature not in (b"BRX1", b"BRN1"):
+    if signature in (b"BRX1", b"BRN1"):
+        raise ValueError(
+            f"{payload.name} uses the legacy {signature.decode()} format; "
+            "install a matching BRX2/BRN2 build on the SD card first"
+        )
+    if signature not in (b"BRX2", b"BRN2"):
         raise ValueError(f"{payload.name} is not a BridgeZX/BridgeNext server payload")
     if target is not None:
-        expected = {"classic": b"BRX1", "next": b"BRN1"}[target]
+        expected = {"classic": b"BRX2", "next": b"BRN2"}[target]
         if signature != expected:
             raise ValueError(
                 f"{payload.name} is for the wrong target: {target} requires {expected.decode()}"
             )
     max_size = (
         C.BRZXN_PAYLOAD_MAX_BYTES
-        if signature == b"BRN1"
+        if signature == b"BRN2"
         else C.BRZX_PAYLOAD_MAX_BYTES
     )
     if size > max_size:
@@ -1751,17 +1915,104 @@ def validate_server_payload(path: str | Path, *, target: str | None = None) -> N
         raise ValueError(
             f"{payload.name} declares {declared_size} bytes but contains {size}"
         )
-    entry = int.from_bytes(header[1:3], "little")
-    entry_min = C.BRZX_PAYLOAD_ADDRESS + C.BRZX_PAYLOAD_HEADER_BYTES
-    entry_max = C.BRZX_PAYLOAD_ADDRESS + declared_size
-    if header[0] != 0xC3 or not entry_min <= entry < entry_max:
+    if header[0] != 0xC3:
         raise ValueError(f"{payload.name} has an invalid BridgeZX entry point")
+    companion = None
+    if record.startswith(b"BLD1"):
+        if len(record) != _PAIR_RECORD.size:
+            raise ValueError(f"{payload.name} has an incomplete loader record")
+        _, length, crc, ticket = _PAIR_RECORD.unpack(record)
+        # Never replay a paired image copied back from the Spectrum via a bare send.
+        if (
+            ticket != bytes(8)
+            and "pair" + ticket.decode("ascii") not in expected_capabilities
+        ):
+            raise ValueError(
+                "This image already carries an update ticket. Use the original build."
+            )
+        companion = length, crc
+
+    sec_count = data[C.BRZX_PAYLOAD_HEADER_BYTES - 2]
+    if not 1 <= sec_count <= C.BRZX_MAX_SECTIONS:
+        raise ValueError(f"{payload.name} has an invalid section count ({sec_count})")
+    header_size = C.BRZX_PAYLOAD_HEADER_BYTES + sec_count * C.BRZX_SECTION_ENTRY_BYTES
+    if (
+        header_size > size
+        or header_size > C.BRZX_PAYLOAD_CORE_ADDRESS - C.BRZX_PAYLOAD_ADDRESS
+    ):
+        raise ValueError(f"{payload.name} has a truncated section table")
+
+    ram_ceiling = C.BRZX_PAYLOAD_ADDRESS + (
+        C.BRZXN_PAYLOAD_RAM_MAX_BYTES
+        if signature == b"BRN2"
+        else C.BRZX_PAYLOAD_RAM_MAX_BYTES
+    )
+    expected_flags = (
+        {0: 0x02, 1: 0x04, 2: 0x08, 5: 0x02}
+        if signature == b"BRN2"
+        else {0: 0x02, 1: 0x04, 2: 0x08, 3: 0x04, 4: 0x10}
+    )
+    entry = int.from_bytes(header[1:3], "little")
+    core_bounds: tuple[int, int] | None = None
+    seen_ids: set[int] = set()
+    parsed_sections: list[tuple[int, int, int, int, int]] = []
+    for idx in range(sec_count):
+        off = C.BRZX_PAYLOAD_HEADER_BYTES + idx * C.BRZX_SECTION_ENTRY_BYTES
+        sec_id, sec_flags, file_off, disk_size, load_addr, raw_size, sec_crc = (
+            _SECTION_ENTRY.unpack_from(data, off)
+        )
+        if sec_id not in expected_flags:
+            raise ValueError(f"{payload.name} has unknown section id {sec_id}")
+        if sec_id in seen_ids:
+            raise ValueError(f"{payload.name} has duplicate section id {sec_id}")
+        if (sec_flags & ~0x01) != expected_flags[sec_id]:
+            raise ValueError(
+                f"{payload.name} section {sec_id} has invalid flags 0x{sec_flags:02X}"
+            )
+        seen_ids.add(sec_id)
+        if file_off < header_size or file_off + disk_size > size:
+            raise ValueError(f"{payload.name} section {sec_id} exceeds file bounds")
+        if sec_flags & 0x01:
+            if disk_size == 0 or disk_size >= raw_size:
+                raise ValueError(
+                    f"{payload.name} compressed section {sec_id} has invalid sizes"
+                )
+            ram_end = load_addr + raw_size + C.BRZX_ZX0_INPLACE_DELTA
+        else:
+            if disk_size != raw_size:
+                raise ValueError(
+                    f"{payload.name} uncompressed section {sec_id} length mismatch"
+                )
+            ram_end = load_addr + raw_size
+        if load_addr < C.BRZX_PAYLOAD_CORE_ADDRESS or ram_end > ram_ceiling:
+            raise ValueError(f"{payload.name} section {sec_id} exceeds RAM bounds")
+        actual_crc = crc16_ccitt_bytes(data[file_off : file_off + disk_size])
+        if actual_crc != sec_crc:
+            raise ValueError(f"{payload.name} section {sec_id} CRC mismatch")
+        if sec_id == 0:
+            core_bounds = (load_addr, load_addr + raw_size)
+        parsed_sections.append((sec_id, sec_flags, load_addr, load_addr + raw_size, ram_end))
+    for mode_mask in (0x02 | 0x04, 0x02 | 0x08):
+        loaded: list[tuple[int, int, int]] = []
+        for sec_id, sec_flags, load_addr, raw_end, ram_end in parsed_sections:
+            if not (sec_flags & mode_mask):
+                continue
+            for prev_id, prev_start, prev_raw_end in loaded:
+                if not (ram_end <= prev_start or prev_raw_end <= load_addr):
+                    raise ValueError(
+                        f"{payload.name} section {sec_id} overlaps section {prev_id}"
+                    )
+            loaded.append((sec_id, load_addr, raw_end))
+    if core_bounds is None or not core_bounds[0] <= entry < core_bounds[1]:
+        raise ValueError(f"{payload.name} has an invalid BridgeZX entry point")
+    return companion
 
 
 def validate_transfer_plan(
     paths: Sequence[Path],
     name_map: dict[str, str],
     target: str | None = None,
+    expected_capabilities: Collection[str] = (),
 ) -> None:
     """Keep reserved BRZX autoupdate solo (exact leaf BRZX, no '/')."""
     updates = [path for path in paths if is_brzx_autoupdate_name(name_map[str(path)])]
@@ -1769,9 +2020,12 @@ def validate_transfer_plan(
         return
     if len(paths) != 1 or len(updates) != 1:
         raise ValueError("BRZX autoupdate must be sent alone")
-    validate_server_payload(updates[0], target=target)
+    validate_server_payload(
+        updates[0], target=target, expected_capabilities=expected_capabilities
+    )
 
 
+_LARGE_FILE_MESSAGE = "Update the Spectrum server to transfer files larger than 2 MiB"
 _MANIFEST_REJECTED_MESSAGE = "Server rejected the transfer setup; update the server and retry"
 
 
@@ -1909,6 +2163,7 @@ def _run_prepared_batch(
     expected_capabilities: Collection[str],
     handshake_target: str | None = None,
     require_long_names: bool = False,
+    require_large_files: bool = False,
 ) -> _BatchOutcome:
     """Run one complete handshake/connection/manifest/files lifecycle."""
     batch_file_total = len(batch.paths)
@@ -1977,11 +2232,25 @@ def _run_prepared_batch(
 
         stall_s = _ms_to_s(stall_timeout_ms)
         ack_s = _ms_to_s(wait_ack_timeout_ms)
+        flow_controlled = bool(C.FLOW_CONTROL_CAPABILITIES.intersection(capabilities or ()))
+        flow_ack_s = _ms_to_s(min(wait_ack_timeout_ms, C.FLOW_ACK_TIMEOUT_MS))
         flow_block_bytes = (
             C.LEGACY_FLOW_1K_BLOCK_BYTES
             if "q3f1k" in (capabilities or ())
             else C.LEGACY_FLOW_BLOCK_BYTES
         )
+        # Both files of an update keep the small blocks: they must always get through.
+        allow_large_blocks = (
+            "q3f1k" in (capabilities or ())
+            and not is_update
+            and batch.remote_names[0] not in STAGED_LOADER.values()
+        )
+        if allow_large_blocks and C.FLOW_16K_CAPABILITY in capabilities:
+            file_block_bytes, file_block_marker = C.FLOW_16K_BLOCK_BYTES, b"FC"
+        elif allow_large_blocks and C.FLOW_2K_CAPABILITY in capabilities:
+            file_block_bytes, file_block_marker = C.FLOW_2K_BLOCK_BYTES, b"FB"
+        else:
+            file_block_bytes, file_block_marker = flow_block_bytes, None
         if _cancelled():
             raise InterruptedError("Transfer cancelled")
 
@@ -1989,10 +2258,19 @@ def _run_prepared_batch(
             raise _HandshakeMismatch(
                 "Server does not advertise BRXQ v3; install the matching server payload"
             )
+        if require_large_files and "u32" not in capabilities:
+            raise _HandshakeMismatch(_LARGE_FILE_MESSAGE)
+        classic_z1 = handshake_target == "classic" and "z1" in (capabilities or ())
         if require_long_names and C.LONG_NAMES_CAPABILITY not in (capabilities or ()):
             # The connected receiver must still accept the planned long names.
             raise _HandshakeMismatch("Server no longer stores long names; probe it again")
 
+        timed = not is_update and handshake_target == "classic" and "rx1" in capabilities
+        if timed and batch.ordinal == 1:
+            progress_state.rx_ticks = 0
+            progress_state.rx_display = "--"
+        elif not timed:
+            progress_state.rx_ticks = progress_state.rx_display = None
         setup_reply = "ok"
         pending_reply = bytearray()
         # BRZX is the sole control transfer that skips the queue setup frame.
@@ -2008,7 +2286,7 @@ def _run_prepared_batch(
                 if total_payload
                 else 0,
             )
-            if C.FLOW_CONTROL_CAPABILITIES.intersection(capabilities or ()):
+            if flow_controlled:
                 _send_all(
                     sock,
                     manifest_header,
@@ -2021,7 +2299,7 @@ def _run_prepared_batch(
                     batch.manifest_body,
                     expected_size=len(batch.manifest_body),
                     stall_timeout_s=stall_s,
-                    ack_timeout_s=ack_s,
+                    ack_timeout_s=flow_ack_s,
                     block_bytes=flow_block_bytes,
                     wait_for_credit="q3f1k" in (capabilities or ()),
                     cancel=cancel,
@@ -2082,17 +2360,29 @@ def _run_prepared_batch(
                 )
 
             payload_snapshot: list[bytes] = []
+            packed_source = None
             try:
-                header, plen, crc = build_file_frame(
-                    path,
-                    spectrum_name=leaf_of(spectrum_name),
-                    index=local_index,
-                    total=batch_file_total,
-                    expected_size=expected_size,
-                    on_chunk=on_prepare,
-                    cancel=cancel,
-                    payload_out=payload_snapshot,
-                )
+                snapshot = batch.snapshots.get(local_index)
+                if snapshot is not None:
+                    snapshot_path, crc, saves_half = snapshot
+                    if saves_half and classic_z1 and "z2" in capabilities:
+                        packed_source = _snapshot_groups(snapshot_path, expected_size, cancel)
+                    plen = expected_size
+                    header = lain_data_header(
+                        plen, crc, index=local_index, total=batch_file_total,
+                        name=leaf_of(spectrum_name), classic_z1=classic_z1,
+                    )
+                else:
+                    header, plen, crc = build_file_frame(
+                        path,
+                        spectrum_name=leaf_of(spectrum_name),
+                        index=local_index,
+                        total=batch_file_total,
+                        expected_size=expected_size,
+                        on_chunk=on_prepare,
+                        cancel=cancel,
+                        payload_out=payload_snapshot,
+                    )
             except OSError as exc:
                 return _BatchOutcome(
                     False,
@@ -2129,15 +2419,18 @@ def _run_prepared_batch(
                         int(override) & 0xFFFF,
                         index=local_index,
                         total=batch_file_total,
-                        name=leaf_of(spectrum_name),
+                        name=leaf_of(spectrum_name), classic_z1=classic_z1,
                     )
-            packed_blocks = (
-                compressed_blocks(payload_snapshot[0], grouped='z2' in (capabilities or ()), cancel=cancel)
-                if not is_update and "z1" in (capabilities or ())
-                else []
-            )
-            if packed_blocks:
+            if payload_snapshot and not is_update and "z1" in (capabilities or ()):
+                blocks = compressed_blocks(payload_snapshot[0], grouped="z2" in capabilities, cancel=cancel)
+                if blocks:
+                    packed_source = nullcontext(blocks)
+            if packed_source is not None:
                 header = compressed_file_header(header)
+            if timed:
+                header = header[:10] + b"R" + header[11:]  # FN/FL -> RN/RL
+            if file_block_marker is not None:
+                header = header[:10] + file_block_marker + header[12:]
             report(
                 f"File {global_index}/{total_files}: {spectrum_name} ({plen} bytes)",
                 phase="file",
@@ -2157,37 +2450,41 @@ def _run_prepared_batch(
             )
             _fault_pace("header", len(header))
             file_payload_start = progress_state.bytes_sent
+            file_wire_start = progress_state.wire_bytes_sent
+            prior_ticks = progress_state.rx_ticks
+
+            def record_ticks(ticks: int) -> None:
+                if prior_ticks is None:
+                    return
+                # Credits are cumulative within this file, never deltas.
+                progress_state.rx_ticks = prior_ticks + ticks
+                wire = progress_state.wire_bytes_sent - file_wire_start
+                if ticks >= 5 and wire:
+                    progress_state.speed_kbs = _rx_rate(wire, ticks)
+                    progress_state.rx_display = _rx_display(wire, ticks, average=False)
+
             awaiting_reply = False
 
-            def on_payload(
-                count: int,
-                wire_count: int | None = None,
+            def report_payload(
+                notify=report,
                 _name=spectrum_name,
                 _idx=global_index,
-                _plen=plen,
             ) -> None:
-                nonlocal awaiting_reply
-                progress_state.bytes_sent += count
-                progress_state.wire_bytes_sent += (
-                    count if wire_count is None else wire_count
-                )
-                if progress_state.bytes_sent - file_payload_start >= _plen:
-                    awaiting_reply = True
                 elapsed = max(0.001, time.monotonic() - progress_state.started_at)
-                speed = progress_state.bytes_sent / elapsed
+                speed = progress_state.speed_kbs
                 percent = (
                     int(progress_state.bytes_sent * 100 / total_payload)
                     if total_payload
                     else 100
                 )
                 remain = max(0, total_payload - progress_state.bytes_sent)
-                eta = remain / speed if speed > 0 else -1.0
-                speed_text = (
-                    "<0.1"
-                    if 0.0 < speed / 1024.0 < 0.1
-                    else f"{speed / 1024:.1f}"
+                rate = progress_state.bytes_sent / elapsed
+                eta = remain / rate if rate > 0 else -1.0
+                speed_text = progress_state.rx_display or (
+                    "--" if speed < 0 else
+                    "<0.1" if 0.0 < speed < 0.1 else f"{speed:.1f}"
                 )
-                report(
+                notify(
                     f"[{percent:3d}%] {_idx}/{total_files} {_name}  "
                     f"{progress_state.bytes_sent}/{total_payload} B  "
                     f"{speed_text} KB/s",
@@ -2196,46 +2493,59 @@ def _run_prepared_batch(
                     file_index=_idx,
                     file_name=_name,
                     file_status="sending",
-                    speed_kbs=speed / 1024.0,
+                    speed_kbs=speed,
                     eta_s=eta,
                 )
 
+            def on_payload(count: int, wire_count: int | None = None) -> None:
+                nonlocal awaiting_reply
+                progress_state.bytes_sent += count
+                progress_state.wire_bytes_sent += count if wire_count is None else wire_count
+                if progress_state.bytes_sent - file_payload_start >= plen:
+                    awaiting_reply = True
+                progress_state.estimate_payload()
+                report_payload()
+
             try:
-                if packed_blocks:
-                    for block in packed_blocks:
-                        credit = _recv_reply(
-                            sock, ack_s, cancel=cancel, pending_reply=pending_reply
-                        )
-                        if credit == "cancelled":
-                            raise InterruptedError("Transfer cancelled on Spectrum")
-                        if credit != "ok":
-                            raise ConnectionError(f"Compression credit unavailable ({credit})")
-                        _send_all(
-                            sock,
-                            block,
-                            stall_timeout_s=stall_s,
-                            cancel=cancel,
-                            pending_reply=pending_reply,
-                        )
-                        on_payload(int.from_bytes(block[2:4], 'little'), len(block))
-                        _fault_pace("payload", len(block))
-                elif C.FLOW_CONTROL_CAPABILITIES.intersection(capabilities or ()):
+                if packed_source is not None:
+                    with packed_source as groups:
+                        for block in groups:
+                            credit = _recv_reply(
+                                sock, ack_s, cancel=cancel, pending_reply=pending_reply,
+                                on_ticks=record_ticks if timed else None,
+                            )
+                            if credit == "cancelled":
+                                raise InterruptedError("Transfer cancelled on Spectrum")
+                            if credit != "ok":
+                                raise ConnectionError(f"Compression credit unavailable ({credit})")
+                            progress_state.confirm_payload()
+                            _send_all(
+                                sock,
+                                block,
+                                stall_timeout_s=stall_s,
+                                cancel=cancel,
+                                pending_reply=pending_reply,
+                            )
+                            on_payload(int.from_bytes(block[2:4], 'little'), len(block))
+                            _fault_pace("payload", len(block))
+                elif flow_controlled:
                     _send_flow_controlled_payload(
                         sock,
-                        payload_snapshot[0],
+                        snapshot_path if snapshot is not None else payload_snapshot[0],
                         expected_size=plen,
                         stall_timeout_s=stall_s,
-                        ack_timeout_s=ack_s,
-                        block_bytes=flow_block_bytes,
+                        ack_timeout_s=flow_ack_s,
+                        block_bytes=file_block_bytes,
                         wait_for_credit="q3f1k" in (capabilities or ()),
                         on_chunk=on_payload,
+                        on_ack=progress_state.confirm_payload,
                         cancel=cancel,
                         pending_reply=pending_reply,
                     )
                 else:
                     _send_file_payload(
                         sock,
-                        path,
+                        snapshot_path if snapshot is not None else path,
                         expected_size=plen,
                         stall_timeout_s=stall_s,
                         on_chunk=on_payload,
@@ -2245,7 +2555,9 @@ def _run_prepared_batch(
                     )
                 awaiting_reply = True
                 reply = _recv_reply(
-                    sock, ack_s, cancel=cancel, pending_reply=pending_reply
+                    sock, flow_ack_s if flow_controlled else ack_s,
+                    cancel=cancel, pending_reply=pending_reply,
+                    on_ticks=record_ticks if timed else None,
                 )
             except KeyboardInterrupt:
                 if awaiting_reply:
@@ -2271,13 +2583,17 @@ def _run_prepared_batch(
                     return unknown_result(spectrum_name)
                 raise
 
+            if reply in {"ok", "er"}:
+                progress_state.confirm_payload()
+                report_payload(report_outcome)
+
             if reply == "ok":
                 awaiting_reply = False
                 if is_update:
                     files_ok += 1
                     try:
                         report(
-                            "Update installed; waiting for server restart...",
+                            "Payload accepted. Waiting for server restart...",
                             phase="handshaking",
                             file_index=global_index,
                             file_name=spectrum_name,
@@ -2287,7 +2603,7 @@ def _run_prepared_batch(
                     except InterruptedError:
                         return unknown_result(
                             spectrum_name,
-                            "Update installed; server reachability after delivery "
+                            "Payload accepted. Server reachability after delivery "
                             "unconfirmed (the new server could not be verified)",
                         )
                     if active_sock is not None:
@@ -2308,30 +2624,35 @@ def _run_prepared_batch(
                     except InterruptedError:
                         return unknown_result(
                             spectrum_name,
-                            "Update installed; server reachability after delivery "
+                            "Payload accepted. Server reachability after delivery "
                             "unconfirmed (verification cancelled)",
                         )
                     except KeyboardInterrupt:
                         raise KeyboardInterrupt(
-                            "Update installed; verification interrupted"
+                            "Payload accepted. Verification interrupted"
                         ) from None
                     if ready.status is not ProbeStatus.READY:
+                        if ready.target:
+                            return unknown_result(
+                                spectrum_name,
+                                "Payload accepted. The server replied without the required capabilities.",
+                            )
                         return unknown_result(
                             spectrum_name,
-                            "Update installed; server reachability after delivery "
+                            "Payload accepted. Server reachability after delivery "
                             "unconfirmed (the new server could not be verified)",
                         )
                     if expected_target is not None and ready.target != expected_target:
                         return unknown_result(
                             spectrum_name,
-                            "Update installed; server target after restart is unconfirmed",
+                            "Payload accepted. Server target after restart is unconfirmed",
                         )
                     if expected_version is not None and not _same_server_version(
                         ready.version, expected_version
                     ):
                         return unknown_result(
                             spectrum_name,
-                            "Update installed; server version after restart is unconfirmed",
+                            "Payload accepted. Server version after restart is unconfirmed",
                         )
                 else:
                     files_ok += 1
@@ -2461,6 +2782,8 @@ def send_queue(
     ``long_names`` reports the caller's probe; without ``target`` the probe
     made here decides whether Classic stores long names.
     """
+    # One clock includes planning, any in-engine probe and every file reply.
+    state = _TransferProgress(time.monotonic())
     ip = ip.strip()
     if not validate_ip(ip):
         return TransferResult(False, "Invalid IP address")
@@ -2511,6 +2834,7 @@ def send_queue(
                     max_len=C.MAX_REL_PATH_LEN,
                 )
         sizes = _validated_queue_sizes(file_paths)
+        large_files = any(size > C.LEGACY_MAX_FILE_BYTES for size in sizes)
     except InterruptedError:
         raise
     except (OSError, ValueError) as exc:
@@ -2520,13 +2844,17 @@ def send_queue(
             queue_invalid=True,
         )
 
+    can_try_z2 = True
     if target is None:
         identity = probe(ip, port=port, cancel=cancel)
         if identity.status is not ProbeStatus.READY:
             return TransferResult(False, identity.message)
         if identity.target not in {"classic", "next"}:
             return TransferResult(False, "Server target is unknown")
+        if large_files and "u32" not in identity.capabilities:
+            return TransferResult(False, _LARGE_FILE_MESSAGE)
         target = identity.target
+        can_try_z2 = {"z1", "z2"} <= identity.capabilities
         long_names = C.LONG_NAMES_CAPABILITY in identity.capabilities
     if expected_target is not None and target != expected_target:
         return TransferResult(
@@ -2549,7 +2877,9 @@ def send_queue(
             str(path): remote
             for path, remote in zip(file_paths, requested_names)
         }
-        validate_transfer_plan(file_paths, logical_name_map, target=target)
+        validate_transfer_plan(
+            file_paths, logical_name_map, target, expected_capabilities
+        )
         total_files = len(file_paths)
         total_payload = sum(sizes)
         is_update = total_files == 1 and is_brzx_autoupdate_name(requested_names[0])
@@ -2634,7 +2964,6 @@ def send_queue(
 
     log = progress or (lambda _m: None)
     info = progress_info
-    state = _TransferProgress(time.monotonic())
 
     def emit(
         msg: str,
@@ -2650,7 +2979,7 @@ def send_queue(
     ) -> None:
         elapsed = max(0.001, time.monotonic() - state.started_at)
         if speed_kbs is None:
-            speed_kbs = state.bytes_sent / elapsed / 1024.0
+            speed_kbs = state.speed_kbs
         if eta_s is None:
             remaining = max(0, total_payload - state.bytes_sent)
             rate = state.bytes_sent / elapsed
@@ -2674,6 +3003,7 @@ def send_queue(
                     bytes_sent=state.bytes_sent,
                     bytes_total=total_payload,
                     speed_kbs=speed_kbs,
+                    rx_display=state.rx_display,
                     eta_s=eta_s,
                 )
             )
@@ -2687,97 +3017,143 @@ def send_queue(
 
     files_sent = 0
     files_failed = 0
-    for batch in batches:
+    # Snapshot all large files before opening any transfer session: CRC scans
+    # must not leave the receiver or an inter-manifest lease waiting on disk.
+    with ExitStack() as snapshots_context:
         try:
-            outcome = _run_prepared_batch(
-                ip,
-                batch,
-                port=port,
-                is_update=is_update,
-                total_files=total_files,
-                total_payload=total_payload,
-                progress_state=state,
-                report=emit,
-                report_outcome=report_outcome,
-                cancel=cancel,
-                active_sock=active_sock,
-                handshake_timeout_ms=handshake_timeout_ms,
-                connect_timeout_ms=connect_timeout_ms,
-                wait_ack_timeout_ms=wait_ack_timeout_ms,
-                stall_timeout_ms=stall_timeout_ms,
-                expected_target=expected_target,
-                expected_version=expected_version,
-                expected_capabilities=expected_capabilities,
-                handshake_target=target,
-                require_long_names=long_names and not is_update,
+            temporary = (
+                snapshots_context.enter_context(tempfile.TemporaryDirectory(prefix="bridgezx-send-"))
+                if large_files else None
             )
+            for batch in batches:
+                for local_index, (path, size) in enumerate(zip(batch.paths, batch.sizes), 1):
+                    if size <= C.LEGACY_MAX_FILE_BYTES:
+                        continue
+                    snapshot_path = Path(temporary) / str(batch.start_index + local_index)
+                    crc = 0xFFFF
+                    prepared = 0
+                    with snapshot_path.open("wb") as stream:
+                        for block in file_blocks(path, 65536, size, cancel):
+                            stream.write(block)
+                            crc = crc16_ccitt_update(crc, block)
+                            prepared += len(block)
+                            state.bytes_prepared += len(block)
+                            emit(
+                                f"Preparing {path.name}", phase="planning",
+                                file_index=batch.start_index + local_index,
+                                file_name=batch.remote_names[local_index - 1],
+                                file_status="pending", percent=prepared * 100 // size,
+                            )
+                    saves_half = (
+                        can_try_z2 and target == "classic" and not is_update
+                        and size < COMPRESSED_SIZE_FLAG
+                        and _z2_saves_half(snapshot_path, size, cancel)
+                    )
+                    batch.snapshots[local_index] = snapshot_path, crc, saves_half
         except InterruptedError:
-            if not is_update and batch.ordinal > 1 and op_id:
-                _notify_operation_cancel(ip, port, op_id)
             raise
-        if outcome.local_invalid and not is_update and op_id:
-            _notify_operation_cancel(ip, port, op_id)
-        files_sent += outcome.files_sent
-        files_failed += outcome.files_failed
-        elapsed = time.monotonic() - state.started_at
-        if outcome.outcome_unknown:
-            message = outcome.message
-            if files_sent or files_failed or state.bytes_sent:
-                message += (
-                    f" ({files_sent} file(s) acknowledged, {files_failed} failed; "
-                    f"{state.bytes_sent} bytes sent in {elapsed:.1f}s)"
+        except OSError as exc:
+            return TransferResult(False, f"Cannot prepare transfer snapshot: {exc}", queue_invalid=True)
+
+        for batch in batches:
+            try:
+                outcome = _run_prepared_batch(
+                    ip,
+                    batch,
+                    port=port,
+                    is_update=is_update,
+                    total_files=total_files,
+                    total_payload=total_payload,
+                    progress_state=state,
+                    report=emit,
+                    report_outcome=report_outcome,
+                    cancel=cancel,
+                    active_sock=active_sock,
+                    handshake_timeout_ms=handshake_timeout_ms,
+                    connect_timeout_ms=connect_timeout_ms,
+                    wait_ack_timeout_ms=wait_ack_timeout_ms,
+                    stall_timeout_ms=stall_timeout_ms,
+                    expected_target=expected_target,
+                    expected_version=expected_version,
+                    expected_capabilities=expected_capabilities,
+                    handshake_target=target,
+                    require_long_names=long_names and not is_update,
+                    require_large_files=large_files,
                 )
-            return TransferResult(
-                False,
-                message,
-                files_sent=files_sent,
-                files_failed=files_failed,
-                bytes_sent=state.bytes_sent,
-                elapsed_s=elapsed,
-                outcome_unknown=True,
-                wire_bytes_sent=state.wire_bytes_sent,
-            )
-        if not outcome.ok and not outcome.completed_with_errors:
-            message = outcome.message
-            if files_sent or files_failed or state.bytes_sent:
-                message += (
-                    f" ({files_sent} file(s) acknowledged, {files_failed} failed; "
-                    f"{state.bytes_sent} bytes sent in {elapsed:.1f}s)"
+            except InterruptedError:
+                if not is_update and batch.ordinal > 1 and op_id:
+                    _notify_operation_cancel(ip, port, op_id)
+                raise
+            if outcome.local_invalid and not is_update and op_id:
+                _notify_operation_cancel(ip, port, op_id)
+            files_sent += outcome.files_sent
+            files_failed += outcome.files_failed
+            elapsed = time.monotonic() - state.started_at
+            if outcome.outcome_unknown:
+                message = outcome.message
+                if files_sent or files_failed or state.bytes_sent:
+                    message += (
+                        f" ({files_sent} file(s) acknowledged, {files_failed} failed; "
+                        f"{state.wire_bytes_sent} payload bytes submitted in {elapsed:.1f}s)"
+                    )
+                return TransferResult(
+                    False,
+                    message,
+                    files_sent=files_sent,
+                    files_failed=files_failed,
+                    bytes_sent=state.bytes_sent,
+                    elapsed_s=elapsed,
+                    outcome_unknown=True,
+                    wire_bytes_sent=state.wire_bytes_sent,
                 )
-            report_outcome(
-                message,
-                phase="error",
-                file_index=batch.start_index + 1,
-                file_name=batch.remote_names[0],
-                percent=int(state.bytes_sent * 100 / total_payload)
-                if total_payload
-                else 0,
-            )
-            return TransferResult(
-                False,
-                message,
-                files_sent=files_sent,
-                files_failed=files_failed,
-                bytes_sent=state.bytes_sent,
-                elapsed_s=elapsed,
-                queue_invalid=outcome.local_invalid and files_sent == 0,
-                wire_bytes_sent=state.wire_bytes_sent,
-            )
+            if not outcome.ok and not outcome.completed_with_errors:
+                message = outcome.message
+                if files_sent or files_failed or state.bytes_sent:
+                    message += (
+                        f" ({files_sent} file(s) acknowledged, {files_failed} failed; "
+                        f"{state.wire_bytes_sent} payload bytes submitted in {elapsed:.1f}s)"
+                    )
+                report_outcome(
+                    message,
+                    phase="error",
+                    file_index=batch.start_index + 1,
+                    file_name=batch.remote_names[0],
+                    percent=int(state.bytes_sent * 100 / total_payload)
+                    if total_payload
+                    else 0,
+                )
+                return TransferResult(
+                    False,
+                    message,
+                    files_sent=files_sent,
+                    files_failed=files_failed,
+                    bytes_sent=state.bytes_sent,
+                    elapsed_s=elapsed,
+                    queue_invalid=outcome.local_invalid and files_sent == 0,
+                    wire_bytes_sent=state.wire_bytes_sent,
+                )
 
     elapsed = time.monotonic() - state.started_at
+    summary = ""
+    if state.rx_ticks is not None:
+        state.speed_kbs = _rx_rate(state.wire_bytes_sent, state.rx_ticks)
+        state.rx_display = _rx_display(state.wire_bytes_sent, state.rx_ticks, average=True)
+        summary = f" | AVG {state.rx_display} KB/s ({state.rx_ticks} rx_ticks)"
+    else:
+        state.speed_kbs = state.wire_bytes_sent / elapsed / 1024 if elapsed > 0 else -1.0
     if files_failed:
         if is_update:
             message = (
                 "Server rejected the payload update; the existing server is "
                 "still running and available "
                 f"({files_failed} failed, {files_sent} ok) "
-                f"({state.bytes_sent} bytes) in {elapsed:.1f}s"
+                f"({state.wire_bytes_sent} bytes) in {elapsed:.1f}s"
             )
         else:
             message = (
                 f"{total_files} file(s) processed "
                 f"({files_failed} failed, {files_sent} ok) "
-                f"({state.bytes_sent} bytes) in {elapsed:.1f}s"
+                f"({state.wire_bytes_sent} bytes) in {elapsed:.1f}s{summary}"
             )
         report_outcome(
             message,
@@ -2794,15 +3170,16 @@ def send_queue(
             elapsed_s=elapsed,
             completed_with_errors=True,
             wire_bytes_sent=state.wire_bytes_sent,
+            rx_ticks=state.rx_ticks,
         )
     if is_update:
         message = (
-            f"Update delivered ({total_payload} bytes) in {elapsed:.1f}s; "
+            f"Update delivered ({state.wire_bytes_sent} bytes) in {elapsed:.1f}s; "
             "server reachable after restart"
         )
     else:
         message = (
-            f"{total_files} file(s) sent ({total_payload} bytes) in {elapsed:.1f}s"
+            f"{total_files} file(s) sent ({state.wire_bytes_sent} bytes) in {elapsed:.1f}s{summary}"
         )
     report_outcome(
         message,
@@ -2819,6 +3196,7 @@ def send_queue(
         bytes_sent=state.bytes_sent,
         elapsed_s=elapsed,
         wire_bytes_sent=state.wire_bytes_sent,
+        rx_ticks=state.rx_ticks,
     )
 
 
@@ -2843,20 +3221,29 @@ def send_server_update(
     """Install validated local files, then check the restarted server again after settling."""
     if target not in STAGED_LOADER:
         raise ValueError(f"Unknown server target: {target}")
-    validate_server_payload(payload, target=target)
+    companion = validate_server_payload(payload, target=target)
+    receipt = None
     if loader is not None:
         size = loader.stat().st_size
-        with loader.open("rb") as stream:
-            prefix = stream.read(0x2005)
-        is_next = (
-            prefix[0x0C:0x0E] == b"TM"
-            and prefix[0x2000:0x2004] == b"BRL2"
-            and len(prefix) == 0x2005
-        )
-        if target == "next" and (not is_next or size > C.MAX_SINGLE_FILE_BYTES):
+        if companion is None:
+            raise ValueError(
+                "This payload cannot verify a loader. Use a matching new build or install both files on the SD card."
+            )
+        if not 0 < size <= (0x2000 if target == "classic" else 0xFFFF):
+            raise ValueError(f"Invalid {target} loader size")
+        boot = loader.read_bytes()
+        if target == "next" and (
+            len(boot) <= 0x2005
+            or boot[12:14] != b"TM"
+            or boot[0x2000:0x2004] != b"BRL2"
+        ):
             raise ValueError(f"{loader.name} is not a Next loader")
-        if target == "classic" and not 0 < size <= 0x2000:
-            raise ValueError(f"{loader.name} is not a Classic loader")
+        if (len(boot), crc16_ccitt_bytes(boot)) != companion:
+            raise ValueError(
+                f"{loader.name} does not match the payload's loader length and CRC"
+            )
+        receipt = "pair" + secrets.token_hex(4)
+        expected_capabilities = frozenset(expected_capabilities) | {receipt}
 
     options = dict(
         port=port,
@@ -2880,34 +3267,38 @@ def send_server_update(
         raise InterruptedError("Update cancelled before sending the payload")
     if progress:
         progress("Sending server payload as BRZX...")
-    result = sender(
-        ip,
-        [payload],
-        remote_names=["BRZX"],
-        expected_version=expected_version,
-        expected_capabilities=expected_capabilities,
-        **options,
-    )
+    with ExitStack() as stack:
+        if receipt:
+            # Stamp only the transfer copy. The published file stays reproducible.
+            image = bytearray(payload.read_bytes())
+            image[_TICKET_OFFSET : _TICKET_OFFSET + 8] = receipt[4:].encode("ascii")
+            payload = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "BRZX"
+            payload.write_bytes(image)
+        result = sender(
+            ip,
+            [payload],
+            remote_names=["BRZX"],
+            expected_version=expected_version,
+            expected_capabilities=expected_capabilities,
+            **options,
+        )
     if not result.ok:
         if staged_loader_name is not None:
-            return TransferResult(
-                False,
-                f"{result.message} (staged loader {staged_loader_name} remains on the SD card)",
-                files_sent=result.files_sent,
-                files_failed=result.files_failed,
-                bytes_sent=result.bytes_sent,
-                elapsed_s=result.elapsed_s,
-                outcome_unknown=result.outcome_unknown,
-                queue_invalid=result.queue_invalid,
-                completed_with_errors=result.completed_with_errors,
-                wire_bytes_sent=result.wire_bytes_sent,
+            note = (
+                "loader installation unconfirmed"
+                if result.outcome_unknown
+                else f"staged loader {staged_loader_name} remains on the SD card"
+            )
+            return replace(
+                result, message=f"{result.message} ({note})", loader_receipt=receipt
             )
         return result
     try:
         settled = wait_until_ready(
             ip,
             port=port,
-            attempts=1,
+            attempts=C.UPDATE_SETTLE_ATTEMPTS,
+            retry_ms=C.UPDATE_SETTLE_RETRY_MS,
             initial_delay_ms=int(C.UPDATE_SETTLE_S * 1000),
             cancel=cancel,
             required_capabilities=expected_capabilities,
@@ -2917,11 +3308,17 @@ def send_server_update(
             False,
             "Update delivered; final verification cancelled",
             outcome_unknown=True,
+            loader_receipt=receipt,
         )
     except KeyboardInterrupt:
-        raise KeyboardInterrupt(
-            "Update installed; verification interrupted"
-        ) from None
+        raise KeyboardInterrupt("Payload accepted. Verification interrupted") from None
+    if receipt and settled.target == target and receipt not in settled.capabilities:
+        return TransferResult(
+            False,
+            "Server responded without confirming this loader installation. Retry the pair.",
+            outcome_unknown=True,
+            loader_receipt=receipt,
+        )
     if (
         settled.status is not ProbeStatus.READY
         or settled.target != target
@@ -2934,11 +3331,10 @@ def send_server_update(
             False,
             f"Update delivered; stable restart of the expected server unconfirmed ({settled.message})",
             outcome_unknown=True,
+            loader_receipt=receipt,
         )
     if progress:
-        progress(
-            f"Server still ready after {C.UPDATE_SETTLE_S:.0f}s: {settled.version}"
-        )
+        progress(f"Final check passed: server {settled.version} ready")
     return result
 
 

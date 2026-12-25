@@ -1,17 +1,33 @@
 """Small binary runner for control-path tests, not a Spectrum emulator.
 
-Only the exercised Z80 instructions and Z/C flags are modeled. Unknown opcodes
+Only the exercised instructions and flags are modeled. Unknown opcodes
 fail closed. UART, clock and UI hooks are explicit in each test; there are no
 hardware timing, interrupt or disk emulation claims.
 """
 
 import re
+import sys
 from pathlib import Path
+
+_SERVER_DIR = Path(__file__).resolve().parents[1]
+if str(_SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(_SERVER_DIR))
+from pack_container import load_container_into_mem  # noqa: E402
 
 
 class Cpu:
-    def __init__(self, next_uart=False, *, loader=False, build_dir=None):
+    def __init__(
+        self,
+        next_uart=False,
+        *,
+        loader=False,
+        build_dir=None,
+        mount_l2=None,
+        mode="recv",
+        extra_sections=(),
+    ):
         root = build_dir or Path(__file__).resolve().parents[1] / "build"
+        self.root = root
         stem = root / "next/brzxn" if next_uart else root / "brzx"
         self.symbols = {
             name: int(value, 16)
@@ -22,8 +38,12 @@ class Cpu:
         }
         self.mem = bytearray(65536)
         binary = (stem if loader else stem.with_suffix(".bin")).read_bytes()
-        origin = 0x2000 if loader else 0x8000
-        self.mem[origin:origin + len(binary)] = binary
+        if loader:
+            self.mem[0x2000 : 0x2000 + len(binary)] = binary
+        else:
+            self.container = load_container_into_mem(
+                self.mem, binary, mode=mode, extra_ids=tuple(extra_sections)
+            )
         self.r = [0] * 8  # B C D E H L (HL) A
         self.alt = [0] * 6
         self.f = 0
@@ -33,6 +53,22 @@ class Cpu:
         self.input = lambda port: 0
         self.output = lambda port, value: None
         self.steps = 0
+        if mount_l2 is None:
+            mount_l2 = next_uart and not loader
+        if mount_l2 and "L2.page" in self.symbols:
+            self.mount_l2_driver()
+
+    def mount_l2_driver(self, page=42):
+        dot = (self.root / "next/brzxn").read_bytes()
+        off = self.symbols["L2_DRV_FILE_OFFSET"]
+        size = self.symbols.get("L2_DRIVER_SIZE", 0x2000)
+        driver = bytearray(dot[off : off + size])
+        for entry in range(self.symbols["L2E_INIT"], self.symbols["L2E_SPLIT_SELECTION"], 3):
+            driver[entry] = 0xC9
+        self.driver_page = driver.ljust(0x2000, b"\0")
+        self.l2_page_num = page
+        self.slot2 = self.symbols["L2_DRV_MMU2"]
+        self.write("L2.page", page)
 
     def addr(self, name):
         if name in self.symbols:
@@ -91,7 +127,6 @@ class Cpu:
         return value
 
     def condition(self, n):
-        assert n < 6, f"unmodeled condition {n}"
         return (
             not self.f & 64,
             bool(self.f & 64),
@@ -99,10 +134,16 @@ class Cpu:
             bool(self.f & 1),
             not self.f & 4,
             bool(self.f & 4),
+            not self.f & 128,
+            bool(self.f & 128),
         )[n]
 
     def nextreg(self, reg, value):
-        """No modeled Next register reacts; subclasses may record writes."""
+        """Model MMU2 switching when the Next L2 driver page is mounted."""
+        if reg == 0x52 and hasattr(self, "driver_page") and self.slot2 != value:
+            assert value in (self.l2_page_num, self.symbols["L2_DRV_MMU2"])
+            self.driver_page, self.mem[0x4000:0x6000] = self.mem[0x4000:0x6000], self.driver_page
+            self.slot2 = value
 
     def hook(self, name, action=lambda cpu: None):
         self.hooks[self.addr(name)] = action
@@ -158,7 +199,7 @@ class Cpu:
             v = (self.reg(n) + (1 if op & 7 == 4 else -1)) & 255
             self.reg(n, v)
             self.flags(v)
-            self.f |= carry
+            self.f |= carry | (v & 128)
         elif op & 0xCF == 0x09:
             v = self.pair(2) + self.pair((op >> 4) & 3)
             self.f = (self.f & 64) | int(v > 65535)
@@ -169,6 +210,7 @@ class Cpu:
             result = (a + v, a + v + carry, a - v, a - v - carry,
                       a & v, a ^ v, a | v, a - v)[kind]
             self.flags(result)
+            self.f |= result & 128  # S for JP P/M after 8-bit ALU operations
             if kind != 7:
                 self.r[7] = result & 255
         elif op in (0x07, 0x0F, 0x17, 0x1F):
@@ -238,6 +280,8 @@ class Cpu:
                 self.f |= out
             else:
                 raise AssertionError(f"unmodeled CB {cb:02x}")
+        elif op == 0xDB:  # IN A,(n) uses the old A for the high port byte.
+            self.r[7] = self.input(self.r[7] << 8 | self.fetch())
         elif op == 0xED:
             ed = self.fetch()
             n = (ed >> 4) & 3
@@ -251,6 +295,12 @@ class Cpu:
                 self.output(self.pair(0), self.mem[hl])
                 self.pair(2, hl + 1)
                 self.f = (self.f & 1) | (64 if b == 0 else 0)
+            elif ed == 0xA0:  # LDI sets P/V while BC remains nonzero
+                self.mem[self.pair(1)] = self.mem[self.pair(2)]
+                self.pair(2, self.pair(2) + 1)
+                self.pair(1, self.pair(1) + 1)
+                self.pair(0, self.pair(0) - 1)
+                self.f = (self.f & 0xC1) | (4 if self.pair(0) else 0)
             elif ed == 0xB0:  # LDIR; Z/C unchanged, sequential copies may overlap
                 source, dest = self.pair(2), self.pair(1)
                 for _ in range(self.pair(0) or 65536):
@@ -267,7 +317,15 @@ class Cpu:
                 self.pair(0, 0)
                 self.pair(1, dest)
                 self.pair(2, source)
-            elif ed in (0x91, 0x92):  # Next NEXTREG n,n / n,A
+            elif ed == 0xA2:  # INI: (HL) = in(BC); HL++; B--
+                v = self.input(self.pair(0))
+                hl = self.pair(2)
+                self.mem[hl] = v
+                self.pair(2, hl + 1)
+                b = (self.r[0] - 1) & 255
+                self.r[0] = b
+                self.f = (self.f & 1) | (b & 128) | (64 if b == 0 else 0) | 2
+            elif ed == 0x91 or ed == 0x92:  # Next NEXTREG n,n / n,A
                 reg = self.fetch()
                 self.nextreg(reg, self.fetch() if ed == 0x91 else self.r[7])
             elif ed == 0x30:  # Next MUL D,E; flags unchanged
@@ -280,6 +338,10 @@ class Cpu:
                 self.r[7] = (self.r[7] << 4 | self.r[7] >> 4) & 255
             elif ed == 0x56:  # IM 1: no interrupt is modeled
                 pass
+            elif ed == 0x5F:  # LD A, R
+                v = self.steps & 0x7F
+                self.r[7] = v
+                self.f = (self.f & 1) | (0x40 if not v else 0)
             elif ed == 0x44:  # NEG
                 self.flags(-self.r[7])
                 self.r[7] = -self.r[7] & 255
@@ -298,7 +360,7 @@ class Cpu:
                 v, carry = self.input(self.pair(0)), self.f & 1
                 self.reg((ed >> 3) & 7, v)
                 self.flags(v)
-                self.f |= carry
+                self.f |= carry | (v & 128)
             elif ed & 0xC7 == 0x41:
                 self.output(self.pair(0), self.reg((ed >> 3) & 7))
             else:

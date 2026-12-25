@@ -6,22 +6,13 @@
 ; A filter truncates its path to DIR/ or ./; a literal only normalizes separators.
 ; match_selection: HL=mask, DE=leaf; Z=match. An empty mask accepts every leaf.
 
-    IFNDEF EMBEDDED_SENDER
-selection_path: dw 0
-selection_mask_ptr: dw 0
-selection_leaf: dw 0
-selection_prefix: db 0
-selection_star = selection_path
-selection_retry = selection_mask_ptr
-    ENDIF
-
 split_selection:
-    ld (selection_path), hl
-    ld (selection_leaf), hl
-    ld (selection_mask_ptr), de
+    push hl                       ; (sp+6) path_ptr
+    push de                       ; (sp+4) mask_ptr
     xor a
     ld (de), a
-    ld (selection_prefix), a
+    push af                       ; (sp+2) prefix_len in A (0)
+    push hl                       ; (sp+0) leaf_ptr
     ld c, a                       ; current offset
     ld b, a                       ; current component length
     ld d, a                       ; current component contains a wildcard
@@ -71,13 +62,18 @@ split_selection:
     inc e
     jr .separator_done
 .prefix:
+    pop af                        ; drop old leaf_ptr
+    pop af                        ; drop old prefix_len
     ld a, c
     inc a
-    ld (selection_prefix), a
+    push af                       ; store new prefix_len
+    jr .store_leaf
 .separator_done:
+    pop af                        ; drop old leaf_ptr
+.store_leaf:
     inc hl
     inc c
-    ld (selection_leaf), hl
+    push hl                       ; store new leaf_ptr
     ld b, 0
     ld d, b
     jr .scan
@@ -95,9 +91,11 @@ split_selection:
     and 1                         ; only **/ descends
     ENDIF
     inc a
-    push af                       ; result: shallow=1, recursive=2
-    ld hl, (selection_leaf)
-    ld de, (selection_mask_ptr)
+    ld c, a                       ; result: shallow=1, recursive=2
+    pop hl                        ; leaf_ptr
+    pop af                        ; prefix_len
+    pop de                        ; mask_ptr
+    push af                       ; save prefix_len (path_ptr remains below)
 .copy_mask:
     ld a, (hl)
     ld (de), a
@@ -105,8 +103,8 @@ split_selection:
     inc de
     or a
     jr nz, .copy_mask
-    ld hl, (selection_path)
-    ld a, (selection_prefix)
+    pop af                        ; prefix_len
+    pop hl                        ; path_ptr
     or a
     jr nz, .root
     ld (hl), '.'
@@ -120,7 +118,7 @@ split_selection:
     add hl, de
     ld (hl), d
     ld b, e
-    pop af
+    ld a, c
     or a
     ret
 .literal:
@@ -130,6 +128,10 @@ split_selection:
     ld b, c
     dec hl
     ld a, (hl)
+    pop hl
+    pop hl
+    pop hl
+    pop hl
     cp '/'
     ld a, 2
     jr z, .done
@@ -138,6 +140,10 @@ split_selection:
     or a
     ret
 .bad:
+    pop hl
+    pop hl
+    pop hl
+    pop hl
     scf
     ret
 
@@ -163,8 +169,8 @@ match_selection:
     ld a, (hl)
     or a
     ret z
-    ld bc, 0
-    ld (selection_star), bc
+    ld bc, 0                      ; BC = mask pointer after '*', 0 if none
+    push de                       ; stack slot = leaf retry pointer
 .compare:
     ld a, (hl)
     cp '*'
@@ -175,13 +181,12 @@ match_selection:
     ld a, (hl)
     cp '?'
     jr z, .advance
-    ld b, a
     ld a, (de)
-    xor b
+    xor (hl)
     jr z, .advance
     cp #20                        ; only ASCII letters may differ in bit 5
     jr nz, .retry
-    ld a, b
+    ld a, (hl)
     or #20
     sub 'a'
     cp 26
@@ -192,24 +197,32 @@ match_selection:
     jr .compare
 .star:
     inc hl
-    ld (selection_star), hl
-    ld (selection_retry), de
+    ld b, h
+    ld c, l
+    pop af
+    push de
     jr .compare
 .end:
     or (hl)                       ; the name ended; the mask must end too
-    ret z
+    jr z, .matched
 .retry:
-    ld hl, (selection_star)
-    ld a, h
-    or l
+    ld a, b
+    or c
     jr z, .different
-    ld de, (selection_retry)
+    pop de
     ld a, (de)
     or a
-    jr z, .different
+    jr z, .different_popped
     inc de
-    ld (selection_retry), de
+    push de
+    ld h, b
+    ld l, c
     jr .compare
 .different:
+    pop af
+.different_popped:
     or 1                          ; NZ, also when the mismatching byte is #FF
+    ret
+.matched:
+    pop hl                        ; discard retry slot without altering Z=1
     ret

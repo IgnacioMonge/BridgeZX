@@ -114,26 +114,16 @@ show:
     call nrWrite
     ld hl, tm_art
     ld de, TM_MAP
-.unpack:
-    ld a, (hl)
-    inc hl
-    or a
-    jr z, .palette
-    ld b, a
-    ld a, (hl)
-    inc hl
-.run:
-    ld (de), a
-    inc de
-    djnz .run
-    jr .unpack
-.palette:
+    call dzx0_v2
     call selectPalette
-    ld hl, tm_palette
+    ld hl, TM_PALETTE
     call writePalette
     call restorePaletteControl
     ld hl, regs_on
     jp nrTable                  ; enable tilemap only after the data is ready
+
+dzx0_v2:
+    include "dzx0_v2.inc"
 
 ; HL -> TM_PALETTE_BYTES bytes (9-bit pairs).
 writePalette:
@@ -162,7 +152,7 @@ bar:
     add de, a                    ; D = number of lit segments
     ld e, 2 * TM_BAR_ROW_BYTES
     mul d, e                     ; DE = offset of the two-row state
-    ld hl, tm_bar_states
+    ld hl, TM_BAR_STATES
     add hl, de
     ld de, TM_BAR_ADDR
     ld bc, TM_BAR_ROW_BYTES

@@ -21,6 +21,10 @@ class DiskCpu(Cpu):
             self.iy = int.from_bytes(self.mem[self.pc + 2:self.pc + 4], "little")
             self.pc += 4
             self.steps += 1
+        elif self.mem[self.pc:self.pc + 2] == b"\xdd\xe1":  # POP IX
+            self.pop()
+            self.pc += 2
+            self.steps += 1
         elif self.mem[self.pc] == 0xCF:  # RST 8; inline esxDOS function
             assert self.mem[self.pc + 1] == 0xB1, "unexpected disk operation"
             assert self.iy == 0x5C3A
@@ -146,7 +150,7 @@ class TestShrinkProtocol(unittest.TestCase):
 
     def test_disk_space_rounds_up_at_512_byte_boundaries(self):
         requirements = (0, 1, 511, 512, 513, 65535, 65536, 65537,
-                        0x1FFFFF, 0x200000, 0x200001, 0xFFFFFFFF)
+                        0x1FFFFF, 0x200000, 0x200001, 0x1FFFFFE, 0x2000000, 0x2000001, 0xFFFFFFFF)
         for next_uart, required in itertools.product((False, True), requirements):
             need = (required + 511) // 512
             for free, have, virtual in itertools.product(
@@ -184,9 +188,9 @@ class TestShrinkProtocol(unittest.TestCase):
                 cpu.write("total_size_lo", 512, 4)
                 start = cpu.addr("fname_buf")
                 cpu.mem[start:start + len(name) + 1] = name + b"\0"
-                for routine in ("UI.inkWhite", "UI.QueueDrawCurrentFile",
+                for routine in ("UI.QueueDrawCurrentFile",
                                 "UI.QueueDrawListeningStatus", "UI.showStatusReceivingFile",
-                                "Display.showStatus"):
+                                "Display.showStatus", "EsxDOS.homeDrive", "EsxDOS.getCurrentDir"):
                     cpu.hook(routine)
                 # Budget arithmetic is outside envelope admission; classifiers run.
                 cpu.hook("ValidateManifestBudget", lambda c: setattr(c, "f", 0))

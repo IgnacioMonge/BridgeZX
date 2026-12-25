@@ -437,6 +437,11 @@ def format_spectrum_size(num_bytes: int) -> str:
     return f"{num_bytes / 1048576.0:0.1f}M"
 
 
+def format_manifest_file_size(num_bytes: int) -> str:
+    text = format_spectrum_size(num_bytes)
+    return text if len(text) <= 6 else f"{(num_bytes + 524288) // 1048576}M"
+
+
 def format_fixed_ascii(text: str | None, width: int) -> str:
     clean = "" if text is None else text
     clean = _SAFE_DISPLAY.sub("_", clean.upper())

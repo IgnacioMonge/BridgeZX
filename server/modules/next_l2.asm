@@ -14,6 +14,14 @@ F_SEEK = #9F
 F_READ = #9D
 ; A warm restart reloads the payload image and keeps this byte.
 PAGE_PARK = UI_SCRATCH_BASE + UI_SCRATCH_SIZE
+    ASSERT L2_FILE_PATH == EsxDOS.path_buf && L2_FILE_SIZE == Wifi.total_size_lo && Wifi.total_size_hi == L2_FILE_SIZE + 2, "The driver reads other payload RAM!"
+    ASSERT L2_XFER_START == UI.xfer_start_frames && UI.xfer_start_frames_hi == L2_XFER_START + 2, "The driver reads other file timer RAM!"
+    ASSERT L2_XFER_REM == Wifi.xfer_rem_lo && Wifi.xfer_rem_hi == L2_XFER_REM + 2, "The driver reads other remaining-bytes RAM!"
+    ASSERT L2_OP_TOTAL == Wifi.operation_state_total_bytes, "The driver reads other op total RAM!"
+    ASSERT L2_RATE_BYTES == Wifi.operation_state_rate_bytes, "The driver reads other rate RAM!"
+    ASSERT L2_ETA_PRODUCT == UI.eta_product, "The driver reads other ETA RAM!"
+    ASSERT L2_IM2_TICKS == Wifi.IM2_TICKS, "The driver reads other tick RAM!"
+    ASSERT Wifi.session_elapsed_sec == Wifi.session_bytes_lo + 4 && Wifi.session_elapsed_ticks == Wifi.session_bytes_lo + 8, "Session stats layout changed!"
     ASSERT PAGE_PARK < queue_buf, "Layer 2 page park overlaps the queue buffer!"
 
 ; Call driver entry n: CALL L2.Far : DB n. AF, BC, DE and HL pass both ways.
@@ -41,17 +49,24 @@ Far:
     ex (sp), hl
     ret
 
-; Cold start: a new page receives the dot file's tail. A warm restart keeps
-; the page the previous image loaded. Fc=1 when no valid driver is present.
+; esxDOS for the driver: A' = call, the rest as for RST 8.
+Esx:
+    ex af, af'
+    ld (.number), a
+    nextreg #52, L2_DRV_MMU2
+    ex af, af'
+    ld iy, #5C3A
+    rst #8
+.number: db 0
+    push af
+    ld a, (page)
+    nextreg #52, a
+    pop af
+    ret
+
+; Allocate one NextZXOS page and copy the dot file's driver tail into it.
+; Fc=1 when no valid driver is present.
 Load:
-    ld a, (warm_restart_mode)
-    or a
-    jr z, .cold
-    ld a, (PAGE_PARK)
-    ld (page), a
-    call Check
-    ret nc
-.cold:
     exx
     ld hl, #0001                ; ZX memory, allocate
     exx
@@ -104,10 +119,11 @@ Load:
     cp high (L2_DRV_ADDR + #2000)
     jr c, .chunk
 .read:
-    ld hl, L2_DRV_ADDR
+    ASSERT L2_DRIVER_SIZE >= L2E_END && L2_DRIVER_SIZE <= #2000
+    ld hl, L2_DRV_ADDR + L2_DRIVER_SIZE - 1
     or a
     sbc hl, de
-    jr z, .fail                 ; reject 0-byte driver read
+    jr nc, .fail                ; a matching prefix cannot stand in for driver code
     call Check
     ret nc
 .fail:
@@ -152,11 +168,14 @@ Free:
     ld (PAGE_PARK), a
 
 ; IDE_BANK through M_P3DOS; arguments in the alternate set. Fc=1 success.
+; It pages RAM 7 over the interrupt table: no interrupt may come meanwhile.
 Bank:
     ld de, IDE_BANK
     ld c, 7
     ld iy, #5C3A
+    di
     rst #8 : db EsxDOS.ESX_P3DOS
+    ei
     ret
 
 page: db 0

@@ -173,7 +173,8 @@ class TestNextBannerExecution(unittest.TestCase):
         for y in range(25):
             for x in range(512):
                 if y < 16:
-                    expected = None if 256 <= x < 456 else banner.BANNER[int(raw[y][x], 16)]
+                    palette = banner.BANNER_TOP if y < 8 else banner.BANNER
+                    expected = None if 256 <= x < 456 else palette[int(raw[y][x], 16)]
                 elif y == 16:
                     expected = banner.rule_palette()[int(raw[y][x], 16) or hues[x]]
                 else:
@@ -246,9 +247,8 @@ class TestNextPayloadBanner(unittest.TestCase):
         cpu.symbols.update(payload.symbols)
         cpu.hook("ConfigureServerPort")
         cpu.hook("Wifi.setup_im2")  # IRQ delivery is outside this CPU model
-        cpu.hook("Display.drawC")  # unrelated 6px startup status font
         cpu.hook("EsxDOS.configureDownloadDir", lambda c: setattr(c, "f", 0))
-        cpu.hook("L2.Load", lambda c: setattr(c, "f", 0))  # test_next_l2_driver
+        cpu.hook("L2.Load", lambda c: (c.mount_l2_driver(), setattr(c, "f", 0)))  # test_next_l2_driver
         directory = cpu.addr("EsxDOS.dir_buffer")
         cpu.mem[directory:directory + 2] = b"/\0"
 
@@ -299,18 +299,27 @@ class TestNextPayloadBanner(unittest.TestCase):
 
     def test_missing_or_old_loader_stops_before_starting_the_server(self):
         cases = ((b"\0\0", True, ["error"]), (b"L2", True, ["error"]),
-                 (b"TM", False, ["show", "error"]), (b"TM", True, ["show"]))
+                 (b"TM", False, ["im2", "show", "error"]),
+                 (b"TM", True, ["im2", "show", "l2init"]))
         for signature, driver, expected in cases:
             cpu = PayloadCpu()
             calls = []
             cpu.mem[0x200C:0x200E] = signature
             for label in ("ConfigureServerPort", "Display.clrscr"):
                 cpu.hook(label)
+            cpu.hook("Wifi.setup_im2", lambda c: calls.append("im2"))
             cpu.hook("missingBannerLoader", lambda c: calls.append("error"))
             cpu.hooks[0x2006] = lambda c: calls.append("show")
             # An old loader carries no Layer 2 driver tail (test_next_l2_driver).
             cpu.hook("L2.Load", lambda c, ok=driver: setattr(c, "f", 0 if ok else 1))
-            stop = "Wifi.setup_im2" if expected == ["show"] else None
+            def l2_far(c):
+                entry = c.mem[c.mem[c.sp] | (c.mem[c.sp + 1] << 8)]
+                ret = ((c.mem[c.sp] | (c.mem[c.sp + 1] << 8)) + 1) & 0xFFFF
+                c.mem[c.sp] = ret & 0xFF
+                c.mem[c.sp + 1] = ret >> 8
+                calls.append("l2init" if entry == c.addr("L2E_INIT") else f"l2:{entry}")
+            cpu.hook("L2.Far", l2_far)
+            stop = "Display.setAttr" if expected[-1] == "l2init" else None
             if stop:
                 self.assertEqual(cpu.run("start", (stop,)), stop)
             else:
@@ -329,7 +338,7 @@ class TestNextPayloadBanner(unittest.TestCase):
         glyphs = []
         cpu.hook("drawChar64", lambda c: glyphs.append(c.r[7]))
         call(cpu, "drawBannerMeta")
-        self.assertEqual(bytes(glyphs), b"1.3.0 (NextZXOS 2.10)")
+        self.assertEqual(bytes(glyphs), b"1.4.0 (NextZXOS 2.10)")
         self.assertEqual(cpu.read("font64_reduced"), 0)
         self.assertEqual(cpu.read("font64_y_offset"), 0)
 

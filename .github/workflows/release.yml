@@ -52,12 +52,12 @@ jobs:
           echo "server=${server}" >> "${GITHUB_OUTPUT}"
           echo "protocol=${protocol}" >> "${GITHUB_OUTPUT}"
 
-      - name: Build sjasmplus 1.21.0
+      - name: Build sjasmplus 1.23.1
         shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install --yes cmake g++ p7zip-full
-          git clone --depth 1 --branch v1.21.0 https://github.com/z00m128/sjasmplus.git "${RUNNER_TEMP}/sjasmplus"
+          git clone --depth 1 --branch v1.23.1 https://github.com/z00m128/sjasmplus.git "${RUNNER_TEMP}/sjasmplus"
           cmake -S "${RUNNER_TEMP}/sjasmplus" -B "${RUNNER_TEMP}/sjasmplus-build" -DCMAKE_BUILD_TYPE=Release -DENABLE_LUA=OFF
           cmake --build "${RUNNER_TEMP}/sjasmplus-build" --parallel 2
           sudo cmake --install "${RUNNER_TEMP}/sjasmplus-build"
@@ -66,9 +66,9 @@ jobs:
       - name: Test and build both servers
         shell: bash
         run: |
-          make -C server brzx next-poc senders
+          make -C server brzx next-poc senders dev-payloads
           python -m pip install z80==1.2.0 pillow==12.3.0
-          python -m unittest discover -s server/tests -v
+          python server/run_tests.py
 
       - name: Package server files
         shell: bash

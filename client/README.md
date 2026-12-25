@@ -1,4 +1,4 @@
-# BridgeZX 1.3.0 client
+# BridgeZX 1.4.0 client
 
 [Español](READMEsp.md) · [Main BridgeZX guide](../README.md) · [Downloads](https://github.com/IgnacioMonge/BridgeZX/releases/latest)
 
@@ -57,8 +57,11 @@ Start the matching BridgeZX server on the Spectrum. Type its IP address
 in the client, add files or folders (or drop them on the queue), wait
 until the status says the Spectrum is ready, then press **Send queue**.
 
-If a Next uses legacy ESP firmware, the client reports **legacy ESP firmware
-compatibility mode** and automatically uses its matching paced transfer path.
+**OLD ESP FIRMWARE** next to the connection status means that the ESP of that
+Next has no passive receive, as in ESP-AT 1.2.0.0. On Next `1.4.0+`, the
+client automatically adapts transfer block size (16 KiB banked transfers when
+supported, otherwise 2 KiB or 1 KiB for `1.3.0`) and waits for each reply.
+You do not need to change anything.
 
 After a successful probe, the banner shows a cropped studio image of the
 detected Classic or Next. Changing the IP, disconnecting or a failed probe
@@ -92,8 +95,8 @@ its adapted Spectrum path and result.*
 send.*
 
 On Next, BREAK cancels an active transfer and the client reports that the
-Spectrum initiated the cancellation. BREAK while the server is idle returns
-to NextZXOS instead, or to BASIC on Classic.
+Spectrum initiated the cancellation. While the server is idle, BREAK asks
+before leaving: a second BREAK returns to NextZXOS, or to BASIC on Classic.
 
 Closing the application during an active transfer asks for confirmation.
 Choosing **No** leaves the window and transfer running; choosing **Yes**
@@ -126,7 +129,7 @@ Windows records a RunOnce recovery transaction before renaming. A copy
 running from source is never overwritten; the dialog points to the
 packaged download instead.
 
-BRXQ v3 uploads check the target and payload integrity, but they do not
+BridgeZX uploads check the target and payload integrity, but they do not
 authenticate the sender. Keep the Spectrum server on a trusted LAN. Proper
 authentication requires a future protocol revision and secure key
 provisioning, not a shared static token.
@@ -134,15 +137,19 @@ provisioning, not a shared static token.
 **Check Updates** updates or reinstalls both server files when the release
 manifest lists a ZIP for the connected model. Qt verifies the ZIP's SHA-256,
 sends the loader as `BRZX.LDR` (Classic) or `BRZXN.LDR` (Next), then sends
-the payload as `BRZX`. This is the same procedure as the CLI. After the
-restart Qt checks the model and version again after five seconds. Older
-release manifests offer a payload-only update.
+the payload as `BRZX`. Both Qt and the CLI check the loader length and CRC
+before sending. The Spectrum repeats the check before replacing the loader.
+After restart the client checks the model and the receipt for this installation
+twice, five seconds apart. Qt also checks the release version.
 
-Run the receiver from its system drive so the new payload can install the
-staged loader. The readiness check confirms the running server's version.
-The previous payload is kept as `.BAK`. For a first installation, or when
-an older Classic receiver rejects the larger payload, copy the pair to the
-SD card. On Classic the files belong in `/BIN`, on Next in `/DOT`.
+Run the receiver from its system drive. Use the updated client and a matching
+new server pair (`1.4.0+`). When upgrading from `1.3.0` to `1.4.0`, copy both
+files to the SD card once manually (because the Spectrum server file format
+changed); from `1.4.0` onward, paired Wi-Fi updates handle both files
+automatically. A payload-only update with a new build ignores an old `.LDR`. The previous
+payload is kept as `.BAK`. For an older pair without loader verification, a
+first installation, or a Classic receiver that rejects the larger payload,
+copy both files to the SD card. Use `/BIN` on Classic and `/DOT` on Next.
 
 To send a local server build from the command line:
 
@@ -184,8 +191,9 @@ When you enable reception, BridgeZX checks the remembered folder in the
 background and creates the default folder if needed. **Choose folder…**
 changes and remembers the destination while stopped. The same table shows
 received files, progress and results. **STOPPED**, **LISTENING** and **SPECTRUM CONNECTED**
-reflect the listener and actual connection; receiving needs no ZX READY probe.
-**Disable reception** stops the listener before switching back to **Send to Spectrum**,
+reflect the listener and actual connection; receiving needs no ZX READY probe
+(the listener answers `1.4.0+` Spectrum discovery probes safely without
+creating empty files). **Disable reception** stops the listener before switching back to **Send to Spectrum**,
 which retains its queue and requires READY. Successful results stay green while
 reception remains available; the next reception replaces them, while a failed
 one stays listed above the new files. The banner shows the sending Classic
@@ -255,7 +263,8 @@ If another Next tool left the ESP at a different speed, `.brzxn -send` resets
 the module itself before connecting; Classic still expects the ESP at 115200.
 
 Next sends at 2 Mbaud when its ESP accepts the switch and otherwise uses
-115200 baud.
+115200 baud. Boards before the KS2 whose ESP has no passive receive send at
+230400 baud.
 
 **NextZXOS 2.07 or later.** Extract the Next package at the SD root and open
 `BRZXMENU.DOT` once. The installer updates the
@@ -300,13 +309,17 @@ before the transfer starts.
 
 - At most 999 files in one logical send.
 - At most 99 files and 4096 manifest bytes in each transparent batch.
-- At most 2 MiB per file.
+- At most 4,294,967,295 bytes (4 GiB minus one byte) per send, including a single file.
 - At most 127 bytes in a remote path.
 - Known per-file errors are collected without stopping later files.
 
-Real Wi-Fi/UART/SD hardware is most reliable with small games and
-assets. Multi-megabyte transfers can stall or abort under load; the
-2 MiB hard limit is not a throughput guarantee.
+For files over 2 MiB, update both the client and the Spectrum server.
+The computer makes a temporary copy of each file over 2 MiB. Allow enough
+disk space for their combined size. When the Classic server supports
+compression (`1.3.0+`), the client also checks files over 2 MiB and below
+2 GiB. It compresses them only if this saves at least half the data sent.
+Large transfers can stall or abort under heavy load on the Wi-Fi, UART
+or SD card.
 
 ## 6. Build a native package
 
@@ -348,10 +361,13 @@ python3 -m unittest discover -s tests -v
 
 ## 8. Technical notes
 
-- The current client version is 1.3.0. It supports both modern and older Next
-  ESP firmware automatically.
-- LAIN v2 framing carries correlated BRXQ v3 queue manifests and
-  CRC-16/CCITT results.
+- The current client version is 1.4.0. It automatically adapts to modern and
+  legacy Next ESP firmware, Classic `1.4.0+` UART transfer timing, and
+  Spectrum-to-PC/peer discovery probes.
+- Queue manifests, checksum verification, and wire framing details are
+  documented in the [protocol guide](../docs/protocol-brxq-v3-global.md).
+- Desktop queuing omits empty (`0`-byte) files during folder scans; Spectrum
+  `-send` supports `0`-byte files directly between `1.4.0+` Spectrum peers.
 - The GUI and CLI share `bridgezx/transfer.py`; there is no separate
   protocol implementation per operating system.
 - IP history is stored in `~/.config/bridgezx/config.json`.

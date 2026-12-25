@@ -38,7 +38,7 @@ REQUEST_TIMEOUT_S = 10.0
 MAX_RELEASE_JSON_BYTES = 256 * 1024
 UPDATE_MANIFEST_NAME = "bridgezx-update.json"
 MAX_UPDATE_MANIFEST_BYTES = 64 * 1024
-MAX_SERVER_PACKAGE_BYTES = 2 * C.MAX_SINGLE_FILE_BYTES
+MAX_SERVER_PACKAGE_BYTES = 2 * C.MAX_LOADER_BYTES
 MAX_CLIENT_ASSET_BYTES = 512 * 1024 * 1024
 _VERSION_RE = re.compile(r"v?(\d+(?:\.\d+)+)\Z")
 _DIGEST_RE = re.compile(r"sha256:([0-9a-fA-F]{64})\Z")
@@ -611,7 +611,7 @@ def _unpack_server_pair(archive: Path, target: str) -> tuple[Path, Path]:
                 (
                     stem,
                     loader,
-                    0x2000 if target == "classic" else C.MAX_SINGLE_FILE_BYTES,
+                    0x2000 if target == "classic" else C.MAX_LOADER_BYTES,
                 ),
                 (stem + ".BIN", payload, _TARGETS[target][1]),
             ):

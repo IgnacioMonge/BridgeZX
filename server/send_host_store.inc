@@ -75,12 +75,16 @@ store_send_host:
     scf
     ret
 
+    IFDEF NEXT_UART
+.rename = rename_on_c
+    ELSE
 .rename:
     push hl
     pop ix
     ld a, SEND_HOST_DRIVE
     SEND_HOST_ESX STORE_ESX_RENAME
     ret
+    ENDIF
 
 .unlink:
     push hl

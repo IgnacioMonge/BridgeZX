@@ -75,11 +75,11 @@ def progress_gate_z80(total_bytes: int) -> int:
 def session_elapsed_z80(
     files: list[tuple[int, int]], initial_seconds: int = 0, tick_hz: int = 50
 ) -> tuple[int, int, int]:
-    """Model 24-bit file ticks and the session's carried fractional ticks."""
+    """Model 32-bit file ticks and the session's carried fractional ticks."""
     seconds = initial_seconds
     ticks = 0
     for start, end in files:
-        whole_seconds, remainder = divmod((end - start) & 0xFFFFFF, tick_hz)
+        whole_seconds, remainder = divmod((end - start) & 0xFFFFFFFF, tick_hz)
         seconds = (seconds + whole_seconds) & 0xFFFFFFFF
         ticks += remainder
         if ticks >= tick_hz:
@@ -164,12 +164,13 @@ def completion_average_z80(
     if ticks:
         denominator += (ticks * 1024 + tick_hz - 1) // tick_hz
     if denominator <= 0:
-        return 99
+        return 0xFF00
     return 0xFFFF if total_bytes < denominator else min(99, total_bytes // denominator)
 
 
 class TestServerArithmetic(unittest.TestCase):
     def test_completion_average_uses_total_bytes_without_early_kib_truncation(self):
+        self.assertEqual(completion_average_z80(512, 0), 0xFF00)
         self.assertEqual(completion_average_z80(512, 1), 0xFFFF)
         self.assertEqual(completion_average_z80(1536, 1), 1)
         self.assertEqual(completion_average_z80(10 * 1024, 2), 5)
@@ -180,11 +181,19 @@ class TestServerArithmetic(unittest.TestCase):
         stats = QUEUE_UI_SOURCE.split("QueuePrepareCompletionStats:", 1)[1].split(
             "QueueDrawInfo:", 1
         )[0]
+        next_drv = (Path(__file__).resolve().parents[1] / "next_l2drv.asm").read_text(
+            encoding="utf-8"
+        )
+        next_stats = next_drv.split("L2CompletionStats:", 1)[1].split(
+            "L2TransferStats:", 1
+        )[0]
         self.assertNotIn("call ShiftRightN_32", stats)
+        self.assertNotIn("call ShiftRightN_32", next_stats)
         self.assertIn("ld (calc_done_lo), hl", stats)
         self.assertIn("ld (calc_total_lo), hl", stats)
-        self.assertIn("ld hl, (Wifi.session_elapsed_sec)", stats)
-        self.assertIn("ld a, (Wifi.session_elapsed_ticks)", stats)
+        self.assertIn("L2E_COMPLETION_STATS", stats)
+        self.assertIn("session_elapsed_sec", next_stats)
+        self.assertIn("session_elapsed_ticks", next_stats)
         self.assertIn(".rate_min:\n    ld hl, #FFFF", stats)
         self.assertNotIn("operation_state_sd_write_ticks", QUEUE_UI_SOURCE)
         self.assertNotIn("StartSdIoTimer", NET_SOURCE)
@@ -313,6 +322,18 @@ class TestServerArithmetic(unittest.TestCase):
     def test_progress_gate_clamps_zero_and_two_mebibytes(self):
         self.assertEqual(progress_gate_z80(0), 1)
         self.assertEqual(progress_gate_z80(2 * 1024 * 1024), 0xFFFF)
+        for size in (0xFFFFFFE0, 0xFFFFFFE1, 0xFFFFFFFF):
+            self.assertEqual(progress_gate_z80(size), 0xFFFF)
+
+    def test_large_live_speed_keeps_the_full_byte_numerator(self):
+        for hz in (50, 60):
+            for done in (0x08000000, 0x10000000, 0x80000000, 0xFFFFFFFF):
+                for ticks in (1, 0x7FFFFF, 0x800000, 0xFFFFFF):
+                    with self.subTest(done=done, ticks=ticks, hz=hz):
+                        expected = min(99, (done * hz + ticks * 512) // (ticks * 1024))
+                        if done * hz < ticks * 1024:
+                            expected = 0
+                        self.assertEqual(transfer_speed_z80(done, ticks, hz)[0], expected)
 
     def test_session_time_keeps_subsecond_ticks_across_files(self):
         for ticks, expected in (
@@ -336,7 +357,7 @@ class TestServerArithmetic(unittest.TestCase):
             (seconds & 0xFFFF, seconds >> 16, remainder),
         )
         self.assertEqual(
-            session_elapsed_z80(((0xFFFFF0, 0x000030),)),
+            session_elapsed_z80(((0xFFFFFFF0, 0x000030),)),
             (1, 0, 14),
         )
 
@@ -356,7 +377,7 @@ class TestServerArithmetic(unittest.TestCase):
         transfer = UI_SOURCE.split("UpdateTransferInfoAtTicks:", 1)[1].split(
             ".paint:", 1
         )[0]
-        self.assertIn("ld a, (eta_product + 2)", transfer)
+        self.assertIn("ld de, (RATE_TICKS + 2)", transfer)
         self.assertIn("ld b, 9", transfer)
         self.assertIn("jr c, .speed_subone", transfer)
         self.assertNotIn("ld b, 10 : call ShiftRightN_32   ; HL = KB done", transfer)

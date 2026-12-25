@@ -1,6 +1,7 @@
 """Independent 4 KiB LZ segments; z2 groups them under one receiver credit."""
 
 import struct
+from collections.abc import Iterable, Iterator
 
 BLOCK_SIZE = 4096
 _PACK_CACHE_BLOCKS = 64
@@ -74,17 +75,16 @@ def _pack_block(data: bytes, *, longest: bool) -> bytes:
     return min(packed, _pack_block(data, longest=False), key=len) if changed_match else packed
 
 
-def compressed_blocks(data: bytes, *, grouped: bool = False, cancel=None) -> list[bytes]:
-    """Use >=50% total savings; z2 groups cap at 4 KiB encoded / 32 KiB decoded."""
-    if len(data) < BLOCK_SIZE:
-        return []
-    blocks = []
+def iter_packed_blocks(
+    segments: Iterable[bytes], *, grouped: bool, cancel=None
+) -> Iterator[bytes]:
+    """Frame 4 KiB segments, keeping at most one unfinished z2 group."""
     packed_cache: dict[bytes, bytes | None] = {}
-    framed_size = 0
-    for pos in range(0, len(data), BLOCK_SIZE):
+    group = bytearray()
+    decoded = 0
+    for raw in segments:
         if cancel and cancel():
             raise InterruptedError("Transfer cancelled")
-        raw = data[pos:pos + BLOCK_SIZE]
         if raw in packed_cache:
             packed = packed_cache[raw]
         else:
@@ -94,23 +94,37 @@ def compressed_blocks(data: bytes, *, grouped: bool = False, cancel=None) -> lis
             if len(packed_cache) == _PACK_CACHE_BLOCKS:
                 del packed_cache[next(iter(packed_cache))]
             packed_cache[raw] = packed
+        if group and (
+            packed is None
+            or len(group) + len(packed) > BLOCK_SIZE
+            or decoded + len(raw) > 32768
+        ):
+            yield struct.pack("<HH", len(group), decoded) + group
+            group.clear()
+            decoded = 0
         if packed is None:
-            block = struct.pack('<HH', len(raw) | 0x8000, len(raw)) + raw
-            blocks.append(block)
-            framed_size += len(block)
+            yield struct.pack("<HH", len(raw) | 0x8000, len(raw)) + raw
+        elif grouped:
+            group.extend(packed)
+            decoded += len(raw)
         else:
-            if grouped and blocks:
-                encoded, decoded = struct.unpack('<HH', blocks[-1][:4])
-                if encoded + len(packed) <= BLOCK_SIZE and decoded + len(raw) <= 32768:
-                    blocks[-1] = (struct.pack('<HH', encoded + len(packed), decoded + len(raw))
-                                  + blocks[-1][4:] + packed)
-                    framed_size += len(packed)
-                    if framed_size * 2 > len(data):
-                        return []
-                    continue
-            block = struct.pack('<HH', len(packed), len(raw)) + packed
-            blocks.append(block)
-            framed_size += len(block)
+            yield struct.pack("<HH", len(packed), len(raw)) + packed
+    if group:
+        yield struct.pack("<HH", len(group), decoded) + group
+
+
+def compressed_blocks(
+    data: bytes, *, grouped: bool = False, cancel=None
+) -> list[bytes]:
+    """Use >=50% total savings, including the four-byte group headers."""
+    if len(data) < BLOCK_SIZE:
+        return []
+    segments = (data[pos : pos + BLOCK_SIZE] for pos in range(0, len(data), BLOCK_SIZE))
+    blocks = []
+    framed_size = 0
+    for block in iter_packed_blocks(segments, grouped=grouped, cancel=cancel):
+        framed_size += len(block)
         if framed_size * 2 > len(data):
             return []
+        blocks.append(block)
     return blocks

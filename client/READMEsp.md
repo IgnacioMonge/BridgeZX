@@ -1,4 +1,4 @@
-# Cliente BridgeZX 1.3.0
+# Cliente BridgeZX 1.4.0
 
 [English](README.md) · [Guía principal de BridgeZX](../READMEsp.md) · [Descargas](https://github.com/IgnacioMonge/BridgeZX/releases/latest)
 
@@ -61,9 +61,11 @@ dirección IP en el cliente, añade ficheros o carpetas —también puedes
 soltarlos sobre la cola—, espera a que el estado indique que el Spectrum
 está listo y pulsa **Send queue**.
 
-Si un Next usa firmware ESP legacy, el cliente muestra **legacy ESP firmware
-compatibility mode** y activa automáticamente su ruta de transferencia
-regulada correspondiente.
+**OLD ESP FIRMWARE** junto al estado de la conexión indica que el ESP de ese
+Next no tiene recepción pasiva, como ESP-AT 1.2.0.0. En Next `1.4.0+`, el
+cliente adapta automáticamente el tamaño de bloque (16 KiB en bancos cuando el
+servidor lo admite, o 2 KiB / 1 KiB hasta la `1.3.0`) y espera cada
+respuesta. No tienes que cambiar nada.
 
 Después de una detección correcta, el banner muestra una imagen de estudio
 recortada del Classic o Next detectado. Cambiar la IP, desconectar o una
@@ -101,7 +103,7 @@ otro envío.*
 
 En Next, BREAK cancela una transferencia activa y el cliente indica que la
 cancelación se inició en el Spectrum. Si el servidor está esperando, BREAK
-vuelve a NextZXOS, o a BASIC en Classic.
+pide confirmación: un segundo BREAK vuelve a NextZXOS, o a BASIC en Classic.
 
 Cerrar la aplicación durante una transferencia activa pide confirmación.
 Elegir **No** mantiene la ventana y el envío en marcha; elegir **Yes** cancela
@@ -137,7 +139,7 @@ una transacción de recuperación RunOnce antes de renombrarlos. Una copia
 ejecutada desde el código fuente nunca se sobrescribe; el diálogo remite
 a la descarga empaquetada.
 
-Los envíos BRXQ v3 comprueban el destino y la integridad del contenido,
+Las subidas de BridgeZX comprueban el destino y la integridad del contenido,
 pero no autentican al remitente. Mantén el servidor del Spectrum en una LAN
 de confianza. Una autenticación adecuada exige una futura revisión del
 protocolo y un aprovisionamiento seguro de claves, no un token estático
@@ -146,16 +148,21 @@ compartido.
 **Check Updates** actualiza o reinstala los dos ficheros del servidor cuando el
 manifiesto incluye el ZIP del modelo conectado. Qt verifica el SHA-256 del ZIP,
 envía el cargador como `BRZX.LDR` (Classic) o `BRZXN.LDR` (Next) y después
-envía el binario como `BRZX`. Es el mismo procedimiento que usa la CLI. Cinco
-segundos después del reinicio, Qt vuelve a comprobar el modelo y la versión.
-Los manifiestos antiguos ofrecen la actualización solo del binario.
+envía el binario como `BRZX`. Qt y la CLI comprueban la longitud y el CRC
+del cargador antes de enviarlo. El Spectrum repite la comprobación antes de
+sustituirlo. Tras el reinicio, el cliente comprueba el modelo y el recibo de
+esa instalación dos veces, con cinco segundos de intervalo. Qt también
+comprueba la versión publicada.
 
-Arranca el receptor desde la unidad del sistema para que el nuevo binario
-pueda instalar el cargador recibido. La comprobación de disponibilidad
-confirma la versión del servidor en ejecución. El binario anterior se conserva
-como `.BAK`. Para la primera instalación, o si un receptor Classic antiguo
-rechaza el binario por su tamaño, copia la pareja a la SD. En Classic los
-ficheros van en `/BIN` y en Next, en `/DOT`.
+Arranca el receptor desde la unidad del sistema. Usa el cliente actualizado y
+una pareja de la misma compilación nueva (`1.4.0+`). Al actualizar desde
+`1.3.0` a `1.4.0`, copia ambos ficheros a la SD una vez manualmente porque
+cambia el formato de paquete del Spectrum; a partir de `1.4.0`, las
+actualizaciones emparejadas por Wi-Fi sustituyen ambos automáticamente. Al actualizar solo el binario, el
+nuevo servidor ignora cualquier `.LDR` anterior y conserva el binario previo
+como `.BAK`. Para instalar una pareja antigua sin verificación del cargador,
+para la primera instalación o si un Classic rechaza el binario por su tamaño,
+copia ambos ficheros a la SD. Usa `/BIN` en Classic y `/DOT` en Next.
 
 Para enviar una compilación local del servidor desde la línea de
 comandos:
@@ -199,7 +206,8 @@ Si no está disponible, utiliza `BridgeZX` dentro de Descargas y la crea si hace
 cambia y recuerda el destino con la recepción parada. La misma tabla muestra
 archivos recibidos, avance y resultados. **STOPPED**, **LISTENING** y **SPECTRUM CONNECTED**
 reflejan la escucha y la conexión real; recibir no exige una detección READY
-del ZX. **Disable reception** detiene la escucha antes de volver a **Send to Spectrum**,
+del ZX (el receptor responde de forma segura sin crear ficheros vacíos a las
+sondas de detección de los Spectrum `1.4.0+`). **Disable reception** detiene la escucha antes de volver a **Send to Spectrum**,
 que conserva su cola y exige READY. Los resultados correctos siguen en verde
 mientras la recepción está disponible; la siguiente recepción los sustituye,
 mientras que una fallida sigue en la lista encima de los archivos nuevos. El
@@ -228,19 +236,31 @@ sustitúyela por la IPv4 local de tu ordenador:
 ```text
 .brzx -send 192.168.1.10 "FILE.TAP"
 .brzx -send 192.168.1.10 7000 "FILE.TAP"
-.brzx -send "My directory"
+.brzx -send -to 192.168.1.10 7000
+.brzx -send "."
+.brzx -send "*.tap"
 .brzxn -send 192.168.1.10 "Long file name.tap"
 .brzxn -send 192.168.1.10 6144 "My directory"
 .brzxn -send "Long file name.tap"
-.brzxn -send 192.168.1.10
+.brzxn -send -to 192.168.1.10
+.brzxn -send "My directory/**/*.tap"
 ```
 
-Next guarda el HOST [PUERTO] de cada `-send` en `/DOT/BRZXN.CFG`. Sin HOST y
-con un archivo o carpeta entre comillas envía al ordenador guardado. En el
-primer envío sin destino pide el ordenador y el puerto, y continúa con el
-elemento elegido. Puedes cambiar el destino con `.brzxn -send -to HOST [PUERTO]`. Classic
-guarda el HOST [PUERTO] de cada `-send` correcto en `/BIN/BRZX.CFG` y lo
-reutiliza igual.
+Usa `-send -to HOST [PUERTO]` en ambos destinos para guardar el ordenador en su
+CFG. Si omites PUERTO en esta orden, se usa 6144. Classic guarda también en
+`/BIN/BRZX.CFG` el destino indicado en un envío correcto. Next lo guarda en
+`/DOT/BRZXN.CFG` cuando lo indicas y admite además la forma anterior
+`.brzxn -send HOST`. Para enviar al destino guardado, escribe entre comillas
+los nombres simples y los que llevan espacios. Un punto, el directorio padre,
+una ruta con barra o una máscara pueden ir sin comillas. Si falta el destino,
+Next lo pide y continúa el envío elegido; Classic muestra la sintaxis.
+
+En el directorio actual, `"."` envía todo el árbol y `"*"` solo sus ficheros
+inmediatos. `"?.tap"` elige los TAP de aquí con nombre de un carácter y
+`"**/*.tap"` todos los TAP de aquí y de los subdirectorios. Una base con nombre,
+como `"GAMES/**/*.tap"`, conserva `GAMES/` en el ordenador. La máscara se
+compara con el nombre del fichero sin distinguir mayúsculas ASCII y solo vale
+para ese envío. Si no hay coincidencias, el envío termina sin conectar.
 
 Ambos destinos abren la pantalla habitual de BridgeZX, anuncian toda la cola y
 muestran avance global y resultados por archivo; pulsa una tecla para salir.
@@ -260,8 +280,9 @@ Si otra herramienta de Next dejó el ESP a otra velocidad, `.brzxn -send`
 reinicia el módulo por sí mismo antes de conectar; Classic sigue esperando el
 ESP a 115200.
 
-Next envía con el perfil de 115200 baudios. El experimento fallido de envío
-inverso a 2 Mbaudios queda excluido; no se promete envío rápido Next al ordenador.
+Next envía a 2 Mbaudios cuando su ESP acepta el cambio; si no, usa
+115200 baudios. Las placas anteriores al KS2 cuyo ESP no tiene recepción pasiva
+envían a 230400 baudios.
 
 **NextZXOS 2.07 o posterior.** Extrae el paquete Next en la raíz de la SD y
 abre `BRZXMENU.DOT` una vez desde el navegador.
@@ -275,7 +296,8 @@ repetir la instalación después de actualizar NextZXOS.
   fichero o carpeta para enviarlo con sus subcarpetas. La primera vez,
   introduce el nombre o la IP local del ordenador. Pulsa Intro para aceptar
   el puerto 6144 o escribe el puerto que muestra el receptor. Next guarda el
-  destino y continúa ese mismo envío.
+  destino y continúa ese mismo envío. Puedes cambiarlo después con
+  `.brzxn -send -to HOST [PUERTO]`.
 - Sobre una carpeta aparece también **Filter...**. Escribe
   una máscara como `*.tap` y elige si quieres incluir las subcarpetas. Los
   valores por defecto envían todos los ficheros del primer nivel. Pulsa
@@ -310,15 +332,19 @@ resultado final antes de iniciar el envío.
 - Como máximo 999 ficheros en un envío lógico.
 - Como máximo 99 ficheros y 4096 bytes de manifiesto en cada lote
   transparente.
-- Como máximo 2 MiB por fichero.
+- Hasta 4.294.967.295 bytes (4 GiB menos un byte) por envío, incluso si
+  solo contiene un fichero.
 - Como máximo 127 bytes por ruta remota.
 - Los errores conocidos de cada fichero se acumulan sin detener los
   ficheros posteriores.
 
-El hardware Wi-Fi/UART/SD real es más fiable con juegos y recursos
-pequeños. Las transferencias de varios megabytes pueden detenerse o
-fallar bajo carga; el límite estricto de 2 MiB no garantiza el
-rendimiento.
+Para transferir ficheros de más de 2 MiB, actualiza el cliente y el servidor
+del Spectrum. El ordenador hace una copia temporal de todos los ficheros de
+más de 2 MiB. Necesitarás espacio libre para la suma de sus tamaños. Si el
+Classic admite compresión (`1.3.0+`), el cliente también evalúa los
+ficheros de más de 2 MiB y menos de 2 GiB. Los comprime solo si reduce al
+menos a la mitad los datos enviados. Una carga elevada en la red Wi-Fi, la
+UART o la tarjeta SD puede interrumpir una transferencia grande.
 
 <a id="6-generar-un-paquete-nativo"></a>
 ## 6. Generar un paquete nativo
@@ -364,10 +390,13 @@ python3 -m unittest discover -s tests -v
 <a id="8-notas-tecnicas"></a>
 ## 8. Notas técnicas
 
-- La versión actual del cliente es la 1.3.0. Admite automáticamente firmware ESP
-  moderno y antiguo en Next.
-- El formato de trama LAIN v2 transporta manifiestos de cola BRXQ v3
-  correlacionados y resultados CRC-16/CCITT.
+- La versión actual del cliente es la 1.4.0. Se adapta automáticamente al
+  firmware ESP moderno y antiguo en Next, a la temporización UART de Classic
+  `1.4.0+` y a la detección automática de equipo al enviar desde el Spectrum.
+- Los detalles de tramas, colas y comprobación de integridad están en la
+  [guía del protocolo](../docs/protocol-brxq-v3-global.md).
+- La cola del escritorio omite ficheros vacíos (`0` bytes) al explorar carpetas;
+  `-send` entre dos Spectrum `1.4.0+` sí admite ficheros de `0` bytes.
 - La GUI y la CLI comparten `bridgezx/transfer.py`; no existe una
   implementación del protocolo distinta por sistema operativo.
 - El historial de direcciones IP se guarda en

@@ -141,6 +141,11 @@ class TestDirectoryPolicyExecution(unittest.TestCase):
                 (b"/", root, live_dir + b"/" + live.lower(), False),
                 (b"/" + live_dir, root + live_dir + b"/", live, False),
                 (b"/", b"BAD", b"ONE.TAP", False),
+                (b"", root, live_dir + b"/" + live + b".BAK", True),
+                (b"", root, live_dir + b"/" + live + b"/A", True),
+                (b"", root, live_dir + b"X/" + live, True),
+                (b"", root + live_dir + b"/SUB", live, True),
+                (b"", root + live_dir.lower() + b"/", live.lower(), False),
                 (b"", root, b"GAMES/ONE.TAP", True),
                 (b"/GAMES", root + b"GAMES", b"SYS/ONE.TAP", True),
             )
@@ -165,6 +170,20 @@ class TestDirectoryPolicyExecution(unittest.TestCase):
 
     def test_development_directories(self):
         self.check_build(True)
+
+    def test_classic_lfn_filter_preserves_spelling_and_rejects_invalid_bytes(self):
+        cpu = Cpu(False)
+        cpu.write("Wifi.probe_lfn", ord("l"))
+        dest = cpu.addr("EsxDOS.path_buf")
+        for char in range(256):
+            path = b"X" + bytes([char]) + b"Y"
+            cpu.mem[0x6000:0x6003] = path
+            cpu.pair(2, 0x6000)
+            cpu.r[0] = len(path)
+            cpu.run("EsxDOS.buildPathBuf")
+            self.assertEqual(not (cpu.f & 1), build_path_buf_ok(path), path)
+            if not cpu.f & 1:
+                self.assertEqual(cpu.mem[dest:dest + 4], path + b"\0")
 
     def test_build_path_buf_rejects_trailing_space_and_dot(self):
         for next_uart in (False, True):
@@ -437,12 +456,20 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         self.assertNotIn("QUEUE_MANIFEST_VERSION_PATHS", queue)
         self.assertNotIn("entry_actual", queue)
         self.assertNotIn("queue_files_ptr", queue)
+        self.assertIn("call CheckBrxqHeader", load)
+        net = (SERVER / "modules/net.asm").read_text(encoding="utf-8")
+        hdr = section("modules/net.asm", "CheckBrxqHeader:", "ManifestMatchesActiveOperation:")
         self.assertIn(
-            "cp QUEUE_MANIFEST_VERSION\n"
-            "    jp nz, .bad\n"
-            "    inc hl",
-            load,
+            "ld de, ManifestMatchesActiveOperation.magic\n"
+            "    ld b, 5\n"
+            "    call CompareDeHl",
+            hdr,
         )
+        self.assertIn(
+            'brxq_magic: db "BRXQ", QUEUE_MANIFEST_VERSION',
+            net,
+        )
+        self.assertIn(".magic = brxq_magic", net)
         # Manifest entry name_len 1..127 (MAX_REL_PATH)
         self.assertIn(
             "cp 1\n    jr c, .bad\n    cp MAX_REL_PATH + 1\n    jr nc, .bad",
@@ -478,7 +505,7 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         self.assertEqual(3, bp.count("or a\n    jr z, .bp_bad"))
         # Classic validates DOS 8.3 aliases; Next keeps the long-name path.
         self.assertIn("call .bp_classic_ok", bp)
-        self.assertIn(".bp_classic_end:", bp)
+        self.assertIn("cp 3", bp)
         self.assertIn("cp 8", bp)
         self.assertNotIn("ld de, filename", bp)
         # Long-name bytes go through the shared forbidden table; '/' is a
@@ -496,7 +523,7 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         # non-dot byte. Classic switches to that filter on esxDOS 0.9.0+.
         self.assertEqual(2, bp.count("call .bp_tail"))
         self.assertIn("sub '.'\n    sub 1\n    ret", bp)
-        self.assertEqual(2, bp.count("ld a, (Wifi.probe_lfn)\n    cp 'l'"))
+        self.assertEqual(1, bp.count("ld a, (Wifi.probe_lfn)\n    cp 'l'"))
 
     def test_directories_are_created_in_the_manifest_ack_window(self):
         net = (SERVER / "modules/net.asm").read_text(encoding="utf-8")
@@ -515,7 +542,7 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         )
         self.assertLess(
             accept.index("call UI.QueueCommitManifestView"),
-            accept.index("call sendAck"),
+            accept.index("call sendManifestAck"),
         )
         self.assertIn("jr c, .manifest_invalid", accept)
         self.assertIn("PrecreateManifestDirs:", net)
@@ -612,7 +639,8 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         self.assertNotIn("prepareFile:", esx)
         self.assertNotIn("checkProtectedDir:", esx)
         self.assertIn("ld hl, (open_path)", esx)
-        self.assertEqual(1, esx.count("ESX ESX_FOPEN\n    jr c, .err"))
+        self.assertEqual(1, esx.count("ESX ESX_FOPEN"))
+        self.assertIn("ESX ESX_FOPEN\n    ret c\n    ld (fhandle), a", esx)
 
     def test_fopen_error_never_prints_uninitialized_control_filename(self):
         error_path = section(
@@ -636,11 +664,11 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         esx = (SERVER / "modules/esxdos.asm").read_text(encoding="utf-8")
         dot = (SERVER / "dot.asm").read_text(encoding="utf-8")
         # NextZXOS F_GETCWD writes the full path; a 128-byte buffer at #7E80
-        # would overrun into the #7F00 scratch (glyph_buf/hdr_buf/fname_buf).
+        # would overrun into the #7F00 scratch (hdr_buf/fname_buf).
         self.assertIn("DIR_BUFFER_SIZE = 256\ndir_buffer = #7E00", esx)
         self.assertNotIn("dir_buffer = #7E80", esx)
         self.assertIn(
-            "EsxDOS.dir_buffer + EsxDOS.DIR_BUFFER_SIZE <= Display.glyph_buf",
+            "EsxDOS.dir_buffer + EsxDOS.DIR_BUFFER_SIZE <= Wifi.hdr_buf",
             dot,
         )
 
@@ -657,7 +685,8 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
             "modules/queue_ui.asm", "QueueBuildLineTable:", "QueueLineForIndex:"
         )
         self.assertNotIn("ESX ", build)  # no esxDOS work in the builder
-        self.assertIn("cp QUEUE_VISIBLE_FILES - 1", build)
+        self.assertIn("QUEUE_VISIBLE_FILES", build)
+        self.assertIn("sub QUEUE_VISIBLE_FILES", build)
         self.assertIn("keep header and first file on one page", build)
         self.assertIn("call QueueCachePagePointer", build)
         self.assertIn("QUEUE_MAX_PAGES                = 20", queue)
@@ -677,10 +706,10 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
             "QueueClearUnusedPageRows:",
         )
         self.assertIn("call QueueDrawManifestPage", ensure)
-        self.assertIn("call QueueClearPagePaddingRow", ensure)
+        self.assertIn("call QueueClearUnusedPageRows", ensure)
         self.assertLess(
             ensure.index("call QueueDrawManifestPage"),
-            ensure.index("call QueueClearPagePaddingRow"),
+            ensure.index("call QueueClearUnusedPageRows"),
         )
         self.assertNotIn("call QueueClearRow\n    call QueueDrawManifestPage", ensure)
         page_draw = section(
@@ -736,8 +765,7 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         self.assertIn("call QueueRowForLineVisible\n    ret c", header)
         self.assertIn("dec a                       ; drop the trailing '/'", header)
         self.assertIn("call QueuePathLeafDepth", header)
-        self.assertIn("call QueueDrawMiddleName", header)
-        self.assertIn("sub c\n    ld (elide_max), a", header)
+        self.assertIn("jp QueueDrawLeafAtDepth.draw", header)  # same elision as the files
         self.assertNotIn("call QueueDrawActiveMarkerAtRow", header)
 
     def test_file_rows_indent_the_leaf_by_bounded_parent_depth(self):
@@ -754,6 +782,7 @@ class TestHierarchicalPathSourceGuards(unittest.TestCase):
         self.assertIn("add a, QUEUE_NAME_COL", leaf)
         self.assertIn("cp 4", leaf)
         self.assertIn("dec a                       ; separators -> parent header depth", leaf)
+        self.assertIn("sub c\n    ld (elide_max), a", leaf)
         self.assertIn("call QueueDrawMiddleName", leaf)
         self.assertIn("jp QueueResetElideMax", leaf)
         self.assertIn(

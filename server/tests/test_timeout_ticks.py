@@ -64,7 +64,7 @@ class TestTimeoutTicks(unittest.TestCase):
         )[0]
         self.assertIn("ld bc, 4096", wait)
         self.assertIn("call StartTimeout", wait)
-        self.assertIn("ld hl, recv_no_ui.seq_ready", wait)
+        self.assertIn("ld hl, seq_ready_core", wait)
         self.assertIn("jr nc, .timeout", wait)
         self.assertIn(".ready:\n    or a\n    ret", wait)
         self.assertIn(".timeout:\n    scf\n    ret", wait)
@@ -80,28 +80,19 @@ class TestTimeoutTicks(unittest.TestCase):
 
         self.assertLess(isr.index("push af"), isr.index("push hl"))
         self.assertLess(isr.index("pop hl"), isr.index("pop af"))
-        self.assertEqual(isr.count("inc (hl)"), 3)
+        self.assertEqual(isr.count("inc (hl)"), 4)
         self.assertIn("ld hl, IM2_TICKS", isr)
         self.assertIn("IM2 ISR overlaps vector table", NET_SOURCE)
 
-    def test_long_statistics_use_a_stable_24_bit_tick(self):
+    def test_long_statistics_use_a_stable_32_bit_tick(self):
         setup = NET_SOURCE.split("setup_im2:", 1)[1].split(".isr_data:", 1)[0]
-        read = NET_SOURCE.split("ReadIm2Ticks24:", 1)[1].split(
-            "; Return the current file", 1
-        )[0]
-        elapsed = NET_SOURCE.split("ReadXferElapsedTicks24:", 1)[1].split(
-            "; =============================================================================", 1
-        )[0]
-
-        self.assertIn("ld (IM2_TICKS + 2), a", setup)
-        self.assertGreaterEqual(read.count("ld a, (IM2_TICKS + 2)"), 2)
-        self.assertIn("ld hl, (IM2_TICKS)", read)
-        self.assertIn("ld de, (IM2_TICKS)", read)
-        self.assertIn("ld a, h : cp d", read)
-        self.assertIn("ld a, l : cp e", read)
-        self.assertIn("jr nz, .retry", read)
-        self.assertIn("ld a, (UI.xfer_start_frames_hi)", elapsed)
-        self.assertIn("sbc a, d", elapsed)
+        read = NET_SOURCE.split("ReadIm2Ticks32:", 1)[1].split("StartFileTimer:", 1)[0]
+        self.assertIn("ld (IM2_TICKS + 2), hl", setup)
+        self.assertLess(read.index("ld de, (IM2_TICKS + 2)"), read.index("ld hl, (IM2_TICKS)"))
+        self.assertLess(read.index("ld hl, (IM2_TICKS)"), read.index("ld bc, (IM2_TICKS + 2)"))
+        self.assertIn("ld a, d : cp b", read)
+        self.assertIn("ld a, e : cp c", read)
+        self.assertEqual(read.count("jr nz, .retry"), 2)
 
     def test_manifest_idle_lease_boundary_and_word_wrap(self):
         self.assertGreaterEqual(MANIFEST_IDLE_TICKS / 60, 15)
@@ -146,17 +137,27 @@ class TestTimeoutTicks(unittest.TestCase):
         self.assertIn("cp MANIFEST_IDLE_TICK_HI", guard)
         self.assertIn("jp nc, Wifi_ManifestIdleAbort", guard)
         self.assertNotIn("ld (UI.xfer_start_frames)", guard)
-        for start, end in (
-            ("readByteTimeout:", "readByteAtTimeout:"),
-            ("readByteDeadline:", "matchSeqDeadline:"),
-            (".waitIPD_loop:", ".waitIPD_manifest:"),
-            (".readChunk:", ".fast_recv_arm_timeout:"),
-            (".fast_recv_poll:", ".fast_recv_user_cancel:"),
-            (".gen_recv_poll:", ".gen_recv_user_cancel:"),
+        for start, end, helper in (
+            ("readByteTimeout:", "readByteAtTimeout:", "call CheckDiscardLease"),
+            ("readByteDeadline:", "matchSeq:", "call CheckDiscardLeaseOnly"),
+            (".waitIPD_loop:", ".waitIPD_manifest:", "call CheckDiscardLease"),
+            (".readChunk:", ".fast_recv_arm_timeout:", "call CheckDiscardLease"),
+            (".fast_recv_poll:", ".fast_recv_user_cancel:", "call CheckDiscardLease"),
+            (".gen_recv_poll:", ".gen_recv_user_cancel:", "call CheckDiscardLease"),
         ):
             with self.subTest(path=start):
                 loop = NET_SOURCE.split(start, 1)[1].split(end, 1)[0]
-                self.assertIn("call CheckDiscardLease", loop)
+                self.assertIn(helper, loop)
+        deadline = NET_SOURCE.split("readByteDeadline:", 1)[1].split("matchSeq:", 1)[0]
+        self.assertIn("ld a, (@Uart._rx_errors)\n    or a\n    ret nz", deadline)
+        self.assertNotIn("call CheckDiscardLease\n", deadline)
+
+    def test_match_seq_uses_wall_clock_deadline_instead_of_poll_count(self):
+        # Z80-09: poll-count readByteShortTimeout collapsed to ~0.5 ms at 28 MHz.
+        self.assertNotIn("readByteShortTimeout", NET_SOURCE)
+        self.assertNotIn("AT_SHORT_POLLS", NET_SOURCE)
+        match_seq = NET_SOURCE.split("matchSeq:", 1)[1].split("matchSeqDeadline:", 1)[0]
+        self.assertIn("call StartAtTimeout", match_seq)
 
 
 if __name__ == "__main__":

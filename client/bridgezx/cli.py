@@ -423,7 +423,7 @@ def cmd_update(
             staged = None
             if loader is not None:
                 staged = Path(directory) / "loader"
-                _snapshot_update_file(loader, staged, C.MAX_SINGLE_FILE_BYTES)
+                _snapshot_update_file(loader, staged, C.MAX_LOADER_BYTES)
             result = send_server_update(
                 ip,
                 payload,

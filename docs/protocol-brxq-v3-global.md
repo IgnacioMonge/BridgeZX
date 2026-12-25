@@ -3,11 +3,10 @@
 **Status:** normative, paired client/server protocol
 **Scope:** PC→ZX logical queues, path materialization, correlation, recovery, and UI
 
-The experimental reverse listener is specified in
-[the bidirectional transfer plan](plans/bidirectional-transfer.md#sesión-inversa-con-cola-completa-2026-09-30).
-It reuses these BRXQ v3 byte layouts with a direction-specific lifecycle: all
-manifests first, then all files on one connection. This does not change the
-forward q3 lifecycle below or add a manifestless fallback to the Spectrum.
+Reverse `-send` transfers reuse these BRXQ v3 byte layouts with a
+direction-specific lifecycle (all manifests first, followed by files in one
+pass or one TCP connection per manifest). This does not change the forward `q3`
+lifecycle below or add a manifestless fallback to the Spectrum.
 
 ## 1. Compatibility
 
@@ -26,6 +25,24 @@ then sends at most 1024 bytes and waits for the next credit before continuing.
 The final `OK\r\n` remains the manifest/file result. Clients retain `q3f`
 support for the earlier 256-byte experimental server.
 
+A server that also advertises `b2` takes the payload of a queued file in blocks
+of 2048 bytes when its LAIN marker is `FB` instead of `FN`. Credits work the
+same way. Manifests and both files of an update keep `FN` and 1024 bytes. A
+Next server that allocates two 8 KiB NextZXOS pages additionally advertises
+`b16`, accepting queued file blocks of 16384 bytes marked `FC` on `q3f1k`
+connections (or `TC`/`XC` in P2P). Neither `b2` nor `b16` applies without
+`q3f1k`. A credit asks for the next block; the server may grant it before it has
+written the previous one, so only the final `OK` confirms the file.
+
+The `u32` capability raises the per-file limit to the unsigned 32-bit queue
+total. For a queue containing any file over 2 MiB the client requires `u32`
+at discovery and at every batch handshake, before sending a manifest.
+Next uses all 32 LAIN length bits with `FN`. On Classic with `z1`, raw files
+of 2 GiB or more use `FL` instead of `FN` to distinguish a full 32-bit
+length from the compression flag. Classic accepts `FL` only for a queued
+file with bit 31 set. Reverse transfers keep `FT`, or `FX` when a Next masks
+the file, with a 32-bit length and a trailing CRC. Older desktop receivers still enforce their 2 MiB limit.
+
 Classic may additionally advertise `z1` alongside `q3`. This optional extension
 compresses ordinary file payloads as described below; manifests, updates and
 clients that do not select compression retain the existing q3 transport.
@@ -41,8 +58,32 @@ capability, not version-string equality, is the compatibility boundary. BRXQ v2,
 incompatible. No mixed mode exists.
 
 The manifestless `BRZX` autoupdate control transfer is outside this protocol and
-carries only the payload; a loader update travels before it as an ordinary
-queued file. It is accepted only while no BRXQ operation is active.
+carries only the payload. A loader update travels before it as an ordinary
+queued file. The server accepts the control transfer only outside an active
+BRXQ operation.
+
+The nine-byte `BRX2`/`BRN2` indexed multi-section container (`JP entry`,
+`BRX2`/`BRN2`, u16 `total_size`) is followed by `BLD1`, the complete loader
+length and CRC-16-CCITT (two little-endian 16-bit words), eight receipt/ticket
+bytes, `section_count` (`1..8`), `container_flags`, and `N*12`-byte section
+descriptors (`sec_id`, `sec_flags`, `file_off`, `disk_size`, `load_addr`,
+`raw_size`, `crc16`). Sections (`CORE`, `RCV`, `SND`, Classic `INIT`/`UPD`,
+Next `UART_HI`) may be ZX0 v2 forward in-place compressed (`SEC_FLAG_ZX0`)
+and are CRC-checked before decompression; active sections in RECV or SEND
+modes never overlap. Upgrading from `1.3.0` (`BRX1`/`BRN1`) requires copying
+the matching loader and payload pair onto the SD card once manually.
+The staged file is `BRZX.LDR` on Classic and `BRZXN.LDR` on Next. A zero
+ticket skips promotion.
+
+Once on `BRX2`/`BRN2`, the payload ACK confirms the BIN rename and the loader
+verifies the section table before launching. The new server checks the staged
+loader through EOF before replacing the live copy. Only a successful
+installation echoes `pair` followed by the eight digits in the probe capability
+list. Otherwise the server advertises `pairinactive`. The client checks the
+receipt after restart and again five seconds later, including on reinstall.
+A subsequent cold boot clears the receipt. The ticket correlates a reply
+with the update on a trusted LAN.
+
 A manifest-backed file whose LAIN leaf is `BRZX` remains ordinary queue data;
 user-controlled data names never select a control path.
 
@@ -101,6 +142,10 @@ Each entry has a fixed eight-byte prefix followed by its path:
 | 1 | path length |
 | 1..127 | ASCII relative path |
 
+The six-byte size text is for display only. If the usual one-decimal MiB
+value would exceed the field, round to whole MiB (for example, `4096M`).
+The LAIN length and the BRXQ totals retain their exact byte counts.
+
 Indices are exactly `1..N` in wire order. Paths use `/`, contain no empty, `.` or
 `..` component, and are materialized once before partitioning:
 
@@ -134,11 +179,12 @@ offset[i] == sum(local_counts before i)
 ```
 
 Every manifest and preflight size is validated before the first transfer
-connection. Each file is then read once into a bounded snapshot immediately
-before it is sent; its CRC/header and payload use those exact same bytes. The
-snapshot pass verifies the exact preflight size, so a changed file never gets a
-stale header. If local preparation fails after manifest acceptance, the client
-sends a best-effort correlated operation cancel.
+connection. Before opening that connection, the desktop client copies files
+over 2 MiB to temporary storage in chunks to keep memory bounded and avoid
+holding a receiver lease during the CRC pass. It snapshots smaller files in
+memory just before sending each one. Both paths verify the preflight size
+and use the same bytes for CRC and transmission. If local preparation fails
+after manifest acceptance, the client sends a best-effort correlated cancel.
 
 The first manifest has `offset=0, ordinal=1`. The final manifest closes the exact
 global file range. An intermediate manifest must leave files pending.
@@ -216,6 +262,40 @@ and `DDD/DDD` counts from 100 through 999. Bytes, progress bar, time, error coun
 footer, and completion are operation-wide. The Spectrum exposes no batch concept
 and shows one terminal screen.
 
+Speed counts file payload bytes per elapsed second (1024 bytes per displayed
+KB). Count each `z1` block or `z2` group as its four-byte header plus the
+encoded body, including raw groups. Exclude LAIN headers, manifests, credits
+and replies. Size, progress, ETA and CRC use the original file bytes.
+The Spectrum samples the current file. On Classic receive, VEL, AVG and the
+speed chart divide by the time spent reading file data from the UART, without
+disk writes, decoding, user interface work or waits. They need five 50 Hz
+ticks. Classic completion TIME runs from the first manifest body through the
+final reply and includes all of those.
+The PC times the whole `send_queue` call, including preparation and any probe
+inside that call. This elapsed clock still drives ETA and, without `rx1`,
+the speed measured on receiver credits and file results. A raw file has no
+receipt until its end, so meanwhile the PC shows an estimate that leaves out
+the data its socket may still hold. With `rx1` it does so only until the first
+measurement, which it then keeps until the next one.
+
+### 8.1. Classic receive timing (`rx1`)
+
+When Classic advertises `rx1`, the PC can request timing per queued file by
+replacing LAIN `FN` with `RN` or `FL` with `RL`. Length and compression flags
+keep their meaning. For these files only, each compression credit and final
+`OK\r\n` or recoverable `ER\r\n` appends a little-endian u32 `rx_ticks`.
+Read exactly eight bytes even when the counter contains zeroes or CR/LF.
+`CA\r\n`, manifests, updates and legacy markers keep four-byte replies.
+Raw transfers have only a final reply. No extra round trip is required.
+
+The counter starts at zero for each file. On each credit use the confirmed
+wire bytes and cumulative ticks of that file. Sum only final file counters
+for the operation. For at least five ticks, VEL rounds `bytes * 50 / (ticks *
+1024)` to nearest, while AVG divides total bytes by `ceil(ticks * 1024 / 50)`
+and takes the integer part. Both cap at 99 and show `<1` for positive subunit
+rates. Below five ticks VEL retains the last reading (initially `--`) and AVG
+shows `--` for nonempty payloads. An empty queue payload has AVG 0.
+
 ## 9. Outcomes
 
 | Event | Server/client action |
@@ -243,13 +323,13 @@ and may overwrite them; skip-existing and resume are explicitly unsupported.
 | manifest entries | 99 files |
 | manifest body | 4096 bytes |
 | remote path | 127 bytes |
-| file payload | 2 MiB |
-| aggregate payload | u32, additionally bounded by the file/count limits |
+| file payload | 4,294,967,295 bytes with `u32`, otherwise 2 MiB |
+| aggregate payload | 4,294,967,295 bytes across all manifests |
 
 ## 11. Optional Classic block compression (`z1`)
 
-The sender may set bit 31 of a queued file's LAIN size only after receiving
-the `z1` capability. The lower 31 bits are the **original** file size; LAIN CRC,
+For a Classic server advertising `z1`, bit 31 of a queued `FN` length signals
+compression. The lower 31 bits give the **original** file size. LAIN CRC,
 manifest totals, limits, progress and filesystem contents all describe those
 original bytes. Flagged manifestless frames are invalid. Unrelated flagged
 headers during an inter-manifest lease release only the local attempt.
@@ -286,14 +366,22 @@ recovery. CRC covers reconstructed bytes, never the encoded representation.
 Classic stages encoded bytes in `#D000..#DFFF` and reconstructs in
 `#C000..#CFFF`, reusing its existing 8 KiB receive allocation. Flagged transfers
 cap each UART drain at 4096 bytes to protect staging across fragmented `+IPD`
-responses. Ordinary q3 retains its 8192-byte cap. The loader ceiling is unchanged.
+responses. Ordinary Classic q3 fills the existing 8192-byte receive buffer
+across `+IPD` boundaries. The next read is limited by the free space. A full
+buffer and the exact final tail are written without padding. A short write
+is fatal. A successful file reply requires CRC and close success as before.
+The loader ceiling is unchanged.
 
-The current client selects compression automatically only for files >=4096
-bytes whose entire encoded stream, including block headers, saves at least
-50%. Individual blocks also require 50% savings or use raw encoding. Otherwise
-the file uses ordinary q3 with no new credits or block headers. This selection
-threshold is client policy, not an additional decoder restriction. The codec
-is BridgeZX's bounded byte LZ format, not LZSA, ZIP or zlib.
+For files from 4096 bytes through 2 MiB, the client can use either `z1`
+or grouped `z2`. Larger files below 2 GiB require a Classic advertising
+`u32`, `z1` and `z2` for compression. Files of 2 GiB or more always use raw
+data because their size needs bit 31. These rules exclude server updates.
+
+The client selects compression only if the entire framed stream saves at
+least 50%, counting every four-byte header. Individual segments that save
+less than 50% use raw encoding. If the file misses the threshold it uses
+ordinary q3 without block headers or credits. This threshold is client
+policy. The codec is BridgeZX's bounded byte LZ format.
 
 ### 11.1. Grouped credits (`z2`)
 
@@ -316,15 +404,57 @@ only the truthful file result after CRC and close. BREAK is checked after
 each decoded segment. Invalid groups abort and remove the partial file; an
 earlier segment may already have been written, but no group credit is issued.
 
+For eligible files over 2 MiB the client measures the grouped size from the
+temporary snapshot before the first transfer connection. Counting stops as
+soon as the stream exceeds half the original size. The client checks the
+capabilities of the actual session before setting the compression flag.
+It then encodes one group at a time from the same snapshot used for CRC,
+or sends that snapshot raw if the peer lacks grouped compression. Neither
+path stores a second file-sized copy.
+
 The client groups only compressed segments, subject to both limits, and keeps
-raw segments in separate groups. Original-byte accounting, automatic raw-file
+raw segments in separate groups. Original-byte progress, automatic raw-file
 fallback, cancellation, UNKNOWN and the loader/RAM layout remain unchanged.
 Next does not advertise `z1` or `z2`.
+
+### 11.2. Direct Spectrum-to-Spectrum P2P (`Direct Link`)
+
+Embedded senders (`.brzx -send` and `.brzxn -send`) support direct transfers
+between two Spectrums (`Classic ↔ Next`, `Classic ↔ Classic`, `Next ↔ Next`)
+as well as PC listeners:
+
+- **Non-destructive peer probe (`PING`):** Before starting, the sender opens
+  TCP connection #1 and sends a 19-byte LAIN `PING` (`FN`, index `0`, total
+  `1`, size `0`, name `"PING"`). `PC 1.4.0+` listeners reply `OK\r\nBRIDGEZX/2 pc <ver> q3,lfn,u32\r\n`
+  without writing a file; `1.3.x` PC listeners reply `ER\r\n`; Spectrum receivers
+  reply their normal `BRIDGEZX/2 <classic|next> ...` probe line. The sender
+  closes connection #1 synchronously and preserves its UART speed on reconnect.
+- **Sender origin identification & `OT`/`OX`:** P2P manifests stamp `"P2PT"`
+  (Classic) or `"P2PX"` (Next) into bytes `22..25` of `op_id` (`queue_buf+22`),
+  displaying `[ZX]` or `[NX]` before the receiver IP (`[PC]` otherwise).
+  `1.4.0+` receivers answer manifests with `OT\r\n` (Classic, or Next from
+  Classic) or `OX\r\n` (Next from Next), enabling 1-pass trailing-CRC framing
+  over one TCP connection per manifest (`TN`/`TB`/`TC` or Next-only XOR-masked
+  `XN`/`XB`/`XC`; `FT`/`FX` aliases are normalized).
+- **Empty files, Classic 8.3 & cancellation:** `1.4.0+` receivers accept 0-byte
+  queued files without entering probe mode. Targeting a non-LFN Classic (or LFN
+  paths above `126` B / components above `65` B) triggers full-operation
+  collision-safe 8.3 SFN mapping and manifest recounting. Mid-file `CA\r\n` from
+  the receiver stops the sender immediately without sending remaining blocks.
+  `1.3.0` Spectrum receivers answering `OK\r\n` are rejected (`Update receiver to 1.4.0+`).
 
 ## Change log
 
 | Date | Change |
 |---|---|
+| 2026-12-25 | Release 1.4.0 (`Direct Link`): Spectrum↔Spectrum P2P (`PING`, `OT`/`OX`, `TN`/`TB`/`TC`/`XN`/`XB`/`XC`, 0-byte files, `[PC]`/`[ZX]`/`[NX]`), `b16` (`FC`) banked 16 KiB Next RX, and `BRX2`/`BRN2` indexed multi-section container. |
+| 2026-12-23 | Add optional `b2`: 2048-byte `q3f1k` file blocks, marked `FB`. |
+| 2026-12-20 | Add optional Classic `rx1` file timing for desktop VEL and AVG. |
+| 2026-12-20 | Extend automatic Classic `z2` selection to files over 2 MiB and below 2 GiB. |
+| 2026-12-13 | Measure Classic VEL, AVG and chart over the UART time of the file data; TIME and ETA keep elapsed time. |
+| 2026-12-12 | Define transfer speed using transmitted payload bytes and receiver confirmations. |
+| 2026-12-12 | Bind paired updates to the assembled loader and confirm each installation by probe. Enforce equal byte totals on standalone manifests before ACK. |
+| 2026-12-12 | Advertise `u32` for files over 2 MiB and use `FL` for raw Classic sizes with bit 31 set. |
 | 2026-12-06 | Add Classic `sfn`/`lfn` path-materialization tokens and reject components ending in `.`. |
 | 2026-09-11 | Add optional Classic `z2` grouping: up to eight decoded segments per receiver credit, with unchanged receive memory. |
 | 2026-09-11 | Add backward-compatible `z1` Classic file compression with original-byte CRC and receiver credits. |

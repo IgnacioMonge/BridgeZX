@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import binascii
 import hashlib
 import http.client
 import io
 import json
 import runpy
+import struct
 import sys
 import tempfile
 import unittest
@@ -48,8 +50,41 @@ class Response(io.BytesIO):
     pass
 
 
-def payload(signature: bytes, size: int = 32) -> bytes:
-    return b"\xc3\x09\x80" + signature + size.to_bytes(2, "little") + b"x" * (size - 9)
+def payload(signature: bytes, size: int = 64) -> bytes:
+    """Build a minimal valid single-section BRX2/BRN2 container of exact size."""
+    header_size = C.BRZX_PAYLOAD_HEADER_BYTES + C.BRZX_SECTION_ENTRY_BYTES  # 39
+    assert size >= header_size + 1, size
+    core = b"x" * (size - header_size)
+    core_crc = binascii.crc_hqx(core, 0xFFFF)
+    entry = C.BRZX_PAYLOAD_CORE_ADDRESS
+    header = (
+        b"\xc3"
+        + entry.to_bytes(2, "little")
+        + signature
+        + size.to_bytes(2, "little")
+        + bytes(16)  # no BLD1 record unless paired_payload sets it
+        + bytes((1, 0))  # section_count=1, flags=0
+        + struct.pack(
+            "<BBHHHHH",
+            0,  # SEC_CORE
+            0x02,  # SEC_FLAG_BOOT
+            header_size,
+            len(core),
+            C.BRZX_PAYLOAD_CORE_ADDRESS,
+            len(core),
+            core_crc,
+        )
+    )
+    return header + core
+
+
+def paired_payload(signature: bytes, loader: bytes) -> bytes:
+    image = bytearray(payload(signature))
+    image[9:13] = b"BLD1"
+    image[13:15] = len(loader).to_bytes(2, "little")
+    image[15:17] = binascii.crc_hqx(loader, 0xFFFF).to_bytes(2, "little")
+    image[17:25] = bytes(8)
+    return bytes(image)
 
 
 def asset(name: str, body: bytes) -> dict:
@@ -70,8 +105,8 @@ def server_zip(entries):
 
 
 def legacy_release_json(version: str = "v1.2.3") -> bytes:
-    classic = payload(b"BRX1")
-    next_payload = payload(b"BRN1")
+    classic = payload(b"BRX2")
+    next_payload = payload(b"BRN2")
     return json.dumps(
         {
             "tag_name": version,
@@ -113,8 +148,8 @@ def component_release(
     ).encode()
     blobs = {
         **{name: f"archive:{name}".encode() for name in names.values()},
-        server_names["classic"]: payload(b"BRX1"),
-        server_names["next"]: payload(b"BRN1"),
+        server_names["classic"]: payload(b"BRX2"),
+        server_names["next"]: payload(b"BRN2"),
         "bridgezx-update.json": manifest,
     }
     index = json.dumps(
@@ -553,7 +588,7 @@ class TestApplyUpdate(unittest.TestCase):
         self.addCleanup(wait.stop)
 
     def _release(self, classic: bytes, next_payload: bytes | None = None) -> Release:
-        next_payload = next_payload or payload(b"BRN1")
+        next_payload = next_payload or payload(b"BRN2")
         assets = {}
         for name, body in (("brzx.bin", classic), ("brzxn.bin", next_payload)):
             assets[name] = ReleaseAsset(
@@ -565,7 +600,7 @@ class TestApplyUpdate(unittest.TestCase):
         return Release("1.2.3", assets)
 
     def test_stage_is_named_brzx_sent_alone_and_always_cleaned(self) -> None:
-        body = payload(b"BRX1")
+        body = payload(b"BRX2")
         staged = []
         download_events = []
 
@@ -637,14 +672,14 @@ class TestApplyUpdate(unittest.TestCase):
 
     def test_pair_is_validated_staged_then_activated_for_each_target(self):
         for target, stem, signature in (
-            ("classic", "BRZX", b"BRX1"),
-            ("next", "DOT/BRZXN", b"BRN1"),
+            ("classic", "BRZX", b"BRX2"),
+            ("next", "DOT/BRZXN", b"BRN2"),
         ):
             with self.subTest(target=target):
                 boot = bytearray(32 if target == "classic" else 0x2100)
                 if target == "next":
                     boot[12:14], boot[0x2000:0x2004] = b"TM", b"BRL2"
-                image = payload(signature)
+                image = paired_payload(signature, boot)
                 reads = []
 
                 def send(ip, paths, **options):
@@ -652,7 +687,10 @@ class TestApplyUpdate(unittest.TestCase):
                     reads.append((options["remote_names"][0], paths[0].read_bytes()))
                     if len(reads) == 2:
                         self.assertEqual(options["expected_version"], "1.2.3")
-                        self.assertEqual(options["expected_capabilities"], {"q3"})
+                        token = reads[-1][1][17:25].decode("ascii")
+                        self.assertRegex(token, "^[0-9a-f]{8}$")
+                        self.assertEqual(options["expected_capabilities"], {"q3", "pair" + token})
+                        self.settled.return_value.capabilities = frozenset(options["expected_capabilities"])
                     return TransferResult(True, "ACK")
 
                 self.settled.return_value = ProbeResult(
@@ -665,17 +703,22 @@ class TestApplyUpdate(unittest.TestCase):
                 )
                 self.assertTrue(result.ok)
                 self.assertEqual(
-                    reads, [(stem.split("/")[-1] + ".LDR", boot), ("BRZX", image)]
+                    reads[0], (stem.split("/")[-1] + ".LDR", boot)
                 )
+                name, wire = reads[1]
+                self.assertEqual(name, "BRZX")
+                self.assertEqual(wire[:17] + bytes(8) + wire[25:], image)
+                self.assertEqual(self.settled.call_args.kwargs["required_capabilities"],
+                                 {"q3", "pair" + wire[17:25].decode("ascii")})
                 self.assertEqual(self.settled.call_args.kwargs["initial_delay_ms"], 5000)
 
     def test_incomplete_or_incompatible_package_never_stages_the_loader(self):
         send = Mock()
         for entries in (
             [("BRZX", b"loader")],
-            [("DOT/BRZXN", b"unexpected"), ("BRZX.BIN", payload(b"BRX1"))],
-            [("BRZX", b"x" * 8193), ("BRZX.BIN", payload(b"BRX1"))],
-            [("BRZX", b"loader"), ("BRZX.BIN", payload(b"BRN1"))],
+            [("DOT/BRZXN", b"unexpected"), ("BRZX.BIN", payload(b"BRX2"))],
+            [("BRZX", b"x" * 8193), ("BRZX.BIN", payload(b"BRX2"))],
+            [("BRZX", b"loader"), ("BRZX.BIN", payload(b"BRN2"))],
         ):
             with (
                 self.subTest(members=[name for name, _ in entries]),
@@ -685,7 +728,7 @@ class TestApplyUpdate(unittest.TestCase):
         send.assert_not_called()
 
     def test_uncertain_loader_or_cancel_between_stages_never_activates_payload(self):
-        members = [("BRZX", b"loader"), ("BRZX.BIN", payload(b"BRX1"))]
+        members = [("BRZX", b"loader"), ("BRZX.BIN", paired_payload(b"BRX2", b"loader"))]
         send = Mock(
             return_value=TransferResult(False, "receipt lost", outcome_unknown=True)
         )
@@ -706,7 +749,7 @@ class TestApplyUpdate(unittest.TestCase):
         members = [
             ("BRZX", b"first"),
             ("BRZX", b"second"),
-            ("BRZX.BIN", payload(b"BRX1")),
+            ("BRZX.BIN", payload(b"BRX2")),
         ]
         send = Mock()
         with (
@@ -722,14 +765,14 @@ class TestApplyUpdate(unittest.TestCase):
         )
         send = Mock(return_value=TransferResult(True, "ACK"))
         result = self.apply_pair(
-            "classic", [("BRZX", b"boot"), ("BRZX.BIN", payload(b"BRX1"))], send
+            "classic", [("BRZX", b"boot"), ("BRZX.BIN", paired_payload(b"BRX2", b"boot"))], send
         )
         self.assertFalse(result.ok)
         self.assertTrue(result.outcome_unknown)
         self.assertEqual(send.call_count, 2)
 
     def test_wrong_target_or_digest_never_reaches_sender(self) -> None:
-        wrong = payload(b"BRN1")
+        wrong = payload(b"BRN2")
         sender = Mock()
         with self.assertRaisesRegex(UpdateError, "wrong target"):
             apply_update(
@@ -741,7 +784,7 @@ class TestApplyUpdate(unittest.TestCase):
             )
         sender.assert_not_called()
 
-        good = payload(b"BRX1")
+        good = payload(b"BRX2")
         release = self._release(good)
         broken = good[:-1] + b"!"
         with self.assertRaisesRegex(UpdateError, "digest"):
@@ -755,7 +798,7 @@ class TestApplyUpdate(unittest.TestCase):
         sender.assert_not_called()
 
     def test_oversized_metadata_is_rejected_before_download_or_send(self) -> None:
-        body = payload(b"BRX1")
+        body = payload(b"BRX2")
         release = self._release(body)
         bad = ReleaseAsset(
             "brzx.bin",
@@ -774,7 +817,7 @@ class TestApplyUpdate(unittest.TestCase):
         sender.assert_not_called()
 
     def test_sender_success_unknown_and_failure_are_preserved(self) -> None:
-        body = payload(b"BRX1")
+        body = payload(b"BRX2")
         release = self._release(body)
         outcomes = (
             TransferResult(True, "confirmed"),
@@ -793,7 +836,7 @@ class TestApplyUpdate(unittest.TestCase):
                 self.assertIs(actual, expected)
 
     def test_apply_update_uses_only_release_protocol_for_capability_check(self) -> None:
-        body = payload(b"BRX1")
+        body = payload(b"BRX2")
         asset_item = ReleaseAsset(
             "brzx-2.0.bin",
             "https://github.com/example/brzx-2.0.bin",
@@ -833,7 +876,7 @@ class TestApplyUpdate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             archive = Path(td) / "server.zip"
             archive.write_bytes(
-                server_zip([("BRZX", b"boot"), ("BRZX.BIN", payload(b"BRX1"))])
+                server_zip([("BRZX", b"boot"), ("BRZX.BIN", payload(b"BRX2"))])
             )
             fake_stream = Mock()
             fake_stream.__enter__ = Mock(return_value=fake_stream)

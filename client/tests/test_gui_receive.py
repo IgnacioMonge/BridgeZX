@@ -30,6 +30,7 @@ else:
     from bridgezx.crc import crc16_ccitt_bytes
     from bridgezx.gui import app as gui
     from bridgezx.protocol import (
+        MASKING_NEXT,
         build_queue_manifest_header,
         build_queue_manifest_payload,
         lain_data_header,
@@ -937,11 +938,13 @@ class TestGuiReceive(unittest.TestCase):
             port = self.start(window)
             # 2 Classic, 3 Next; 1 (older Spectrum builds) leaves the banner alone.
             for op_id, name, target in ((2, "C.BIN", "classic"), (3, "N.BIN", "next"),
-                                        (1, "OLD.BIN", "next")):
+                                        (1, "OLD.BIN", "next"), (2, "C2.BIN", "classic"),
+                                        (MASKING_NEXT, "M.BIN", "next")):
                 manifest = build_queue_manifest_payload([name], 1, sizes=[1], op_id=op_id)
                 with socket.create_connection(("127.0.0.1", port), timeout=2) as sender:
                     sender.sendall(build_queue_manifest_header(manifest, 1) + manifest)
-                    self.assertEqual(sender.recv(16), b"OK\r\n")
+                    accepted = b"OX\r\n" if op_id == MASKING_NEXT else b"OK\r\n"
+                    self.assertEqual(sender.recv(16), accepted)
                     sender.sendall(
                         lain_data_header(1, crc16_ccitt_bytes(b"x"), index=1, total=1, name=name)
                         + b"x"
@@ -1359,6 +1362,11 @@ class TestGuiReceive(unittest.TestCase):
                 worker.cancel()
             sock.shutdown.assert_called_once()
             sock.close.assert_called_once()
+
+    def test_sizes_reach_gigabytes(self) -> None:
+        number = gui.QLocale().toString
+        self.assertEqual(gui._fmt_bytes(1024**3 - 1024**2), f"{number(1023.0, 'f', 2)} MB")
+        self.assertEqual(gui._fmt_bytes(3 * 1024**3), f"{number(3.0, 'f', 2)} GB")
 
     def test_received_status_formats_large_file_size_with_fmt_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as td:

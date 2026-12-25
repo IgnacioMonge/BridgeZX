@@ -12,23 +12,62 @@ class TestLoaderLayout(unittest.TestCase):
     def test_payload_length_and_entry_boundaries(self):
         for next_uart in (False, True):
             cpu = Cpu(next_uart, loader=True)
-            maximum = cpu.addr("PAYLOAD_MAX")
-            lengths = {*range(13), 127, 128, 255, 256, maximum - 1,
-                       maximum, maximum + 1, 0x7FFF, 0x8000, 0xFFFF}
-            for length in sorted(lengths):
-                entries = {0, 0x7FFF, 0x8000, 0x8008, 0x8009, 0xFFFF,
-                           (0x8000 + length - 1) & 0xFFFF,
-                           (0x8000 + length) & 0xFFFF}
-                for entry in sorted(entries):
-                    with self.subTest(next=next_uart, length=length, entry=entry):
-                        cpu.mem[0x8001:0x8003] = entry.to_bytes(2, "little")
-                        cpu.pair(2, length)
+            ram_ceiling = 0x8000 + cpu.addr("PAYLOAD_RAM_MAX")
+            # Header validation: 1 <= sec_count <= 8 and total_len >= 27 + 12*sec_count
+            for sec_count in (0, 1, 4, 8, 9, 255):
+                hdr_end = 27 + sec_count * 12
+                for total_len in sorted({0, 26, 27, hdr_end - 1, hdr_end, hdr_end + 1, 0xFFFF}):
+                    with self.subTest(next=next_uart, sec_count=sec_count, total_len=total_len):
+                        cpu.mem[0x8007:0x8009] = (total_len & 0xFFFF).to_bytes(2, "little")
+                        cpu.mem[0x8019] = sec_count
                         sp = cpu.sp
-                        cpu.run("validate_payload_len")
-                        valid = 9 <= length <= maximum and 0x8009 <= entry < 0x8000 + length
-                        self.assertEqual(not cpu.f & 1, valid)
-                        self.assertEqual(cpu.pair(2), length)
+                        cpu.run("validate_container_header")
+                        valid = 1 <= sec_count <= 8 and total_len >= hdr_end
+                        self.assertEqual(not (cpu.f & 1), valid)
                         self.assertEqual(cpu.sp, sp)
+                        if valid:
+                            self.assertEqual(cpu.pair(0), sec_count * 12)
+                            self.assertEqual(cpu.read("hdr_end"), hdr_end)
+
+            # Section bounds: file_off/disk_size/load_addr/raw_size without 16-bit wrap
+            cpu.write("hdr_end", 87)
+            cpu.mem[0x8007:0x8009] = (0x8000).to_bytes(2, "little")
+            cases = (
+                # (flags, foff, dsz, laddr, rsz, expected, expected_stage)
+                (0x02, 87, 100, 0x8080, 100, True, 0x8080),
+                (0x02, 86, 100, 0x8080, 100, False, None),  # file_off < hdr_end
+                (0x02, 0x7FA0, 0x60, 0x8080, 0x60, True, 0x8080),
+                (0x02, 0x7FA0, 0x61, 0x8080, 0x61, False, None),  # exceeds total_len
+                (0x02, 0xFFF0, 0x20, 0x8080, 0x20, False, None),  # file_off + disk_size wraps
+                (0x02, 87, 100, 0x807F, 100, False, None),  # load_addr < PAYLOAD_CORE_ADDR
+                (0x02, 87, 0x100, ram_ceiling - 0x100, 0x100, True, ram_ceiling - 0x100),
+                (0x02, 87, 0x101, ram_ceiling - 0x100, 0x101, False, None),  # exceeds RAM ceiling
+                (0x02, 87, 0x100, 0xFF80, 0x100, False, None),  # load_addr + raw_size wraps
+                (0x02, 87, 100, 0x8080, 101, False, None),  # raw section: disk_size != raw_size
+                # SEC_FLAG_ZX0 (0x01): 0 < disk < raw, load + raw + 16 <= ceiling
+                (0x03, 87, 70, 0x8080, 100, True, 0x8080 + 100 + 16 - 70),
+                (0x03, 87, 0, 0x8080, 100, False, None),  # disk_size == 0
+                (0x03, 87, 100, 0x8080, 100, False, None),  # disk_size == raw_size
+                (0x03, 87, 101, 0x8080, 100, False, None),  # disk_size > raw_size
+                (0x03, 87, 0x80, ram_ceiling - 0x110, 0x100, True, ram_ceiling - 0x80),
+                (0x03, 87, 0x80, ram_ceiling - 0x10F, 0x100, False, None),  # exceeds ceiling with delta
+                (0x03, 87, 0x80, 0xFEF8, 0x100, False, None),  # load + raw + 16 wraps
+            )
+            for flags, foff, dsz, laddr, rsz, expected, stage in cases:
+                with self.subTest(
+                    next=next_uart, flags=flags, foff=foff, dsz=dsz, laddr=hex(laddr), rsz=rsz
+                ):
+                    cpu.write("sec_flags", flags)
+                    cpu.write("sec_off", foff, 2)
+                    cpu.write("sec_disk", dsz, 2)
+                    cpu.write("sec_addr", laddr, 2)
+                    cpu.write("sec_raw", rsz, 2)
+                    sp = cpu.sp
+                    cpu.run("validate_section_bounds")
+                    self.assertEqual(not (cpu.f & 1), expected)
+                    self.assertEqual(cpu.sp, sp)
+                    if expected:
+                        self.assertEqual(cpu.read("sec_stage", 2), stage)
 
     def test_classic_arguments_live_after_the_saved_loader(self):
         from test_sender_execution import ClassicLoaderCpu

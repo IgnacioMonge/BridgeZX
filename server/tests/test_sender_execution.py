@@ -20,7 +20,7 @@ from z80_control import Cpu
 
 
 class SenderCpu(Cpu):
-    def __init__(self, next_uart=False, *, embedded=False):
+    def __init__(self, next_uart=False, *, embedded=False, mode="send", extra_sections=()):
         # Classic sends only from BRZX.BIN; the text sender is the Next fixture.
         embedded = embedded or not next_uart
         if embedded:
@@ -38,9 +38,12 @@ class SenderCpu(Cpu):
         }
         self.mem = bytearray(65536)
         binary = (stem.with_suffix(".bin") if embedded else stem).read_bytes()
-        origin = 0x8000 if embedded else 0x2000
-        self.mem[origin : origin + len(binary)] = binary
-        if not embedded:
+        if embedded:
+            from pack_container import load_container_into_mem
+            load_container_into_mem(self.mem, binary, mode=mode, extra_ids=tuple(extra_sections))
+        else:
+            origin = 0x2000
+            self.mem[origin : origin + len(binary)] = binary
             end = self.symbols["Sender.sender_end"]
             self.mem[origin + len(binary):end] = b"\xa5" * (end - origin - len(binary))
         self.embedded = embedded
@@ -66,6 +69,7 @@ class SenderCpu(Cpu):
         self.esx_dir_lists = {}
         self.esx_dir_opened = []
         self.esx_dir_mode = None
+        self.esx_drive = 0x40  # hd0
         self.esx_closed = []
         self.esx_calls = []
         self.printed = bytearray()
@@ -76,7 +80,9 @@ class SenderCpu(Cpu):
         if next_uart and embedded:
             # Exercise the real Far trampoline and selector code from the installed pair.
             # Drawing is modeled separately, so graphics entries return immediately.
-            driver = bytearray(stem.read_bytes()[self.symbols["L2_DRV_FILE_OFFSET"]:])
+            off = self.symbols["L2_DRV_FILE_OFFSET"]
+            size = self.symbols["L2_DRIVER_SIZE"]
+            driver = bytearray(stem.read_bytes()[off : off + size])
             for entry in range(self.symbols["L2E_INIT"], self.symbols["L2E_SPLIT_SELECTION"], 3):
                 driver[entry] = 0xC9
             self.driver_page = driver.ljust(0x2000, b"\0")
@@ -139,8 +145,8 @@ class SenderCpu(Cpu):
 
     def frame(self):
         ticks = self.addr("Wifi.IM2_TICKS")
-        value = int.from_bytes(self.mem[ticks : ticks + 3], "little") + 1
-        self.mem[ticks : ticks + 3] = (value & 0xFFFFFF).to_bytes(3, "little")
+        value = int.from_bytes(self.mem[ticks : ticks + 4], "little") + 1
+        self.mem[ticks : ticks + 4] = (value & 0xFFFFFFFF).to_bytes(4, "little")
 
     def esx_listing(self, path):
         """Entries of folder ``path``, or None. A dict lists each folder; a
@@ -312,10 +318,11 @@ class SenderCpu(Cpu):
                 self.esx_pos += len(chunk)
                 self.pair(0, len(chunk))
                 self.f = 0
-            elif call == 0x9F:  # F_SEEK
-                if self.r[5] != 0 or self.pair(0) or self.pair(1):
-                    raise AssertionError("sender did not request SEEK_SET offset zero")
-                self.esx_pos = 0
+            elif call == 0x9F:  # F_SEEK (SEEK_SET: L=0 for dot, IXL=0 for main RAM)
+                mode = (self.ix & 0xFF) if self.embedded else self.r[5]
+                if mode != 0 or self.r[5] != 0:
+                    raise AssertionError("F_SEEK did not pass SEEK_SET (0)")
+                self.esx_pos = (self.pair(0) << 16) | self.pair(1)
                 self.f = 0
             elif call == 0x9B:  # F_CLOSE
                 self.esx_closed.append(self.r[7])
@@ -370,6 +377,9 @@ class SenderCpu(Cpu):
                 address = self.ix if self.embedded else self.pair(2)
                 self.mem[address : address + len(entry)] = entry
                 self.r[7] = 1
+                self.f = 0
+            elif call == 0x89:  # M_GETSETDRV: 0 reads, anything else sets
+                self.esx_drive = self.r[7] = self.r[7] or self.esx_drive
                 self.f = 0
             else:
                 raise AssertionError(f"unexpected esxDOS call {call:02x}")
@@ -808,13 +818,14 @@ class TestSenderExecution(unittest.TestCase):
         self.assertIn(b"Cancelled", message)
 
     def test_cipsend_lengths_are_decimal_and_bounded(self):
-        for length in (1, 15 + 127, 2048):
-            cpu = SenderCpu()
-            cpu.write("send_len", length, 2)
-            cpu.run("build_cipsend")
-            self.assertEqual(
-                _asciiz(cpu, "command_buf"), f"AT+CIPSEND={length}".encode()
-            )
+        for next_uart, embedded, prefix in ((False, True, ""), (True, True, ""), (True, False, "AT")):
+            for length in (1, 15 + 127, 2048):
+                cpu = SenderCpu(next_uart=next_uart, embedded=embedded)
+                cpu.write("send_len", length, 2)
+                cpu.run("build_cipsend")
+                self.assertEqual(
+                    _asciiz(cpu, "command_buf"), f"{prefix}+CIPSEND={length}".encode()
+                )
         self.assertEqual(SenderCpu().symbols["TX_BUFFER_SIZE"], 2048)
 
     def _feed_uart(self, cpu, payload):
@@ -1428,6 +1439,63 @@ class TestSenderExecution(unittest.TestCase):
         message = bytes(cpu.mem[cpu.read("network_message", 2) :])
         self.assertTrue(message.startswith(b"ESP not responding"))
 
+    def test_classic_reads_ahead_but_reports_only_confirmed_blocks(self):
+        data = bytes(range(256)) * 8 + b"tail"
+        for reply in (b"SEND OK", b"SEND FAIL", b"CLOSED"):
+            with self.subTest(reply=reply):
+                cpu = SenderCpu()
+                cpu.esx_file = data
+                cpu.write("file_size", len(data), 4)
+                cpu.run("CrcInitTable")
+                written = bytearray()
+                self._hook_uart_write(cpu, written)
+                progress = []
+                cpu.hook(
+                    "advance_progress",
+                    lambda c: progress.append(c.read("remaining", 4)),
+                )
+
+                def replies():
+                    yield from b"OK\r\n>"
+                    self.assertEqual(cpu.esx_pos, len(data))
+                    self.assertEqual(progress, [])
+                    yield from reply + b"\r\n"
+                    yield from b"OK\r\n>SEND OK\r\n" * 2
+
+                self._feed_uart(cpu, replies())
+                cpu.run("send_file", limit=1_000_000)
+                expected = b"AT+CIPSEND=2048\r\n" + data[:2048]
+                ok = reply == b"SEND OK"
+                if ok:
+                    expected += b"AT+CIPSEND=4\r\ntailAT+CIPSEND=2\r\n"
+                    expected += crc16_ccitt_bytes(data).to_bytes(2, "little")
+                self.assertEqual(written, expected)
+                self.assertEqual(progress, [4, 0] if ok else [])
+                self.assertEqual(cpu.read("delivery_possible"), int(ok))
+                self.assertEqual(cpu.f & 1, int(not ok))
+
+    def test_classic_drains_send_ok_before_cancelling_or_reporting_short_source(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                cpu = SenderCpu()
+                cpu.esx_file = b"A" * 2048 + (b"B" if cancel else b"")
+                cpu.write("file_size", 2049, 4)
+                cpu.run("CrcInitTable")
+                cpu.hook("advance_progress")
+                written = bytearray()
+                self._hook_uart_write(cpu, written)
+                if cancel:
+                    cpu.input = lambda port: 0xFE if cpu.esx_pos == 2049 else 0xFF
+                incoming = iter(b"OK\r\n>Recv 2048 bytes\r\nSEND OK\r\n")
+                self._feed_uart(cpu, incoming)
+                cpu.run("send_file", limit=1_000_000)
+                self.assertIsNone(next(incoming, None))
+                self.assertTrue(cpu.f & 1)
+                reason = "msg_cancel" if cancel else "msg_changed"
+                self.assertEqual(cpu.read("result_msg", 2), cpu.addr(reason))
+                self.assertEqual(written, b"AT+CIPSEND=2048\r\n" + b"A" * 2048)
+                self.assertEqual(cpu.read("delivery_possible"), 0)
+
     def test_a_length_other_than_the_announced_one_fails_without_the_crc(self):
         # One pass: the header announces F_STAT's size and the read must match
         # it. Without the CRC that ends a file the computer publishes nothing.
@@ -1468,7 +1536,8 @@ class TestSenderExecution(unittest.TestCase):
         self.assertIn(b"Source changed", bytes(cpu.printed))
         self.assertEqual(bytes(written).count(b"AT+CIPSTART="), 1)
         self.assertEqual(cpu.esx_calls.count(0x9B), 1)
-        self.assertEqual(bytes(written).count(b"AT+CIPSEND="), 2)  # header and data only
+        # The header, and the data unless its read already came short.
+        self.assertEqual(bytes(written).count(b"AT+CIPSEND="), 1 if stat_size > 4 else 2)
         self.assertNotIn(b"AT+CIPSEND=2\r\n", bytes(written))
 
     def test_break_during_setup_reports_cancel(self):
@@ -1502,10 +1571,10 @@ class TestSenderExecution(unittest.TestCase):
 
     def test_classic_send_section_fits_the_receiver_buffers(self):
         cpu = SenderCpu()
-        self.assertEqual(cpu.addr("send_section"), 0xC000)
+        self.assertEqual(cpu.addr("send_section"), cpu.addr("core_end"))
         self.assertEqual(cpu.addr("tx_buffer"), 0xD800)
         self.assertEqual(cpu.addr("tx_buffer_end"), cpu.addr("buffer") + 0x2000)
-        self.assertLessEqual(cpu.addr("payload_end") + 64, cpu.addr("tx_buffer"))
+        self.assertLessEqual(cpu.addr("snd_end") + 64, cpu.addr("tx_buffer"))
         self.assertEqual(
             cpu.addr("host_buf"), cpu.addr("queue_buf") + cpu.addr("QUEUE_BUF_SIZE")
         )

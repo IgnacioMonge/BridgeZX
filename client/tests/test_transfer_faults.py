@@ -17,6 +17,7 @@ from bridgezx import constants as C
 from bridgezx.transfer import (
     _TRANSFER_FAULT_SEAM,
     _transfer_faults,
+    crc16_ccitt_bytes,
     send_queue,
     validate_transfer_plan,
 )
@@ -104,11 +105,28 @@ class TransferFaultTests(unittest.TestCase):
     def test_validate_transfer_plan_enforces_optional_target(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "BRZX"
-            data = bytearray(32)
-            data[0] = 0xC3
-            data[1:3] = (C.BRZX_PAYLOAD_ADDRESS + C.BRZX_PAYLOAD_HEADER_BYTES).to_bytes(2, "little")
-            data[3:7] = b"BRN1"
-            data[7:9] = (32).to_bytes(2, "little")
+            core = bytes(16)
+            header_size = C.BRZX_PAYLOAD_HEADER_BYTES + C.BRZX_SECTION_ENTRY_BYTES
+            total = header_size + len(core)
+            data = (
+                b"\xc3"
+                + C.BRZX_PAYLOAD_CORE_ADDRESS.to_bytes(2, "little")
+                + b"BRN2"
+                + total.to_bytes(2, "little")
+                + bytes(16)
+                + bytes((1, 0))
+                + struct.pack(
+                    "<BBHHHHH",
+                    0,
+                    0x02,
+                    header_size,
+                    len(core),
+                    C.BRZX_PAYLOAD_CORE_ADDRESS,
+                    len(core),
+                    crc16_ccitt_bytes(core),
+                )
+                + core
+            )
             path.write_bytes(data)
 
             validate_transfer_plan([path], {str(path): "BRZX"})

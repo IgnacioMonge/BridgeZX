@@ -1,5 +1,6 @@
     module EsxDOS
 
+    IFDEF BUILD_SEC_CORE
 ESX_GETSETDRV = #89
 ESX_FOPEN = #9A
 ESX_FCLOSE = #9B
@@ -14,11 +15,16 @@ ESX_DOSVERSION = #88
 ESX_FSTAT = #AC
 ESX_DRIVEINFO = #8A
 ESX_P3DOS = #94
-IDE_CAPACITY = #01B4
 ZESARUX_ESXDOS_VERSION = #0850
 
 FMODE_READ = #01
+    IFDEF NEXT_UART
+; Include FA_READ so direct SD setup can run a 1-byte F_READ after F_FTRUNCATE
+; to reset NextZXOS's handle cluster cursor without closing and reopening.
+FMODE_CREATE = #0F
+    ELSE
 FMODE_CREATE = #0E
+    ENDIF
 
 ; Internal classifications never overlap the documented esxDOS ERR_NR values.
 ; Keep raw firmware failures untouched so callers can treat them as fatal.
@@ -34,11 +40,26 @@ BIN_PATH_DRIVE = '$'
 BIN_PATH_DRIVE = '*'
     ENDIF
 
-; esxDOS requires IY = ERR_NR (#5C3A) on entry; many handlers clobber it.
     macro ESX callnum
-        ld iy, #5C3A
-        rst #8 : db callnum
+        call EsxCall : db callnum
     endm
+
+; Calls the function in the byte after CALL. HL = path or buffer: outside dot
+; commands it goes in IX, and some calls want both. esxDOS requires IY = ERR_NR
+; (#5C3A) on entry; many handlers clobber it.
+EsxCall:
+    ex (sp), hl
+    push af
+    ld a, (hl)
+    ld (.function), a
+    pop af
+    inc hl
+    ex (sp), hl                 ; return after the function byte
+    push hl : pop ix
+    ld iy, #5C3A
+    rst #8
+.function: db 0
+    ret
 
 ; ====================================================================
 ; Verificar si estamos en un directorio protegido
@@ -56,9 +77,9 @@ checkProtectedPath:
     IFDEF NEXT_UART
     and #DF
     cp 'A'
-    jp c, .is_protected
+    jr c, .is_protected
     cp 'Z' + 1
-    jp nc, .is_protected
+    jr nc, .is_protected
     inc hl
     ld a, (hl)
     cp ':'
@@ -72,27 +93,24 @@ checkProtectedPath:
     ENDIF
 .rooted:
     inc hl
-
-    ; At filesystem root, open_path may itself enter a protected tree.
+    ; Classify one root component. B is zero for a path relative to /.
     ld a, (hl)
+    ld b, a
     or a
-    jr z, .cwd_root
+    jr nz, .check
+    ld hl, (open_path)
+.check:
     call .protectedSystemDir
     jr z, .is_protected
-
-    ; Only an exact live-directory CWD plus an exact live leaf is protected.
-    ; A nested BRZX*.BIN remains an ordinary file.
     ld de, prot_live_dir
     call .cmpDir
     jr nz, .not_protected
-    inc hl
-    inc hl
-    inc hl
+    ld a, b
+    or a
     ld a, (hl)
+    jr z, .from_root
     or a
     jr z, .cwd_bin
-    cp '/'
-    jr nz, .not_protected
     inc hl
     ld a, (hl)
     or a
@@ -100,44 +118,15 @@ checkProtectedPath:
 .cwd_bin:
     ld hl, (open_path)
     jr .cmp_live_name
-
-.cwd_root:
-    ld hl, (open_path)
-    call .protectedSystemDir
-    jr z, .is_protected
-    ld de, prot_live_dir
-    call .cmpDir
-    jr nz, .not_protected
+.from_root:
+    or a
+    jr z, .not_protected
     inc hl
-    inc hl
-    inc hl
-    ld a, (hl)
-    cp '/'
-    jr nz, .not_protected
-    inc hl
-
 .cmp_live_name:
     ld de, live_payload_name
-.cmp_live_payload:
-    ld a, (de)
-    or a
-    jr z, .cmp_live_end
-    ld c, a
-    ld a, (hl)
-    cp 'a'
-    jr c, .cmp_live_char
-    cp 'z' + 1
-    jr nc, .cmp_live_char
-    and #DF
-.cmp_live_char:
-    cp c
+    call .cmpDir
     jr nz, .not_protected
-    inc hl
-    inc de
-    jr .cmp_live_payload
-.cmp_live_end:
-    ld a, (hl)
-    or a
+    or a                        ; exact name only, not a parent component
     jr z, .is_protected
     
 .not_protected:
@@ -159,9 +148,8 @@ checkProtectedPath:
     ret z
     ld de, prot_tmp
 
-; Compara directorio (case-insensitive)
-; HL = string actual (después de /), DE = string esperado (ej: "BIN")
-; Z=1 si coincide el directorio
+; Match an entire component. On success A and HL identify its delimiter.
+; On mismatch restore HL for the next directory test.
 .cmpDir:
     push hl
 .cmp_loop:
@@ -171,7 +159,12 @@ checkProtectedPath:
     
     ld c, a                     ; Guardar char esperado
     ld a, (hl)
-    and #DF                     ; Force uppercase (a-z -> A-Z)
+    cp 'a'
+    jr c, .compare
+    cp 'z' + 1
+    jr nc, .compare
+    and #DF
+.compare:
     cp c
     jr nz, .cmp_fail            ; No coincide
     
@@ -189,12 +182,10 @@ checkProtectedPath:
     
 .cmp_fail:
     pop hl
-    or 1                        ; Z = 0 (no coincide)
     ret
 
 .cmp_match:
-    pop hl
-    xor a                       ; Z = 1 (coincide)
+    pop de                      ; discard original HL, keep Z
     ret
 
 ; Patrones de directorios protegidos (MAYÚSCULAS)
@@ -203,10 +194,19 @@ prot_tmp: db "TMP", 0
 
 ; Buffer para directorio actual: admite hasta 255 bytes más NUL.
 ; Never shrink this: NextZXOS F_GETCWD writes the full path and anything past
-; #7EFF lands on the #7F00 scratch (glyph_buf/hdr_buf/fname_buf).
+; #7EFF lands on the #7F00 scratch (hdr_buf/fname_buf).
 DIR_BUFFER_SIZE = 256
 dir_buffer = #7E00
 
+    ENDIF                       ; BUILD_SEC_CORE (split before configureDownloadDir on Classic)
+    IFDEF NEXT_UART
+        DEFINE ESX_INIT_HERE
+    ELSE
+        IFDEF BUILD_SEC_INIT
+            DEFINE ESX_INIT_HERE
+        ENDIF
+    ENDIF
+    IFDEF ESX_INIT_HERE
 ; HL = optional dot-command destination token, or 0 for the current directory.
 ; Creates one missing leaf directory, changes to it, then caches the effective CWD.
 ; The loader leaves dot-command space before this payload runs at #8000.
@@ -215,6 +215,9 @@ configureDownloadDir:
     ld a, h
     or l
     jr z, .getcwd
+    ld a, (hl)
+    cp '-'
+    jr z, .bad_name
     ld de, dir_buffer
     ld b, DIR_BUFFER_SIZE - 1
 .copy:
@@ -241,21 +244,18 @@ configureDownloadDir:
 .copied:
     xor a
     ld (de), a
-    ld hl, dir_buffer
     call .chdir
     jr nc, .getcwd
     ld hl, dir_buffer
-    push hl : pop ix
     ld a, '*'
     ESX ESX_MKDIR
     jr c, .bad
-    ld hl, dir_buffer
     call .chdir
     jr c, .bad
 .getcwd:
-    jr getCurrentDir
+    jp getCurrentDir
 .chdir:
-    push hl : pop ix
+    ld hl, dir_buffer
     ld a, '*'
     ESX ESX_CHDIR
     ret
@@ -264,6 +264,11 @@ configureDownloadDir:
 .bad:
     scf
     ret
+    ENDIF                       ; ESX_INIT_HERE
+    IFDEF ESX_INIT_HERE
+        UNDEFINE ESX_INIT_HERE
+    ENDIF
+    IFDEF BUILD_SEC_CORE
 
 ; Cache the CWD for the real default drive; F_GETCWD does not accept '*'.
 getCurrentDir:
@@ -271,7 +276,6 @@ getCurrentDir:
     ESX ESX_GETSETDRV
     ret c
     ld hl, dir_buffer
-    push hl : pop ix
     ESX ESX_GETCD
     ret
 
@@ -342,14 +346,11 @@ buildPathBuf:
     ld a, c
     or a
     jr z, .bp_bad               ; leading or doubled '/'
-    IFNDEF NEXT_UART
-    call .bp_classic_end
-    jr c, .bp_bad
-    xor a
-    ld (path_component_state), a
-    ELSE
     call .bp_tail
     jr c, .bp_bad
+    IFNDEF NEXT_UART
+    xor a
+    ld (path_component_state), a
     ENDIF
     ld a, '/'
     ld (de), a
@@ -362,15 +363,10 @@ buildPathBuf:
     ld a, c
     or a
     jr z, .bp_bad               ; trailing '/'
-    IFNDEF NEXT_UART
-    call .bp_classic_end
-    ELSE
     call .bp_tail
-    ENDIF
     jr c, .bp_bad
     xor a
     ld (de), a
-    or a
     ret
 .bp_bad:
     ld a, ESXDOS_INTERNAL_BAD_PATH
@@ -385,7 +381,6 @@ buildPathBuf:
     cp 'l'
     ld a, (hl)
     jr z, .bp_char_ok
-    push bc
     push de
     cp '.'
     jr z, .classic_dot
@@ -409,21 +404,15 @@ buildPathBuf:
     jr nc, .classic_bad
     jr .classic_good
 .classic_ext:
-    ld e, c
-    ld a, (path_component_state)
     ld d, a
-    ld a, e
+    ld a, c
     sub d
     dec a
     cp 3
     jr nc, .classic_bad
     jr .classic_good
 .classic_dot:
-    ld a, c
-    or a
-    jr z, .classic_bad
-    cp 9
-    jr nc, .classic_bad
+    ; Leading dots and bases over eight characters have already failed.
     ld a, (path_component_state)
     or a
     jr nz, .classic_bad
@@ -431,43 +420,9 @@ buildPathBuf:
     ld (path_component_state), a
 .classic_good:
     pop de
-    pop bc
     or a
     ret
 .classic_bad:
-    pop de
-    pop bc
-    scf
-    ret
-
-.bp_classic_end:
-    ld a, (Wifi.probe_lfn)
-    cp 'l'
-    jr z, .bp_tail
-    push de
-    ld a, (path_component_state)
-    or a
-    jr z, .classic_base_end
-    ld e, c
-    ld d, a
-    ld a, e
-    sub d
-    dec a
-    or a
-    jr z, .classic_end_bad
-    cp 4
-    jr nc, .classic_end_bad
-    pop de
-    or a
-    ret
-.classic_base_end:
-    ld a, c
-    cp 9
-    jr nc, .classic_end_bad
-    pop de
-    or a
-    ret
-.classic_end_bad:
     pop de
     scf
     ret
@@ -476,6 +431,15 @@ buildPathBuf:
 ; Long-name components: A = candidate char, Cy=1 when it may not appear.
 ; '/' is handled by the caller. Preserves every register except F.
 .bp_char_ok:
+    IFNDEF NEXT_UART
+    ; ASCII letters are always legal. Reload the exact byte for the caller.
+    and #DF
+    sub 'A'
+    cp 26
+    ccf
+    ld a, (hl)
+    ret nc
+    ENDIF
     cp ' '
     ret c                       ; control chars
     cp 127
@@ -584,7 +548,6 @@ makePathDirs:
     ld (hl), 0                  ; terminate at this component, MKDIR, restore
     push hl
     ld hl, path_buf
-    push hl : pop ix
     ld a, '*'
     ESX ESX_MKDIR
     pop hl
@@ -604,7 +567,6 @@ deleteFile:
     ; for a CRC failure, while a failed removal remains a fatal/UNKNOWN path.
     ld a, '*'
     ld hl, (open_path)          ; exact path handed to FOPEN, flat or hierarchical
-    push hl : pop ix            ; esxDOS quirk: some calls require HL=path AND IX=path
     ESX ESX_UNLINK
     ret
 
@@ -626,13 +588,11 @@ prepareFileProtectedResult:
     ESX ESX_GETSETDRV
     ret c
     ld hl, (open_path)
-    push hl : pop ix            ; esxDOS FOPEN here requires HL=path + IX=path
     ld b, FMODE_CREATE
+openFile:
     ESX ESX_FOPEN
-    jr c, .err
-
+    ret c
     ld (fhandle), a
-.err:
     ret
 
 ; Manifest loading already cached and validated the CWD. Recheck the effective
@@ -646,8 +606,16 @@ prepareValidatedFileAtPath:
 open_path: dw filename          ; path handed to FOPEN: filename[] or path_buf
 
 writeChunkPtr:
+    IFDEF NEXT_UART
+    ld a, (direct)
+    or a
+    jr z, .file
+    call @L2.Far : db L2E_DISK_WRITE
+    ld (direct), a
+    ret
+.file:
+    ENDIF
     ld a, (fhandle)
-    ld ix, hl
     push bc
     ESX ESX_FWRITE
     pop de
@@ -665,12 +633,27 @@ closeOnly:
     ret z               ; Si es 255, no hay nada que cerrar
 
     ; FCLOSE must flush pending data; a preceding FSYNC duplicated that I/O.
+    IFDEF NEXT_UART
+    or a
+    ld hl, buffer
+    call @L2.Far : db L2E_DISK_END
+    push af
+    ENDIF
     ESX ESX_FCLOSE
     ld a, 255
     ld (fhandle), a
+    IFDEF NEXT_UART
+    inc a                       ; keeps CF
+    ld (direct), a
+    pop bc
+    jr c, .finish_error
+    rr c                        ; CF of L2E_DISK_END
+    ret nc
+    ELSE
     jr c, .finish_error
     or a
     ret
+    ENDIF
 
 .finish_error:
     xor a                 ; generic I/O error, never protected-dir sentinel 2
@@ -702,8 +685,8 @@ checkDiskSpace:
     inc de
 .blocks_ready:
     pop af
-    push hl
     push de
+    push hl
     ESX ESX_GETFREE
     jr c, .check_failed
 
@@ -714,37 +697,22 @@ checkDiskSpace:
 .cache_free:
     call refreshDiskFree.store_free
 .free_ready:
-
-    pop hl              ; required high word
-    ld a, b
-    cp h
-    jr nz, .cmp_hi_done
-    ld a, c
-    cp l
-    jr nz, .cmp_hi_done
-
-    pop hl              ; required low word
-    ld a, d
-    cp h
-    jr nz, .cmp_lo_done
-    ld a, e
-    cp l
-
-.cmp_lo_done:
+    ; Unsigned BCDE - required, propagating the low-word borrow.
+    pop hl
+    ex de, hl
+    or a
+    sbc hl, de
+    pop de
+    ld h, b
+    ld l, c
+    sbc hl, de
     jr c, .disk_full
-    jr .space_ok
-
-.cmp_hi_done:
-    pop hl              ; discard required low word
-    jr c, .disk_full
-
-.space_ok:
     xor a
     ret
 
 .check_failed:
-    pop de
     pop hl
+    pop de
     ld a, ESXDOS_INTERNAL_DISK_QUERY
     ret
 
@@ -752,32 +720,11 @@ checkDiskSpace:
     ld a, 1
     ret
 
-; ====================================================================
-; Comprobar límite de tamaño (2 MB exactos permitidos)
-; Input: DEHL = bytes
-; ====================================================================
-checkFileSizeLimit:
-    ld a, d
-    or a
-    jr nz, .too_big
-    
-    ld a, e
-    cp #20
-    jr c, .ok
-    jr nz, .too_big
-    ld a, h
-    or l
-    jr nz, .too_big
-    
-.ok:
-    or a
-    ret
-
-.too_big:
-    scf
-    ret
-
 fhandle db 255          ; 255 = sin handle abierto
+    IFDEF NEXT_UART
+direct: db 0            ; the driver page writes the file's data on the card
+    ASSERT direct == fhandle + 1
+    ENDIF
 filename = #7F71       ; 13 bytes — uninit RAM
 
 
@@ -815,14 +762,19 @@ prepareUpdateFile:
     call closeOnly
     ret c
     ld hl, path_update_tmp
-    push hl : pop ix
     ld b, FMODE_CREATE
     ld a, BIN_PATH_DRIVE
-    ESX ESX_FOPEN
-    ret c
-    ld (fhandle), a
-    ret
+    jp openFile
 
+    ENDIF                       ; BUILD_SEC_CORE (split before installUpdate on Classic)
+    IFDEF NEXT_UART
+        DEFINE ESX_UPD_HERE
+    ELSE
+        IFDEF BUILD_SEC_UPD
+            DEFINE ESX_UPD_HERE
+        ENDIF
+    ENDIF
+    IFDEF ESX_UPD_HERE
 ; After CRC-validated receive into BRZX.NEW: promote to /BIN/BRZX.BIN.
 ; Sequence: refresh BAK from current final, then promote NEW to final.
 ; Keep BAK after success so the loader retains a known boot fallback.
@@ -833,12 +785,10 @@ installUpdate:
     ret c
     ; Never remove the bootable BAK unless FINAL is present and closable.
     ld hl, path_update_final
-    push hl : pop ix
     ld b, FMODE_READ
     ld a, BIN_PATH_DRIVE
-    ESX ESX_FOPEN
+    call openFile
     ret c
-    ld (fhandle), a
     call closeOnly
     ret c
 
@@ -865,86 +815,153 @@ installUpdate:
     call rename_paths
     scf
     ret
+    ENDIF                       ; ESX_UPD_HERE
+    IFDEF ESX_UPD_HERE
+        UNDEFINE ESX_UPD_HERE
+    ENDIF
+    IFDEF BUILD_SEC_CORE
 
 ; HL = path (ASCIIZ). Ignores errors.
 unlink_path:
     ld a, BIN_PATH_DRIVE
 .drive:
-    push hl : pop ix
     ESX ESX_UNLINK
     ret
 
 ; HL = old path, DE = new path. Cy=1 on error.
 ; esxDOS wants IX = existing name, DE = new name (same ABI as FOPEN paths).
+    IFDEF NEXT_UART
+    include "next_rename.inc"
+rename_paths = rename_on_c
+    ELSE
 rename_paths:
     ld a, BIN_PATH_DRIVE
 .drive:
-    push hl : pop ix            ; IX = old path
     ESX ESX_RENAME
     ret
+    ENDIF
 
-; A reloaded image installs the loader its client staged, as an ordinary
-; received file, in the receive directory. Every step uses the default drive,
-; so a staged file on another drive can never cost the live loader. The staged
-; file first moves beside the loader under the update's NEW name, free again
-; once the payload was promoted; the live loader goes only after that.
-promoteLoader:
-    ld hl, path_update_tmp
-    ld a, '*'
-    call unlink_path.drive       ; left by an install that did not finish
-    ld hl, name_loader_staged
-    ld de, path_update_tmp
-    ld a, '*'
-    call rename_paths.drive
-    ret c                        ; nothing staged here
+    ENDIF                       ; BUILD_SEC_CORE (split before promoteLoader on Classic)
     IFDEF NEXT_UART
-    ; Only a loader that carries this payload's Layer 2 driver replaces the
-    ; live one: a stale or foreign file stays out of /DOT/BRZXN.
-    ld hl, path_update_tmp
-    push hl : pop ix
+        DEFINE ESX_PROMOTE_HERE
+    ELSE
+        IFDEF BUILD_SEC_INIT
+            DEFINE ESX_PROMOTE_HERE
+        ENDIF
+    ENDIF
+    IFDEF ESX_PROMOTE_HERE
+; A reloaded image installs the loader its client staged, as an ordinary
+; received file, in the receive directory. It first gets beside the loader under
+; the update's NEW name, free again once the payload was promoted; the live
+; loader goes only after that file is verified. On Next the receive directory
+; may be on another drive than the loader, so the file is copied there.
+promoteLoader:
+    IFDEF NEXT_UART
+    ld hl, name_loader_staged
     ld b, FMODE_READ
     ld a, '*'
-    ESX ESX_FOPEN
-    jr c, .bad_next_unlink
+    call openFile
+    ret c                        ; nothing staged here
+    ld (.staged), a
+    ld a, 255
     ld (fhandle), a
-    ld bc, 0
-    ld de, L2_DRV_FILE_OFFSET
-    ld l, b                      ; from the start (L from dot code, IXL otherwise)
-    ld ix, 0
-    ESX L2.F_SEEK
-    jr c, .bad_next_close
-    ld hl, filename
-    push hl : pop ix
-    ld bc, L2_DRV_MAGIC_LEN
-    ld a, (fhandle)
-    ESX L2.F_READ
-    jr c, .bad_next_close
+    call prepareUpdateFile
+.copy:
+    jr c, .copied                ; the check below finds an incomplete copy
+    ld hl, buffer
+    ld bc, MAX_CHUNK
+.staged = $ + 1
+    ld a, 0
+    ESX #9D                      ; F_READ
+    jr c, .copied
+    ld a, b
+    or c
+    ld hl, buffer
+    call nz, writeChunkPtr
+    jr c, .copied
+    ld a, b
+    or c
+    jr nz, .copy
+.copied:
+    ld a, (.staged)
+    ESX ESX_FCLOSE
+    call closeOnly
+    ld hl, name_loader_staged
+    ld a, '*'
+    call unlink_path.drive
+    ELSE
+    ld hl, path_update_tmp
+    call .unlink_star
+    ld hl, name_loader_staged
+    ld de, path_update_tmp
+    call .rename_star
+    ret c                        ; nothing staged here
+    ENDIF
+    ; Verify the entire matching build, including Next's driver and dialog.
+    ; The caller initializes Wifi's CRC table before entering here.
+    ld hl, path_update_tmp
+    ld b, FMODE_READ
+    ld a, BIN_PATH_DRIVE
+    call openFile
+    jr c, .bad_loader_unlink
+    ld hl, #FFFF
+    ld (Wifi.crc_cur), hl
+    ld hl, LOADER_SIZE
+.read_loader:
+    ld bc, #0800                  ; 2 KiB cap keeps #C000..#C7FF below Classic INIT (#D000)
+    ld a, h
+    cp #08
+    jr nc, .loader_count
+    ld b, h
+    ld c, l
+.loader_count:
+    push hl                      ; bytes remaining
+    push bc                      ; requested count
+    call .read_loader_chunk
+    pop de
+    pop hl
+    jr c, .bad_loader_close
+    ld a, b
+    or c
+    jr z, .bad_loader_close       ; EOF before the expected length
+    push hl
+    ld h, d
+    ld l, e
+    or a
+    sbc hl, bc
+    pop hl
+    jr c, .bad_loader_close       ; firmware returned more than requested
+    or a
+    sbc hl, bc
+    push hl
+    ld hl, buffer
+    call Wifi.CrcUpdateBuf
+    pop hl
+    ld a, h
+    or l
+    jr nz, .read_loader           ; positive short reads are valid
+    ld bc, 1
+    call .read_loader_chunk       ; require EOF, reject any trailing bytes
+    jr c, .bad_loader_close
     ld a, c
-    sub L2_DRV_MAGIC_LEN
     or b
-    jr nz, .bad_next_close
+    jr nz, .bad_loader_close
     call closeOnly
-    jr c, .bad_next_unlink
-    ld hl, filename
-    ld de, L2.magic
-    ld b, L2_DRV_MAGIC_LEN
-.magic:
-    ld a, (de)
-    cp (hl)
-    jr nz, .bad_next_unlink
-    inc hl
-    inc de
-    djnz .magic
+    jr c, .bad_loader_unlink
+    ld hl, (Wifi.crc_cur)
+    ld de, LOADER_CRC
+    or a
+    sbc hl, de
+    jr nz, .bad_loader_unlink
     jr .promote
-.bad_next_close:
+.bad_loader_close:
     call closeOnly
-.bad_next_unlink:
+.bad_loader_unlink:
     ld hl, path_update_tmp
     call .unlink_star
     scf
     ret
 .promote:
-    ENDIF
     ld hl, path_loader_bak
     call .unlink_star
     jr nc, .bak_ready
@@ -956,7 +973,7 @@ promoteLoader:
     call .rename_star
     ld b, 1
     jr nc, .do_promote
-    cp 5                         ; ENOENT means no live loader existed on '*'
+    cp 5                         ; ENOENT means no live loader existed
     jr nz, .fail_out
     ld b, 0
 .do_promote:
@@ -981,12 +998,18 @@ promoteLoader:
 .fail_out:
     scf
     ret
-.unlink_star:
-    ld a, '*'
-    jp unlink_path.drive
-.rename_star:
-    ld a, '*'
-    jp rename_paths.drive
+.read_loader_chunk:
+    ld hl, buffer
+    ld a, (fhandle)
+    ESX #9D                      ; F_READ
+    ret
+.unlink_star = unlink_path
+.rename_star = rename_paths
+    ENDIF                       ; ESX_PROMOTE_HERE
+    IFDEF ESX_PROMOTE_HERE
+        UNDEFINE ESX_PROMOTE_HERE
+    ENDIF
+    IFDEF BUILD_SEC_CORE
 
 name_loader_staged:
     IFDEF NEXT_UART
@@ -994,6 +1017,7 @@ name_loader_staged:
     ELSE
     db "BRZX.LDR", 0
     ENDIF
+STAGED_NAME_LEN = $ - name_loader_staged - 1
 path_loader:
     IFDEF NEXT_UART
     db "/DOT/BRZXN", 0
@@ -1013,13 +1037,67 @@ deleteUpdateTemp:
     ; As above, report whether the bad NEW image was actually removed.
     ld hl, path_update_tmp
     jp unlink_path
+    ENDIF                       ; BUILD_SEC_CORE (split before msg_upd_ren on Classic)
 
-msg_upd_ren: db "Reload fail - reset", 0
-msg_upd_ren_length = $ - msg_upd_ren - 1
+    IFDEF NEXT_UART
+        DEFINE ESX_RELOAD_MSG_HERE
+    ELSE
+        IFDEF BUILD_SEC_UPD
+            DEFINE ESX_RELOAD_MSG_HERE
+        ENDIF
+    ENDIF
+    IFDEF ESX_RELOAD_MSG_HERE
+; "Reload fail - reset" in the original 6px font. Each nibble indexes
+; one scanline, high first. The destination survives the warm reload.
+msg_upd_ren:
+    hex B99B9990 0069C860 55555530 00699960 00617970 11799970
+    hex 00000000 45C55550 00617970 30633330 55555530 00000000
+    hex 000C0000 00000000 009A8880 0069C860 007861B0 0069C860 25C55540
+msg_upd_ren_length = ($ - msg_upd_ren) / 4
+    ASSERT $ - msg_upd_ren == 19 * 4
+expandReloadMessage:
+    ld hl, msg_upd_ren
+    ld b, msg_upd_ren_length * 4
+.loop:
+    ld a, (hl)
+    highNibbleA
+    call .row
+    ld a, (hl)
+    inc hl
+    call .row
+    djnz .loop
+    ret
+.row:
+    and 15
+    push hl
+    IFDEF NEXT_UART
+    ld hl, .rows
+    add hl, a
+    ELSE
+    push bc
+    ld c, a
+    ld b, 0
+    ld hl, .rows
+    add hl, bc
+    ENDIF
+    ld a, (hl)
+    ld (de), a
+    inc de
+    IFNDEF NEXT_UART
+    pop bc
+    ENDIF
+    pop hl
+    ret
+.rows: db 0,12,16,24,28,48,56,60,96,108,112,120,124
+    ENDIF                       ; ESX_RELOAD_MSG_HERE
+    IFDEF ESX_RELOAD_MSG_HERE
+        UNDEFINE ESX_RELOAD_MSG_HERE
+    ENDIF
+    IFDEF BUILD_SEC_CORE
 
 ; ====================================================================
 ; Banner metadata. Classic uses M_DRIVEINFO for capacity and F_GETFREE for the
-; immediate usage bar; Next uses F_GETFREE plus +3DOS IDE_CAPACITY.
+; immediate usage bar; Next uses F_GETFREE plus the driver's L2E_DRIVE.
 ; ====================================================================
 
 ; M_DOSVERSION. Cy=1 on esxDOS <= 0.8.6 (broken hook). Cy=0 otherwise:
@@ -1051,7 +1129,6 @@ queryDosVersion:
 detectLfn:
     push hl
     ld hl, lfn_probe_path
-    push hl : pop ix
     ld de, path_buf             ; F_STAT result scratch
     ld a, '*'
     ESX ESX_FSTAT
@@ -1060,61 +1137,107 @@ detectLfn:
 lfn_probe_path: db "/BRZX.LFNX", 0
     ENDIF
 
-; Fill disk_total and/or disk_free. Cy=1 if neither could be read.
+; Fill disk_total and disk_free for the default drive; 0 is unknown. disk_others
+; is not zero when there is another drive to change to.
 ; Keep interrupts enabled: NextZXOS SD I/O can fail or hang while DI.
 queryDiskUsage:
+    ld hl, disk_have_free
+    ld b, disk_state_end - disk_have_free
     xor a
-    ld (disk_have_free), a
-    ld (disk_virtual), a
-    ld hl, 0
-    ld (disk_total), hl
-    ld (disk_total + 2), hl
-    ld (disk_free), hl
-    ld (disk_free + 2), hl
+.clear:
+    ld (hl), a
+    inc hl
+    djnz .clear
     IFDEF NEXT_UART
     call refreshDiskFree
     xor a
-    call queryDiskCapacity
-    jr nc, .ok
-    ld a, 1
-    call queryDiskCapacity
-    ELSE
-    ld hl, path_buf
-    push hl : pop ix             ; external esxDOS calls take pointers in IX
-    ESX ESX_DRIVEINFO
-    jr c, .ok
-    or a
-    jr z, .ok
-    ld hl, (path_buf + 3)
-    ld de, (path_buf + 5)
-    ld a, h
-    and l
-    and d
-    and e
-    inc a
-    jr nz, .store_total
-    ld a, 1                     ; ZEsarUX reports an all-ones virtual card
-    ld (disk_virtual), a
-    jr .ok
-.store_total:
+    call selectDrive
     ld (disk_total), hl
     ld (disk_total + 2), de
-    call refreshDiskFree
-    ENDIF
-.ok:
-    ld a, (disk_virtual)
-    or a
-    ret nz
-    ld a, (disk_have_free)
-    or a
-    ret nz
-    ld hl, disk_total
-    ld b, 4
-    call Wifi.OrBytes
-    scf
-    ret z
-    or a
+    push af
+    xor a
+    ESX ESX_GETSETDRV
+    rrca
+    rrca
+    rrca
+    and 31
+    add a, 'A'
+    ld (@msg_disk_prefix.drive), a
+    pop af
+    cp 2
+    ret c
+    ld (disk_others), a
     ret
+    ELSE
+    ld hl, send_tx_buffer
+    ESX ESX_DRIVEINFO
+    ret c
+    or a
+    ret z
+    ld b, a                      ; mounted drives
+    push bc
+    xor a
+    ESX ESX_GETSETDRV
+    pop bc
+    ld c, a
+    and 7
+    add a, '0'
+    ld (@msg_disk_prefix.drive), a
+    ld hl, home_drive
+    ld a, (hl)
+    or a
+    jr nz, .find_active
+    ld (hl), c                   ; first query: the drive .brzx was started from
+.find_active:
+    ld hl, send_tx_buffer
+.find:
+    ld a, (hl)
+    cp c
+    jr z, .active
+    call nextDriveEntry
+    djnz .find
+    ld hl, send_tx_buffer        ; not listed: show the first drive
+    inc b
+.active:
+    push hl
+    call nextDriveEntry
+    djnz .next_known
+    ld hl, send_tx_buffer        ; the last one is followed by the first
+.next_known:
+    ld a, (hl)
+    ld (next_drive), a
+    pop hl
+    cp (hl)
+    jr z, .one_drive
+    ld (disk_others), a
+.one_drive:
+    ld de, 6
+    add hl, de
+    ld a, (hl)
+    inc a
+    jr z, .virtual               ; ZEsarUX reports an all-ones virtual card
+    ld de, disk_total + 3
+    ld bc, 4
+    lddr
+    jr refreshDiskFree
+.virtual:
+    inc a
+    ld (disk_virtual), a
+    ret
+
+; HL = M_DRIVEINFO entry: id, device, flags, 4-byte size, type and label, both
+; ASCIIZ. Returns HL = the entry after it. Preserves BC.
+nextDriveEntry:
+    ld de, 7
+    add hl, de
+    call .string
+.string:
+    ld a, (hl)
+    inc hl
+    or a
+    jr nz, .string
+    ret
+    ENDIF
 
 ; Z=1 iff BCDE is the virtual free-space sentinel. Preserves BCDEHL.
 FreeIsVirtual:
@@ -1145,35 +1268,41 @@ refreshDiskFree:
     or a
     ret
 
+; homeDrive makes the drive of the start the default one again: the system files
+; are there, and on both targets F_RENAME only works on the default drive.
     IFDEF NEXT_UART
-; A=unit 0/1. +3DOS IDE_CAPACITY via M_P3DOS: C'=unit, DEHL=512-byte
-; sectors, Fc=1 success (opposite polarity to esxDOS). M_P3DOS owns the
-; temporary RAM7 stack for C=7.
-queryDiskCapacity:
-    exx
-    ld b, 0
-    ld c, a
-    exx
-    ld de, IDE_CAPACITY
-    ld c, 7
-    ESX ESX_P3DOS
-    ccf
-    ret c
-    ld a, h
-    or l
-    or d
-    or e
-    scf
-    ret z
-    ld (disk_total), hl
-    ld (disk_total + 2), de
-    or a
+homeDrive:
+    ld a, 2
+    jr selectDrive
+nextDrive:
+    ld a, 1
+; A = 0 report, 1 next SD drive, 2 restore. Returns A = SD drives, DEHL = size.
+selectDrive:
+    ld ix, L2.Esx
+    call @L2.Far : db L2E_DRIVE
     ret
+    ELSE
+homeDrive:
+    ld a, (home_drive)
+    jr nextDrive.set
+nextDrive:
+    ld a, (next_drive)
+.set:
+    ESX ESX_GETSETDRV
+    ret
+home_drive: db 0
+next_drive: db 0
     ENDIF
 
 ; A=available quarter-segments on entry; occupied quarter-segments on return.
 ; Cy=1 when total/free are unknown.
 usedDiskQuarters:
+    IFDEF NEXT_UART
+    ASSERT disk_free == disk_have_free + 3 && disk_total == disk_have_free + 7, "L2UsedDiskQuarters disk layout changed!"
+    ld hl, disk_have_free
+    call @L2.Far : db L2E_USED_DISK
+    ret
+    ELSE
     push af
     ld a, (disk_have_free)
     or a
@@ -1243,10 +1372,14 @@ usedDiskQuarters:
     pop af
     scf
     ret
+    ENDIF
 
 disk_have_free: db 0
 disk_virtual: db 0
+disk_others: db 0
 disk_free:  dw 0, 0
 disk_total: dw 0, 0
+disk_state_end:
+    ENDIF                       ; BUILD_SEC_CORE
 
     endmodule

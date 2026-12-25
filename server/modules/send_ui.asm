@@ -18,17 +18,7 @@ ClassicSend:
     call Wifi.setup_im2
     setLineColor 0, Display.ATTR_BANNER_TOP
     setLineColor 1, Display.ATTR_BANNER_TOP
-    ; drawLogo unpacks into the RX buffer, where this section starts.
-    ld hl, buffer
-    ld de, send_tx_buffer
-    ld bc, LOGO_ROWS * LOGO_BYTES
-    push bc
-    ldir
-    call drawLogo
-    ld hl, send_tx_buffer
-    ld de, buffer
-    pop bc
-    ldir
+    call drawLogoPreserveBuffer
     call drawBadge
     call QueueDrawInitialShell
     call drawBannerMeta
@@ -71,6 +61,7 @@ LoadSendHost:
     push hl
     pop ix
     ld bc, HOST_MAX + 9     ; endpoint plus CR/LF; one extra catches oversize CFG
+    ld iy, #5C3A
     rst #8
     db ESX_FREAD
     push af
@@ -136,7 +127,7 @@ SaveSendHost:
     sbc hl, de
     ld b, h
     ld c, l
-    ld hl, Sender.tx_buffer
+    ex de, hl                     ; DE still points to the saved endpoint
     ld (send_host_args), hl
     jp store_send_host
 close_host_cfg:
@@ -164,7 +155,6 @@ open_host_cfg_path = store_send_host.open_path
 SendStart:
     call Sender.start
     IFNDEF NEXT_UART
-    ld a, (Sender.exit_code)
     ld (return_error), a         ; BREAK at the final key keeps the result
     or a
     call z, SaveSendHost
@@ -177,44 +167,51 @@ SendStart:
 .stored:
     ; Metadata uses processed as its cursor. Only file outcomes belong in
     ; the completion summary when planning or a manifest was rejected.
-    ld hl, (Wifi.operation_state_ok)
     ld de, (Wifi.operation_state_failed)
     add hl, de
     ld (Wifi.operation_state_processed), hl
     ld a, (Wifi.queue_manifest_loaded)
     or a
     call nz, QueueDrawCompletionInfo
-    call showPressKey
-    call WaitKey
+    ld a, (send_unconfirmed)
+    or a
+    call z, showPressKey         ; keep the destination visible for verification
     IFDEF NEXT_UART
+    call WaitLastKey
     jp Wifi.ExitToNextZXOS
     ELSE
-    ret
+    jp WaitLastKey
     ENDIF
 
 SendInit:
     call Wifi.QueueResetShellState
     call ResetTransferStats
     ld hl, Wifi.session_bytes_lo
-    ld de, Wifi.session_bytes_lo + 1
-    ld bc, 8
-    ld (hl), 0
-    ldir
-    ld a, 1
+    ld b, Wifi.session_elapsed_ticks - Wifi.session_bytes_lo + 1
+    xor a
+.clear:
+    ld (hl), a
+    inc hl
+    djnz .clear
+    ld (Wifi.discard_mode), a     ; only Wifi.recv clears it; CORE deadlines read it
+    inc a
     ld (Wifi.operation_state_active), a
     ; ZX->PC op_id names the sender for the computer's banner: 2 Classic, 3 Next.
+    ; Bit 8 offers to mask the files; the computer accepts with "OX".
     IFDEF NEXT_UART
-    ld a, 3
+    ld hl, #0103
+    ld (Wifi.operation_state_op_id), hl
     ELSE
     inc a
-    ENDIF
     ld (Wifi.operation_state_op_id), a
+    ENDIF
     IFDEF NEXT_UART
     call @L2.Far : db L2E_SEND  ; send colours for the bars and the chart
     ELSE
     ld a, BAR_INK_SEND
-    ld (BarFillInk.fill), a
     ld (QueuePaintMiniBarAttrs.fill), a
+    ld a, CHART_INK_SEND | #40
+    ld (DrawEmptyBar.ink), a
     ENDIF
     ; Same status renderer and fixed count field in both directions.
     ld hl, msg_send_prefix
@@ -233,8 +230,7 @@ SendInit:
     call QueueTopStatusDone
     ld hl, msg_send_listing
 SendStatus:
-    ld c, ATTR_STATUS_NEUTRAL
-    jp Display.showStatus
+    jp Display.showStatusNeutral
 
 SendFile:
     ld hl, 0
@@ -249,28 +245,24 @@ SendFile:
 
 SendBegin:
     ld hl, Sender.file_size
+    push hl
     ld de, Wifi.total_size_lo
     ld bc, 4
     ldir
-    ld hl, Sender.file_size
+    pop hl
     ld de, Wifi.xfer_rem_lo
     ld c, 4                       ; B = 0 after LDIR
     ldir
-    call Wifi.ReadIm2Ticks24
-    ld (xfer_start_frames), hl
-    ld (xfer_start_frames_hi), a
-    ld de, INFO_TICK_STEP - INFO_FIRST_TICKS_50
-    IFDEF NEXT_UART
-    ld a, (Wifi.stats_tick_hz)
-    cp 60
-    jr nz, .timer
-    ld de, 60 - INFO_FIRST_TICKS_60
-.timer:
+    IFNDEF NEXT_UART
+    ; An empty file reaches SendResult without a single SendProgress call.
+    ld (Wifi.done_lo), bc : ld (Wifi.done_hi), bc
+    ld (Wifi.rx_burst), bc
     ENDIF
-    or a
-    sbc hl, de
-    ld (Wifi.last_info_ticks), hl
+    call Wifi.StartFileTimer
     call ResetTransferStats
+    IFNDEF NEXT_UART
+    call InitProgressGate
+    ENDIF
     call QueuePaintSpeedEta
     jp showStatusReceivingFile
 
@@ -279,6 +271,12 @@ SendProgress:
     ld de, Wifi.xfer_rem_lo
     ld bc, 4
     ldir
+    IFNDEF NEXT_UART
+    ; Classic sends raw payload, so confirmed progress is also the wire count.
+    call LoadFileProgressIntoCalc
+    ld (Wifi.done_lo), hl : ld (Wifi.done_hi), de
+    call SendClock
+    ENDIF
     ; No graphics between the final SEND OK and the PC receipt.
     ld hl, (Sender.remaining)
     ld de, (Sender.remaining + 2)
@@ -287,14 +285,41 @@ SendProgress:
     or d
     or e
     ret z
+    IFNDEF NEXT_UART
+    ld bc, (Sender.send_len)
+    call MaybeUpdateProgressBar
+    ELSE
     call UpdateProgressBar
     call QueueDrawMiniBarCached
+    ENDIF
     jp MaybeUpdateTransferInfo
+
+    IFNDEF NEXT_UART
+SendClock:
+    ld hl, (Wifi.rx_burst)
+    xor a
+    ld (Wifi.rx_burst), a
+    ld (Wifi.rx_burst + 1), a
+    ld de, (Wifi.rx_ticks)
+    add hl, de
+    ld (Wifi.rx_ticks), hl
+    ret nc
+    ld hl, (Wifi.rx_ticks + 2)
+    inc hl
+    ld (Wifi.rx_ticks + 2), hl
+    ret
+    ENDIF
 
 SendResult:
     ld a, (Sender.exit_code)
     or a
     jr nz, .failed
+    IFNDEF NEXT_UART
+    call SendClock
+    call ChartSample            ; first: UpdateProgressBar completes the chart
+    ELSE
+    call UpdateTransferInfo     ; first: a small file has no speed until now
+    ENDIF
     call UpdateProgressBar
     call Wifi.QueueMarkCurrentOk
     jp Wifi.AddSessionBytes
@@ -307,6 +332,8 @@ SendResult:
     ld a, (Sender.pending_ack)
     or a
     jr nz, .reason
+    inc a
+    ld (send_unconfirmed), a
     IFDEF NEXT_UART
     ld a, (Wifi.batch_curr)
     call QueueRowForIndex
@@ -317,23 +344,19 @@ SendResult:
     ENDIF
     ld hl, msg_send_unknown
     call QueuePrintCrcAtCol
-    IFDEF NEXT_UART
-    pop hl
-    ld (Display.status_owner), hl
-    ld de, msg_unknown_tail
-    ld (Display.status_suffix), de ; "<reason> (?)"
-    ld c, ATTR_STATUS_WARN      ; unconfirmed: amber, as its band
-    jp Display.showStatus
-    ENDIF
+    ld c, ATTR_STATUS_WARN
+    jr .show
 .reason:
-    pop hl
     ld c, ATTR_STATUS_FAIL
+.show:
+    pop hl
     jp Display.showStatus
 
 msg_send_prefix: db "  Sending "    ; the status skips leading blanks
 msg_send_destination: db "ZX -> ", 0
 msg_send_listing: db "Listing files", 0
 msg_send_unknown: db "??", 0
+msg_completion_check: db " CHK ", 0
     endmodule
 
     module Sender
@@ -374,10 +397,15 @@ send_directory:
     ld b, (hl)
     ld (hl), a
     sub b
+    IFDEF NEXT_UART
+    ld hl, (Wifi.operation_state_global_dirs)
+    add hl, a
+    ELSE
     ld e, a
     ld d, 0
     ld hl, (Wifi.operation_state_global_dirs)
     add hl, de
+    ENDIF
     ld (Wifi.operation_state_global_dirs), hl
     call wire_leaf                ; partition with the same name length as the manifest
     jp c, plan_error
@@ -412,12 +440,44 @@ plan_file:
     ld de, file_size
     ld hl, Wifi.operation_state_total_bytes
     call Wifi.AddSessionBytes.add_u32
+    ld hl, msg_too_large
+    jr c, plan_size.error
     call plan_partition
+    call check_classic_lfn_bounds
     or a
     ret
 .too_many:
     ld hl, msg_many_files
     jr plan_size.error
+
+; Flag classic_lfn_over if the current wire path exceeds Classic esxDOS 0.9.0
+; LFN bounds (> 126 total bytes or any component > 65 bytes).
+check_classic_lfn_bounds:
+    ld a, (name_len)
+    cp 127
+    jr nc, .over
+    ld hl, (leaf_ptr)
+    ld b, a
+    ld c, 0
+.scan:
+    ld a, (hl)
+    inc hl
+    cp '/'
+    jr z, .reset
+    inc c
+    ld a, c
+    cp 66
+    jr nc, .over
+    jr .next
+.reset:
+    ld c, 0
+.next:
+    djnz .scan
+    ret
+.over:
+    ld a, 1
+    ld (classic_lfn_over), a
+    ret
 
 ; Mirror build_batch's conservative buffer boundary during the first pass so
 ; BRXQ's total-manifests field is known before the first metadata byte.
@@ -445,9 +505,13 @@ plan_partition:
     ld de, Wifi.QUEUE_MANIFEST_ENTRY_BYTES
     add hl, de
     ld a, (name_len)
+    IFDEF NEXT_UART
+    add hl, a
+    ELSE
     ld e, a
     ld d, 0
     add hl, de
+    ENDIF
     ld (Wifi.operation_state_next_offset), hl
     ld hl, Wifi.operation_state_next_ordinal
     inc (hl)
@@ -478,7 +542,14 @@ send_batches:
     xor a
     ld (Wifi.batch_curr), a
     call setup_esp
-    jr c, send_network_error
+    jp c, send_network_error
+    call probe_peer
+    jp c, send_network_error
+    ld a, (peer_kind)
+    or a
+    jr nz, .p2p_start
+    call setup_esp
+    jp c, send_network_error
 .metadata_batch:
     call check_cancel
     jp z, send_network_error.cancel
@@ -493,6 +564,13 @@ send_batches:
     call rewind_selection
     jp c, plan_error
     call reset_batch_cursor
+    ; Single-manifest sends already hold the exact manifest in queue_buf and
+    ; committed it before setup_esp; skip the redundant third directory pass.
+    ld hl, (Wifi.operation_state_total_manifests)
+    dec hl
+    ld a, h
+    or l
+    jr z, .send
 .payload_batch:
     call save_walk
     call build_batch
@@ -523,11 +601,270 @@ send_batches:
     call Wifi.OperationBytesComplete
     jp nz, plan_changed
     ld hl, msg_ok
+    jp plan_success
+
+; Spectrum-to-Spectrum P2P loop: one TCP connection per manifest so the
+; receiver can run its normal per-manifest WAIT_NEXT lifecycle.
+.p2p_start:
+    ld a, (peer_caps)
+    and PEER_CAP_U32
+    ld hl, msg_peer_update
+    jp z, plan_fail
+    ld a, (peer_kind)
+    cp PEER_CLASSIC
+    jr nz, .p2p_ready
+    ld a, (peer_caps)
+    and PEER_CAP_LFN
+    jr z, .p2p_sfn
+    ld a, (classic_lfn_over)
+    or a
+    jr z, .p2p_ready
+.p2p_sfn:
+    call replan_sfn
+    jp c, plan_error
+    jr .p2p_connect
+.p2p_ready:
+    call p2p_validate_unique
+    jp c, plan_error
+    call rewind_selection
+    jp c, plan_error
+    call reset_batch_cursor
+    ld hl, (Wifi.operation_state_total_manifests)
+    dec hl
+    ld a, h
+    or l
+    jr z, .p2p_ready_one
+    call first_batch
+    jp c, plan_error
+    call rewind_selection
+    jp c, plan_error
+    call reset_batch_cursor
+    jr .p2p_connect
+.p2p_ready_one:
+    call finish_manifest           ; write dynamic P2P op_id into Manifest #1
+    jr .p2p_connect
+.p2p_next_batch:
+    call save_walk
+    call build_batch
+    jp c, plan_error
+    call Wifi.QueueManifestReady
+    call UI.QueueCommitManifestView
+    call restore_walk              ; walk the batch again to open each file
+    jp c, plan_error
+.p2p_connect:
+    ld hl, peer_caps
+    res 5, (hl)                    ; clear PEER_CAP_TRAIL; negotiated per manifest
+    IFDEF NEXT_UART
+    ld hl, #00AF                   ; reset mask to XOR A : NOP until peer replies OX
+    ld (write_file_bytes.mask), hl
+    ENDIF
+    call setup_esp
+    jp c, send_network_error
+    call check_cancel
+    jp z, send_network_error.cancel
+    call send_manifest
+    jp c, plan_error
+    ld a, (peer_caps)
+    and PEER_CAP_TRAIL
+    ld hl, msg_peer_update
+    jp z, plan_fail
+.p2p_send:
+    ld hl, Wifi.batch_curr
+    inc (hl)
+    call processed_vs_files
+    jp nc, plan_changed
+    call next_stored_leaf
+    jp c, plan_error
+    call send_path
+    or a
+    ret nz
+    ld a, (Wifi.batch_curr)
+    ld hl, Wifi.batch_total
+    cp (hl)
+    jr nz, .p2p_send
+    call close_socket_sync
+    ld hl, Wifi.operation_state_next_ordinal
+    inc (hl)
+    call processed_vs_files
+    jr nz, .p2p_next_batch
+    call Wifi.OperationBytesComplete
+    jp nz, plan_changed
+    ld hl, msg_ok
 plan_success:
     ld c, UI.ATTR_STATUS_OK
     call Display.showStatus
     xor a
     ld (exit_code), a
+    ret
+
+; Switch wire_leaf to Classic 8.3 SFN mode, recount total_manifests using
+; build_batch so collision-suffixed lengths partition identically, rebuild
+; Manifest #1, and refresh the queue preview UI.
+replan_sfn:
+    ld a, 1
+    ld (sfn_mode), a
+    ld hl, 0
+    ld (Wifi.operation_state_total_manifests), hl
+    call p2p_validate_unique
+    ret c
+    call rewind_selection
+    ret c
+    call reset_batch_cursor
+    ld hl, (Wifi.operation_state_total_manifests)
+    dec hl
+    ld a, h
+    or l
+    jr z, .commit_one
+    call first_batch
+    ret c
+    call rewind_selection
+    ret c
+    call reset_batch_cursor
+    jr .commit
+.commit_one:
+    call finish_manifest
+.commit:
+    call Wifi.QueueManifestReady
+    call UI.QueueCommitManifestView
+    or a
+    ret
+
+; Validate operation-wide P2P filename and directory uniqueness before TCP #2.
+; When sfn_mode != 0, also counts operation_state_total_manifests.
+; Out: CF=0 unique, CF=1 with result_msg set.
+p2p_validate_unique:
+    ld a, 1
+    ld (p2p_checking), a
+    ld (p2p_check_dirs), a
+    call rewind_selection
+    jp c, .fail
+    call reset_batch_cursor
+    ld a, (directory_mode)
+    or a
+    jr z, .batch_loop
+    call check_dir_unique
+    jp c, .fail
+.batch_loop:
+    xor a
+    ld (sfn_batch_suffixed), a
+    call build_batch
+    jp c, .fail
+    ld a, (sfn_mode)
+    or a
+    jr z, .chk_cross
+    ld hl, (Wifi.operation_state_total_manifests)
+    inc hl
+    ld (Wifi.operation_state_total_manifests), hl
+.chk_cross:
+    ld a, (directory_mode)
+    or a
+    jp z, .next_batch
+    ; Forward cross-batch check if prior + current < global_files.
+    ld hl, (Wifi.operation_state_processed)
+    ld a, (Wifi.batch_total)
+    ld e, a
+    ld d, 0
+    add hl, de
+    ld de, (Wifi.operation_state_global_files)
+    or a
+    sbc hl, de
+    jr nc, .chk_rev
+    call save_walk
+    xor a
+    ld (p2p_check_dirs), a
+    ld a, (sfn_mode)
+    ld (sfn_raw_only), a
+.fwd_loop:
+    call next_directory_file
+    jr c, .cross_fail
+    or a
+    jr z, .fwd_done
+    call wire_leaf
+    jr c, .cross_fail
+    ld a, (Wifi.batch_total)
+    call sfn_exists_in_queue
+    jr z, .cross_dup
+    ld a, (sfn_mode)
+    ld hl, sfn_batch_suffixed
+    and (hl)
+    jr z, .fwd_loop
+    ld a, (Wifi.batch_total)
+    call sfn_prefix6_exists_in_queue
+    jr nz, .fwd_loop
+.cross_dup:
+    ld hl, msg_dup_name
+    ld (result_msg), hl
+.cross_fail:
+    xor a
+    ld (sfn_raw_only), a
+    jr .fail
+.fwd_done:
+    xor a
+    ld (sfn_raw_only), a
+    call restore_walk
+    jr c, .fail
+    ld a, 1
+    ld (p2p_check_dirs), a
+.chk_rev:
+    ; Reverse cross-batch check only when sfn_mode != 0, batch suffixed, and prior > 0.
+    ld a, (sfn_mode)
+    ld hl, sfn_batch_suffixed
+    and (hl)
+    jr z, .next_batch
+    ld hl, (Wifi.operation_state_processed)
+    ld a, h
+    or l
+    jr z, .next_batch
+    call save_walk
+    xor a
+    ld (p2p_check_dirs), a
+    ld a, 1
+    ld (sfn_raw_only), a
+    call rewind_selection
+    jr c, .cross_fail
+    ld bc, (Wifi.operation_state_processed)
+.rev_loop:
+    ld a, b
+    or c
+    jr z, .rev_done
+    push bc
+    call next_directory_file
+    pop bc
+    jr c, .cross_fail
+    or a
+    jr z, .rev_done
+    push bc
+    call wire_leaf
+    pop bc
+    jr c, .cross_fail
+    push bc
+    ld a, (Wifi.batch_total)
+    call sfn_exists_in_queue
+    pop bc
+    jr z, .cross_dup
+    dec bc
+    jr .rev_loop
+.rev_done:
+    xor a
+    ld (sfn_raw_only), a
+    call restore_walk
+    jr c, .fail
+    ld a, 1
+    ld (p2p_check_dirs), a
+.next_batch:
+    call advance_manifest
+    jp nz, .batch_loop
+    xor a
+    ld (p2p_checking), a
+    ld (p2p_check_dirs), a
+    ld (sfn_raw_only), a
+    ret
+.fail:
+    xor a
+    ld (p2p_checking), a
+    ld (p2p_check_dirs), a
+    ld (sfn_raw_only), a
+    scf
     ret
 send_network_error:
     ld hl, (network_message)
@@ -550,7 +887,8 @@ build_batch:
     ld (queue_buf + 28), hl
     ld hl, queue_buf + Wifi.QUEUE_MANIFEST_HEADER_BYTES
     ld (plan_ptr), hl
-    ld hl, 0
+    ld h, a                       ; A remains 0 from xor a above
+    ld l, a
     ld (queue_buf + 6), hl
     ld (queue_buf + 8), hl
 .fill:
@@ -582,7 +920,24 @@ build_batch:
     jr c, .error
     call wire_leaf
     jr c, .error
+    ld a, (p2p_checking)
+    or a
+    jr z, .no_dup_chk
+    ld a, (sfn_mode)
+    or a
+    jr nz, .no_dup_chk
+    ld a, (Wifi.batch_total)
+    or a
+    jr z, .no_dup_chk
+    call sfn_exists_in_queue
+    jr nz, .no_dup_chk
+    ld hl, msg_dup_name
+    ld (result_msg), hl
+    scf
+    ret
+.no_dup_chk:
     call plan_entry
+    jr c, .changed
     jr .fill
 .show:
     ld a, (Wifi.batch_total)
@@ -640,6 +995,12 @@ send_manifest:
     call BuildHeader
     call send_block
     jr c, .failed
+    ld a, (peer_caps)
+    and PEER_CAP_Q3F1K
+    jr z, .hdr_credit_ok
+    call wait_flow_credit
+    jr c, .failed
+.hdr_credit_ok:
     ld hl, queue_buf
     ld (plan_ptr), hl
     ld hl, (file_size)
@@ -654,7 +1015,13 @@ send_manifest:
     ld b, h
     ld c, l
     ld de, TX_BUFFER_SIZE
-    sbc hl, de                    ; OR L cleared carry
+    ld a, (peer_caps)
+    and PEER_CAP_Q3F1K
+    jr z, .chunk_cap
+    ld d, #04                      ; 1024 B q3f1k manifest chunks
+.chunk_cap:
+    or a
+    sbc hl, de
     jr c, .send
     ld b, d
     ld c, e
@@ -668,9 +1035,21 @@ send_manifest:
     add hl, bc
     ld (plan_ptr), hl
     call subtract_remaining
+    ld a, (peer_caps)
+    and PEER_CAP_Q3F1K
+    jr z, .body
+    ld hl, (remaining)
+    ld a, h
+    or l
+    jr z, .receipt
+    call wait_flow_credit
+    jr c, .failed
     jr .body
 .receipt:
-    call wait_final_ack
+    call start_timeout
+    ld hl, MANIFEST_TIMEOUT_FRAMES
+    ld (timeout_frames), hl
+    call wait_final_ack.check
     ret nc
 .failed:
     call classify_send_failure
@@ -682,10 +1061,15 @@ send_manifest:
 
 advance_manifest:
     ld a, (Wifi.batch_total)
+    IFDEF NEXT_UART
+    ld hl, (Wifi.operation_state_processed)
+    add hl, a
+    ELSE
     ld e, a
     ld d, 0
     ld hl, (Wifi.operation_state_processed)
     add hl, de
+    ENDIF
     ld (Wifi.operation_state_processed), hl
     ld hl, Wifi.operation_state_next_ordinal
     inc (hl)
@@ -772,8 +1156,7 @@ plan_fail:
     ld (result_msg), hl
     ld a, 1
     ld (exit_code), a
-    ld c, UI.ATTR_STATUS_FAIL
-    jp Display.showStatus
+    jp Display.showStatusFail
 
 plan_entry:
     ld hl, Wifi.batch_total
@@ -789,11 +1172,35 @@ plan_entry:
     push bc
     call format_size
     pop hl
+    ; Four-digit MiB values need whole units to fit the six-byte entry.
+    ld a, e
+    sub l
+    cp Wifi.QUEUE_MANIFEST_SIZE_BYTES + 1
+    jr c, .fits
+    push hl
+    IFDEF NEXT_UART
+    ld a, (file_size + 2)
+    ld c, a
+    ld a, 1
+    call format_size.far
+    ELSE
+    ld hl, (size_whole)
+    ld a, (file_size + 2)
+    bit 3, a
+    jr z, .rounded
+    inc hl
+.rounded:
+    ld a, 'M'
+    call format_size.integer
+    ENDIF
+    pop hl
+.fits:
     ld b, Wifi.QUEUE_MANIFEST_SIZE_BYTES
     call pad_ascii
     ld de, file_size
     ld hl, queue_buf + 6
     call Wifi.AddSessionBytes.add_u32
+    ret c                         ; file sizes changed since the initial scan
     ld hl, (plan_ptr)
     ld de, Wifi.QUEUE_MANIFEST_NAME_LEN_OFF
     add hl, de
@@ -806,6 +1213,7 @@ plan_entry:
     ld b, 0
     ldir
     ld (plan_ptr), de
+    or a
     ret
 
 ; Replace format_size's NUL and remaining fixed field bytes with spaces.
@@ -823,9 +1231,15 @@ pad_ascii:
     djnz .spaces
     ret
 
-; DEHL=bytes, BC=ASCIIZ destination (6 bytes per file, 8 for operation).
+; DEHL=bytes, BC=ASCIIZ destination, DE returns the NUL position.
 ; Match the receiver's B / rounded-up K / one-decimal M presentation.
 format_size:
+    IFDEF NEXT_UART
+    xor a
+.far:
+    call @L2.Far : db L2E_FORMAT_SIZE
+    ret
+    ELSE
     ld (size_dest), bc
     ld a, d
     or a
@@ -920,6 +1334,8 @@ format_size:
 
 size_dest = command_buf
 size_whole = command_buf + 2
+    ENDIF
 msg_many_files: db "Maximum 999 files per selection", 0
+msg_too_large: db "Selection must be under 4 GiB", 0
 brxq_prefix = Wifi.ManifestMatchesActiveOperation.magic
     endmodule

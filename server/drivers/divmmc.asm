@@ -5,10 +5,26 @@
 ;; Preserves BridgeZX's 1-byte RX soft-cache and per-call TX busy retry ABI.
 ;;
 
-    include "../vendor/UartZX/src/divmmc_fast_open.inc"
-    include "../vendor/UartZX/src/divmmc_tx_fail.inc"
+    include "../vendor/UartZX/src/divmmc_core_try.inc"
+    include "../vendor/UartZX/src/divmmc_tx_fail.inc"      ; Sender latches its own timeout
     include "../vendor/UartZX/src/divmmc_try_write_fast.inc"
+    include "../vendor/UartZX/examples/divmmc_duplex_shared.inc"
     include "../vendor/UartZX/src/divmmc_vars.inc"
+
+; HL/B = TX suffix, DE/C = RX room. Keep both cursors even on busy.
+; The cached byte precedes anything still held by CTS in the UART.
+duplexSend:
+    ld a, c
+    or a
+    jp z, divmmc_duplex_send
+    ld a, (_is_recv)
+    or a
+    jp z, divmmc_duplex_send
+    call uartRead
+    ld (de), a
+    inc de
+    dec c
+    jp divmmc_duplex_send
 
 ; Soft RX cache: if _is_recv != 0, _rx_byte holds a pending byte
 _is_recv     db 0
@@ -79,10 +95,7 @@ uartRead:
     jp z, uart_read
     ; Return soft-cached value
     xor a
-    ld (_is_recv), a
-    ld a, (_rx_byte)
-    scf
-    ret
+    jr uartReady.store
 
 
 ; =============================================================================
@@ -98,6 +111,7 @@ uartReady:
     ret nc
     ld (_rx_byte), a
     ld a, 1
+.store:
     ld (_is_recv), a
 .yes:
     ld a, (_rx_byte)

@@ -8,9 +8,7 @@ CompressedPayload:
     jr z, .data
     ld c, a
     ld b, 4
-    ld de, hdr_buf
-    ld hl, hdr_pos
-    call accumulate_phase
+    call accumulate_hdr_pos
     ret nz
     ld hl, (hdr_buf)
     res 7, h
@@ -22,13 +20,9 @@ CompressedPayload:
     ; complete body has been staged, so this cannot report bytes prematurely.
     ld bc, 4
     add hl, bc
-    ld de, (done_lo)
-    add hl, de
-    ld (done_lo), hl
-    jr nc, .wire_counted
-    ld hl, done_hi
-    inc (hl)
-.wire_counted:
+    ld b, h : ld c, l
+    ld de, 0
+    call AddWireBytes
     pop hl
     ld de, #D000
     add hl, de
@@ -116,7 +110,7 @@ CompressedPayload:
     ld a, (xfer_done)
     or a
     ret nz
-    call sendAck
+    call sendAckFile
     jp c, Wifi_ProtoAbort
     ret
 .length:
@@ -179,9 +173,20 @@ DecompressBlock:
     ld a, h
     cp high buffer
     jp c, Wifi_ProtoAbort
+    ld a, c
+    cp 130
+    jr z, .full_match
     ldir
+.match_done:
     pop hl
     jr .token
+.full_match:
+    ; The longest match is exactly ten groups. LDI preserves forward overlap.
+    DUP 13
+    ldi
+    EDUP
+    jp pe, .full_match
+    jr .match_done
 
 .read:
     push de

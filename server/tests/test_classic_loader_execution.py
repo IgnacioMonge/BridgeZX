@@ -87,8 +87,8 @@ class TestEndpointConfiguration(unittest.TestCase):
 class ClassicSendCpu(SenderCpu):
     """The Classic payload, with the I/IM/OUT/ROM-call opcodes ClassicSend uses."""
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
         self.i = 0x3F
         self.im = 1
         self.rom_calls = []
@@ -148,15 +148,11 @@ class TestClassicLoaderExecution(unittest.TestCase):
                     self.assertEqual(_asciiz(cpu, "command_line_buffer"), copied)
                     self.assertEqual(cpu.esx_calls, [])
         for args in (
-            b"-sender",
-            b"-sen",
-            b"-sendx",
-            b"-send\t",
             b"send",
             b"x-send",
-            b"--send",
             b"7000 /GAMES",
-            b"-safe 6144 /GAMES",
+            b"-unsafe 6144 /GAMES",
+            b"./-dir",
         ):
             with self.subTest(args=args):
                 cpu = self.cpu(args + b"\0")
@@ -165,6 +161,25 @@ class TestClassicLoaderExecution(unittest.TestCase):
                 )
                 self.assertEqual(cpu.read("send_mode"), 0)
                 self.assertEqual(_asciiz(cpu, "command_line_buffer"), args)
+
+        for args in (
+            b"-sned",
+            b"-sender",
+            b"-sen",
+            b"-sendx",
+            b"-send\t",
+            b"--send",
+            b"-safe 6144 /GAMES",
+            b"6144 -sned",
+            b"-",
+        ):
+            with self.subTest(invalid_option=args):
+                cpu = self.cpu(args + b"\0")
+                cpu.ix = 0x5678
+                self.assertIsNone(cpu.run("text", ("open_payload",)))
+                self.assertIn(b"Unknown option", bytes(cpu.printed))
+                self.assertEqual(cpu.esx_calls, [])
+                self.assertEqual(cpu.ix, 0x5678)
 
     def test_receive_arguments_reject_overflow_before_opening_payload(self):
         exact = b"6144 " + b"A/" * 60 + b"DE"
@@ -244,22 +259,47 @@ class TestClassicLoaderExecution(unittest.TestCase):
         return (SERVER / "build/brzx.bin").read_bytes()
 
     def test_receive_handoff_passes_the_shared_buffer_to_the_payload(self):
+        from pack_container import (
+            SEC_FLAG_BOOT,
+            SEC_FLAG_RECV,
+            SEC_FLAG_ZX0,
+            parse_container,
+        )
+        from zx0 import dzx0_v2_decode
+
         directory = b"/" + b"A/" * 60 + b"D"
         args = b"7000 " + directory
         self.assertEqual(len(args), 127)
         cpu = self.cpu(args + b":PRINT 1\r", entry_sp=0xFB00)
         image = self.payload_image()
+        info = parse_container(image)
         start = cpu.addr("PAYLOAD_ADDR")
         cpu.esx_files = {"/BIN/BRZX.BIN": image}
+        payload = Cpu()
+        snd_addr = payload.addr("send_section")
+        cpu.symbols["SND_ENTRY"] = snd_addr
         self.assertEqual(
-            cpu.run("text", ("PAYLOAD_ADDR", "SEND_SECTION_ADDR")), "PAYLOAD_ADDR"
+            cpu.run("text", ("PAYLOAD_ADDR", "SND_ENTRY"), limit=2000000),
+            "PAYLOAD_ADDR",
         )
-        self.assertEqual(cpu.mem[start : start + len(image)], image)
+        self.assertEqual(
+            bytes(cpu.mem[start : start + info.header_size]),
+            image[: info.header_size],
+        )
+        for sec in info.sections:
+            if sec.sec_flags & (SEC_FLAG_BOOT | SEC_FLAG_RECV):
+                raw = (
+                    dzx0_v2_decode(sec.data, sec.raw_size)[0]
+                    if (sec.sec_flags & SEC_FLAG_ZX0)
+                    else sec.data
+                )
+                self.assertEqual(
+                    bytes(cpu.mem[sec.load_addr : sec.load_addr + sec.raw_size]), raw
+                )
         self.assertEqual(cpu.esx_closed, [3])
         self.assertEqual(cpu.pair(2), cpu.addr("command_line_buffer"))
         self.assertEqual(_asciiz(cpu, "command_line_buffer"), args)
 
-        payload = Cpu()
         for name in ("Display.clrscr", "Wifi.server_port_text", "download_arg_ptr"):
             cpu.symbols[name] = payload.addr(name)
         self.assertEqual(cpu.run("PAYLOAD_ADDR", ("Display.clrscr",)), "Display.clrscr")
@@ -270,27 +310,68 @@ class TestClassicLoaderExecution(unittest.TestCase):
         )
 
     def test_send_enters_only_a_signed_send_section(self):
+        from pack_container import (
+            PAYLOAD_HEADER_LEN,
+            SEC_ENTRY_SIZE,
+            SEC_ENTRY_STRUCT,
+            SEC_FLAG_ZX0,
+            SEC_SND,
+            crc16_ccitt,
+            parse_container,
+        )
+        from zx0 import dzx0_v2_decode, zx0_v2
+
         image = self.payload_image()
-        section = 0xC000 - 0x8000
-        self.assertEqual(image[section + 3 : section + 7], b"BRS1")
-        unsigned = bytearray(image)
-        unsigned[section + 6] ^= 0x20
-        # An older BRZX.BIN ends before the signature; stale RAM there must not count.
-        short = bytearray(image[: section + 6])
-        short[7:9] = len(short).to_bytes(2, "little")
+        info = parse_container(image)
+        snd_idx = [s.sec_id for s in info.sections].index(SEC_SND)
+        snd = info.sections[snd_idx]
+        snd_raw, _ = (
+            dzx0_v2_decode(snd.data, snd.raw_size)
+            if (snd.sec_flags & SEC_FLAG_ZX0)
+            else (snd.data, 0)
+        )
+        self.assertEqual(snd_raw[3:7], b"BRS2")
+
+        # Build a valid CRC16-clean container whose decompressed SND lacks "BRS2".
+        bad_raw = bytearray(snd_raw)
+        bad_raw[6] ^= 0x20
+        bad_packed = zx0_v2(bytes(bad_raw))
+        # Rebuild container bytes with bad_packed in place of snd.data.
+        prefix = bytearray(image[: snd.file_off])
+        suffix = image[snd.file_off + snd.disk_size :]
+        delta = len(bad_packed) - snd.disk_size
+        unsigned = bytearray(prefix + bad_packed + suffix)
+        unsigned[7:9] = len(unsigned).to_bytes(2, "little")
+        for i, sec in enumerate(info.sections):
+            off = PAYLOAD_HEADER_LEN + i * SEC_ENTRY_SIZE
+            if i == snd_idx:
+                SEC_ENTRY_STRUCT.pack_into(
+                    unsigned, off, sec.sec_id, sec.sec_flags, sec.file_off,
+                    len(bad_packed), sec.load_addr, sec.raw_size, crc16_ccitt(bad_packed),
+                )
+            elif sec.file_off > snd.file_off:
+                SEC_ENTRY_STRUCT.pack_into(
+                    unsigned, off, sec.sec_id, sec.sec_flags, sec.file_off + delta,
+                    sec.disk_size, sec.load_addr, sec.raw_size, sec.crc16,
+                )
+
+        # A container without SEC_SND (clear SEC_FLAG_SEND bit): stale RAM must not count.
+        no_snd = bytearray(image)
+        no_snd[PAYLOAD_HEADER_LEN + snd_idx * SEC_ENTRY_SIZE + 1] = 0
         for name, data in (
             ("current", image),
             ("unsigned", bytes(unsigned)),
-            ("older", bytes(short)),
+            ("no_snd", bytes(no_snd)),
         ):
             with self.subTest(payload=name):
                 cpu = self.cpu(b"-send pc A.TXT:PRINT 1\0")
-                cpu.mem[0xC000 : 0xC000 + 7] = image[section : section + 7]
+                cpu.symbols["SND_ENTRY"] = snd.load_addr
+                cpu.mem[snd.load_addr : snd.load_addr + 7] = snd_raw[:7]
                 cpu.esx_files = {"/BIN/BRZX.BIN": data}
-                stop = cpu.run("text", ("SEND_SECTION_ADDR",))
+                stop = cpu.run("text", ("SND_ENTRY",), limit=2000000)
                 self.assertEqual(cpu.esx_closed, [3])
                 if name == "current":
-                    self.assertEqual(stop, "SEND_SECTION_ADDR")
+                    self.assertEqual(stop, "SND_ENTRY")
                     self.assertEqual(cpu.pair(2), cpu.addr("command_line_buffer"))
                     self.assertEqual(_asciiz(cpu, "command_line_buffer"), b" pc A.TXT")
                     self.assertEqual(cpu.sp, ENTRY_SP)
@@ -301,26 +382,31 @@ class TestClassicLoaderExecution(unittest.TestCase):
 
     def test_entry_ix_is_preserved_and_send_failures_return_eio(self):
         image = self.payload_image()
+        snd_addr = Cpu().addr("send_section")
 
         cpu = self.cpu(b"7000 /GAMES\0", entry_sp=0xFB00)
+        cpu.symbols["SND_ENTRY"] = snd_addr
         cpu.ix = 0x4567
         cpu.esx_files = {"/BIN/BRZX.BIN": image}
         self.assertEqual(
-            cpu.run("text", ("PAYLOAD_ADDR", "SEND_SECTION_ADDR")), "PAYLOAD_ADDR"
+            cpu.run("text", ("PAYLOAD_ADDR", "SND_ENTRY"), limit=2000000),
+            "PAYLOAD_ADDR",
         )
         self.assertEqual(cpu.ix, 0x4567)
 
         cpu = self.cpu(b"-send pc A.TXT\0")
+        cpu.symbols["SND_ENTRY"] = snd_addr
         cpu.ix = 0x4567
         cpu.esx_files = {"/BIN/BRZX.BIN": image}
-        self.assertEqual(cpu.run("text", ("SEND_SECTION_ADDR",)), "SEND_SECTION_ADDR")
+        self.assertEqual(cpu.run("text", ("SND_ENTRY",), limit=2000000), "SND_ENTRY")
         self.assertEqual(cpu.ix, 0x4567)
 
         # Missing BRZX.BIN (and BAK) on -send returns CF=1, A=6 (EIO) and keeps IX.
         cpu = self.cpu(b"-send pc A.TXT\0")
+        cpu.symbols["SND_ENTRY"] = snd_addr
         cpu.ix = 0x4567
         cpu.esx_files = {}
-        self.assertIsNone(cpu.run("text", ("SEND_SECTION_ADDR",)))
+        self.assertIsNone(cpu.run("text", ("SND_ENTRY",)))
         self.assertEqual((cpu.r[7], cpu.f & 1, cpu.ix), (EIO, 1, 0x4567))
         self.assertIn(b"Open BRZX.BIN fail", bytes(cpu.printed))
 
@@ -418,8 +504,8 @@ class TestClassicIdleBreakExecution(unittest.TestCase):
         end = cpu.mem.index(0, address)
         return bytes(cpu.mem[address:end]).decode()
 
-    def idle_break(self, cpu, *, esp_answers=True):
-        commands, presses = [], iter((True, False))
+    def idle_break(self, cpu, *, esp_answers=True, presses=(True, False)):
+        commands, presses = [], iter(presses)  # the BREAK that confirms
 
         def check_break(c):  # Z while SPACE and CAPS SHIFT are down
             c.f = c.f | 0x40 if next(presses, False) else c.f & ~0x40
@@ -434,13 +520,69 @@ class TestClassicIdleBreakExecution(unittest.TestCase):
 
         cpu.hook("UI.CheckBreak", check_break)
         cpu.hook("Wifi.TransferStateActive", lambda c: setattr(c, "f", c.f | 0x40))
-        cpu.hook("Display.showStatus")
+        self.statuses = []
+        cpu.hook("Display.showStatus", lambda c: self.statuses.append(self.text_at(c, c.pair(2))))
+        self.keys(cpu, (False, True))
+        cpu.hook("Uart.uartReady", lambda c: setattr(c, "f", c.f & ~1))
+        cpu.hook("Uart.uartRead", lambda c: setattr(c, "f", c.f & ~1))
         cpu.hook("Wifi.Wifi_EnsureCommandMode", lambda c: setattr(c, "f", c.f & ~1))
         cpu.hook("Wifi.closeAllConnections")
         cpu.hook("Wifi.espSendAtCmdZ", send)
         cpu.hook("Wifi.checkOkErr", reply)
         cpu.write("Uart.initialized", 1)
         return commands
+
+    @staticmethod
+    def keys(cpu, down, then=True):  # one value per keyboard scan
+        scans = iter(down)
+        cpu.hook("UI.AnyKeyDown", lambda c: setattr(c, "f", c.f | 1 if next(scans, then) else c.f & ~1))
+
+    def test_idle_break_asks_and_another_key_keeps_listening(self):
+        cpu = ClassicSendCpu()
+        self.park(cpu, cpu.addr("caller_ctx"))
+        commands = self.idle_break(cpu, presses=(False,))
+        self.keys(cpu, (True, False, True, False))  # BREAK released, another key
+        self.assertIsNone(cpu.run("Wifi.AskIdleExit"))
+        self.assertEqual((commands, cpu.rom_calls), ([], []))
+        self.assertEqual(self.statuses, ["BREAK again to exit", "Waiting for files"])
+
+    def test_a_held_break_never_confirms_itself(self):
+        cpu = ClassicSendCpu()
+        self.park(cpu, cpu.addr("caller_ctx"))
+        commands = self.idle_break(cpu, presses=(True,) * 600)
+        self.keys(cpu, ())
+        self.assertIsNone(cpu.run("Wifi.AskIdleExit"))
+        self.assertEqual((commands, cpu.rom_calls), ([], []))
+
+    def test_break_outside_the_idle_loop_does_not_ask(self):
+        cpu = ClassicSendCpu(mode="recv")
+        commands = self.idle_break(cpu)
+        self.assertIsNone(cpu.run("Wifi.CheckUserCancel"))
+        self.assertTrue(cpu.f & 0x40)  # Z: the main loop asks
+        self.assertEqual((commands, self.statuses), ([], []))
+
+    def test_network_data_dismisses_the_exit_question(self):
+        cpu = ClassicSendCpu()
+        self.park(cpu, cpu.addr("caller_ctx"))
+        commands = self.idle_break(cpu, presses=(True, False))
+        self.keys(cpu, (), then=False)
+
+        def ready(c):  # the byte stays cached for the receive loop
+            c.r[7], c.f = ord("+"), c.f | 1
+
+        cpu.hook("Uart.uartReady", ready)
+        self.assertIsNone(cpu.run("Wifi.AskIdleExit"))
+        self.assertEqual((commands, cpu.rom_calls), ([], []))
+        self.assertEqual(self.statuses, ["BREAK again to exit"])
+
+    def test_break_before_the_last_key_leaves_without_asking(self):
+        cpu = ClassicSendCpu()
+        self.park(cpu, cpu.addr("caller_ctx"))
+        cpu.sp = ENTRY_SP + 2
+        self.idle_break(cpu, presses=(True, False))
+        self.assertIsNone(cpu.run("UI.WaitLastKey"))
+        self.assertEqual(cpu.rom_calls, [0x0D6B])
+        self.assertEqual(self.statuses, ["Returning to BASIC"])
 
     def test_idle_break_returns_to_the_saved_basic_caller(self):
         for esp_answers, sent in (
@@ -453,7 +595,7 @@ class TestClassicIdleBreakExecution(unittest.TestCase):
                 cpu.sp = ENTRY_SP + 2  # run() pushes the return address at ENTRY_SP
                 cpu.i, cpu.im, cpu.ix, cpu.iy = 0xFE, 2, 0, 0
                 commands = self.idle_break(cpu, esp_answers=esp_answers)
-                self.assertIsNone(cpu.run("Wifi.CheckUserCancel"))
+                self.assertIsNone(cpu.run("Wifi.AskIdleExit"))
                 self.assertEqual(commands, sent)
                 self.assertEqual((cpu.sp, cpu.ix, cpu.iy), (ENTRY_SP + 2, 0x1234, 0x5C3A))
                 self.assertEqual((cpu.i, cpu.im), (0x3F, 1))
@@ -470,9 +612,8 @@ class TestClassicIdleBreakExecution(unittest.TestCase):
                 self.park(cpu, cpu.addr("caller_ctx"))
                 cpu.write("return_error", result)
                 cpu.sp = ENTRY_SP + 2
-                commands = self.idle_break(cpu)
-                keys = iter((False, True))  # released, then BREAK pressed
-                cpu.hook("UI.AnyKeyDown", lambda c: setattr(c, "f", c.f | 1 if next(keys, True) else c.f & ~1))
+                commands = self.idle_break(cpu, presses=(True, True, False))
+                self.keys(cpu, (False, True, False, True))  # BREAK twice
                 self.assertIsNone(cpu.run("UI.WaitKey"))
                 self.assertEqual(commands, ["+CIPSERVER=0", "+CIPMUX=0"])
                 self.assertEqual(cpu.sp, ENTRY_SP + 2)
@@ -484,10 +625,9 @@ class TestClassicIdleBreakExecution(unittest.TestCase):
         self.park(cpu, cpu.addr("caller_ctx"))
         cpu.sp = ENTRY_SP + 2
         commands = self.idle_break(cpu)
-        breaks = iter((False, True))
+        breaks = iter((False, True, True))
         cpu.hook("UI.CheckBreak", lambda c: setattr(c, "f", c.f | 0x40 if next(breaks, False) else c.f & ~0x40))
-        keys = iter((False,))  # released, then held
-        cpu.hook("UI.AnyKeyDown", lambda c: setattr(c, "f", c.f | 1 if next(keys, True) else c.f & ~1))
+        self.keys(cpu, (False, True, True, False))  # held, released, again
         self.assertIsNone(cpu.run("UI.WaitKey"))
         self.assertEqual(commands, ["+CIPSERVER=0", "+CIPMUX=0"])
         self.assertEqual(cpu.rom_calls, [0x0D6B])
@@ -496,7 +636,7 @@ class TestClassicIdleBreakExecution(unittest.TestCase):
         cpu = ClassicSendCpu()
         commands = self.idle_break(cpu)
         cpu.write("caller_sp", 0, 2)
-        self.assertIsNone(cpu.run("Wifi.CheckUserCancel"))
+        self.assertIsNone(cpu.run("Wifi.AskIdleExit"))
         self.assertEqual((commands, cpu.rom_calls, cpu.im), ([], [], 1))
 
     def test_entry_keeps_the_caller_only_when_basic_leaves_the_payload_ram(self):
@@ -523,10 +663,9 @@ class TestClassicIdleBreakExecution(unittest.TestCase):
 
     def test_autoupdate_hands_the_caller_to_the_reloaded_payload(self):
         park, magic = 0xF2F0, 0xB5
-        cpu = ClassicSendCpu()
+        cpu = ClassicSendCpu(mode="recv", extra_sections=(4,))
         self.assertEqual((cpu.addr("CALLER_PARK"), cpu.addr("CALLER_MAGIC")), (park, magic))
         self.park(cpu, cpu.addr("caller_ctx"))
-        cpu.hook("Display.decompressChar")
         self.assertEqual(cpu.run("Wifi.RestartInstalledPayload", ("queue_buf",)), "queue_buf")
         parked = bytes(cpu.mem[park : park + 11])
         self.assertEqual(parked[0], magic)
@@ -536,15 +675,28 @@ class TestClassicIdleBreakExecution(unittest.TestCase):
                 cpu = ClassicSendCpu()  # the reloaded image starts with no caller
                 cpu.mem[park : park + 11] = bytes((marker,)) + parked[1:]
                 cpu.mem[STKEND : STKEND + 2] = (0x6000).to_bytes(2, "little")
-                cpu.mem[0x6000:0x6006] = b"!6144\0"
+                qargs = cpu.addr("queue_buf") + 0x100
+                cpu.mem[qargs:qargs + 6] = b"!6144\0"
                 cpu.write("caller_sp", 0xFB00, 2)  # the old payload's stack
-                cpu.pair(2, 0x6000)
+                cpu.pair(2, qargs)
                 self.assertIsNone(cpu.run("SaveCaller"))
                 self.assertEqual(cpu.mem[park], 0)  # taken once
                 self.assertEqual(cpu.read("caller_sp", 2), ENTRY_SP if kept else 0)
                 if kept:
                     ctx = cpu.addr("caller_ctx")
                     self.assertEqual(bytes(cpu.mem[ctx : ctx + 10]), parked[1:])
+
+    def test_z06_save_caller_keeps_bang_directory_outside_queue_buf_as_cold_start(self):
+        cpu = ClassicSendCpu()
+        park = 0xF2F0
+        cpu.mem[park] = 0xB5
+        cpu.mem[STKEND : STKEND + 2] = (0x6000).to_bytes(2, "little")
+        cpu.mem[0x2900:0x2907] = b"!GAMES\0"
+        cpu.write("caller_sp", ENTRY_SP, 2)
+        cpu.pair(2, 0x2900)
+        self.assertIsNone(cpu.run("SaveCaller"))
+        self.assertEqual(cpu.read("caller_sp", 2), ENTRY_SP)
+        self.assertEqual(cpu.mem[park], 0xB5)  # parked marker untouched
 
 
 if __name__ == "__main__":

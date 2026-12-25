@@ -494,6 +494,33 @@ class TestGuiShutdown(unittest.TestCase):
             window.close()
             self.assertFalse(root.exists())
 
+    def test_retry_cannot_confirm_a_previous_loader_receipt(self) -> None:
+        _app, window = self.make_window()
+        window._update_target = "classic"
+        window._update_release = gui.Release(
+            "1.3", {}, servers={"classic": ServerRelease("1.3", "classic.bin", "zx.zip")}
+        )
+        with (
+            patch.object(gui, "update_message"),
+            patch.object(window, "_activate_staged_client") as activate,
+            patch.object(window, "_retain_staged_update") as retain,
+        ):
+            window._staged_client = Mock()
+            window._on_update_finished(gui.TransferResult(
+                False, "Unconfirmed", outcome_unknown=True, loader_receipt="pair1234abcd"
+            ))
+            self.assertIn("pair1234abcd", window._expected_update_capabilities())
+            ready = ProbeResult(ProbeStatus.READY, "Ready", target="classic", version="1.3",
+                                capabilities=frozenset({"q3", "pairdeadbeef"}))
+            window._on_staged_server_verified(ready)
+            activate.assert_not_called()
+            self.assertEqual(retain.call_args.args[0], "retry-server")
+            ready.capabilities = frozenset({"q3", "pair1234abcd"})
+            window._on_staged_server_verified(ready)
+            activate.assert_called_once_with()
+            window._staged_client = None
+        window.close()
+
     def test_invalid_server_capability_cannot_leave_update_ui_locked(self) -> None:
         app, window = self.make_window()
         window._set_updating(True)
@@ -784,10 +811,13 @@ class TestGuiShutdown(unittest.TestCase):
         ):
             self._deliver_probe(window, result)
 
-        self.assertEqual(window.conn_tip.text(), "NEXT READY · LEGACY")
-        self.assertIn("legacy ESP firmware", window.status.text())
+        self.assertEqual(window.conn_tip.text(), "NEXT READY · OLD ESP FIRMWARE")
+        self.assertIn("old ESP firmware", window.status.text())
+        self.assertIn("a small block at a time", window.conn_tip.toolTip())
         window._set_transfer_connection("file")
-        self.assertEqual(window.conn_tip.text(), "NEXT CONNECTED · LEGACY")
+        self.assertEqual(window.conn_tip.text(), "NEXT CONNECTED · OLD ESP FIRMWARE")
+        window._set_conn("warn", "Server status unknown")
+        self.assertEqual(window.conn_tip.toolTip(), "")
         window.close()
 
     def test_successful_probe_keeps_target_during_history_refresh(self) -> None:
@@ -1703,7 +1733,7 @@ class TestGuiShutdown(unittest.TestCase):
                 window._apply_planned_paths(
                     planned,
                     [
-                        "Skipped file games/large.pdf: large.pdf exceeds 2 MB limit",
+                        "Skipped file games/large.pdf: large.pdf exceeds the 4,294,967,295-byte protocol limit",
                         "Skipped file games/very-long.tap: Remote path exceeds 127 bytes",
                     ],
                 )
@@ -1804,12 +1834,47 @@ class TestGuiShutdown(unittest.TestCase):
             window._on_done(result)
 
         self.assertEqual(window.progress.value(), 100)
-        self.assertEqual(window.lbl_speed.text(), gui._fmt_speed(1.0))
+        self.assertEqual(window.lbl_speed.text(), gui._fmt_speed(0.25))
         self.assertEqual(window.lbl_eta.text(), "ETA 00:00")
         self.assertEqual(
             window.lbl_bytes.text(),
             f"{gui._fmt_bytes(2048)} / {gui._fmt_bytes(2048)}",
         )
+
+    def test_classic_rx1_uses_vel_then_avg(self) -> None:
+        app, window = self.make_window()
+        window._on_progress_info(ProgressSnapshot(
+            phase="file", file_name="test.bin", file_index=1, file_total=1,
+            bytes_sent=4096, bytes_total=4096, speed_kbs=9.52, rx_display="10",
+        ))
+        self.assertEqual(window.lbl_speed.text(), "10 KB/s")
+        # Include the 64 KiB RAW and z2 transfers recorded on divTIESUS.
+        for size, wire, ticks, avg in ((4096, 4096, 21, "9"), (65536, 65536, 318, "10"),
+                                       (65536, 18708, 91, "10")):
+            result = TransferResult(True, "Sent", bytes_sent=size, wire_bytes_sent=wire,
+                                    elapsed_s=2.0, rx_ticks=ticks)
+            with patch.object(gui, "remember_ip"), patch.object(gui, "load_config", return_value={}):
+                window._on_done(result)
+            self.assertEqual(window.lbl_speed.text(), f"{avg} KB/s")
+
+    def test_final_speed_preserves_raw_result_compatibility(self) -> None:
+        app, window = self.make_window()
+        for handler in (window._on_done, window._on_completed_with_errors):
+            for wire_bytes, elapsed, expected in ((None, 2.0, 1.0), (0, 2.0, 0.0),
+                                                   (2048, 2.0, 1.0), (2048, 0.0, -1.0)):
+                with self.subTest(handler=handler.__name__, wire_bytes=wire_bytes):
+                    result = TransferResult(
+                        True, "Sent", bytes_sent=2048,
+                        wire_bytes_sent=wire_bytes, elapsed_s=elapsed,
+                    )
+                    with (
+                        patch.object(gui, "remember_ip"),
+                        patch.object(gui, "load_config", return_value={}),
+                        patch.object(gui.QMessageBox, "warning"),
+                    ):
+                        window.lbl_speed.setText("999.9 KB/s")
+                        handler(result)
+                    self.assertEqual(window.lbl_speed.text(), gui._fmt_speed(expected))
 
     def test_qt_hides_continuation_sessions_and_preserves_partial_progress(self) -> None:
         app, window = self.make_window()
@@ -1962,7 +2027,7 @@ class TestGuiShutdown(unittest.TestCase):
             window.lbl_bytes.text(),
             f"{gui._fmt_bytes(2048)} / {gui._fmt_bytes(2048)}",
         )
-        self.assertEqual(window.lbl_speed.text(), gui._fmt_speed(1.0))
+        self.assertEqual(window.lbl_speed.text(), gui._fmt_speed(0.25))
         self.assertEqual(window._find_tree_item(local).text(3), "✗ Error")
         warning.assert_called_once()
 
@@ -1983,6 +2048,7 @@ class TestGuiShutdown(unittest.TestCase):
 
     def test_positive_subdecimal_speed_is_not_shown_as_zero(self) -> None:
         self.assertEqual(gui._fmt_speed(0.05), "<0.1 KB/s")
+        self.assertEqual(gui._fmt_speed(-1.0), "-- KB/s")
 
     def test_transfer_worker_routes_unknown_after_user_cancel_as_cancelled(self) -> None:
         worker = gui.TransferWorker("192.0.2.1", ["a.tap"])
@@ -2361,13 +2427,13 @@ class TestGuiShutdown(unittest.TestCase):
     def test_client_only_update_does_not_require_a_server_probe(self) -> None:
         app, window = self.make_window()
         window._set_updating(True)
-        name = "BridgeZX-1.4-Windows-x64.zip"
+        name = "BridgeZX-9.9-Windows-x64.zip"
         item = ReleaseAsset(name, f"https://example/{name}", 1, "0" * 64)
         window._update_release = gui.Release(
-            "1.4",
+            "9.9",
             {name: item},
             client=ClientRelease(
-                "1.4",
+                "9.9",
                 {
                     "windows-x64": name,
                     "linux-x86_64": name,
@@ -2393,13 +2459,13 @@ class TestGuiShutdown(unittest.TestCase):
     def test_source_client_reports_manual_update_without_overwriting_itself(self) -> None:
         app, window = self.make_window()
         window._set_updating(True)
-        name = "BridgeZX-1.4-Windows-x64.zip"
+        name = "BridgeZX-9.9-Windows-x64.zip"
         item = ReleaseAsset(name, f"https://example/{name}", 1, "0" * 64)
         window._update_release = gui.Release(
-            "1.4",
+            "9.9",
             {name: item},
             client=ClientRelease(
-                "1.4",
+                "9.9",
                 {
                     "windows-x64": name,
                     "linux-x86_64": name,
@@ -2424,8 +2490,8 @@ class TestGuiShutdown(unittest.TestCase):
     def test_source_client_cannot_partially_apply_a_paired_protocol_update(self) -> None:
         app, window = self.make_window()
         window._set_updating(True)
-        client_name = "BridgeZX-1.4-Windows-x64.zip"
-        server_name = "brzx-1.4.bin"
+        client_name = "BridgeZX-9.9-Windows-x64.zip"
+        server_name = "brzx-9.9.bin"
         client_assets = {
             platform_key: client_name
             for platform_key in (
@@ -2436,7 +2502,7 @@ class TestGuiShutdown(unittest.TestCase):
             )
         }
         window._update_release = gui.Release(
-            "1.4",
+            "9.9",
             {
                 client_name: ReleaseAsset(
                     client_name, f"https://example/{client_name}", 1, "0" * 64
@@ -2445,8 +2511,8 @@ class TestGuiShutdown(unittest.TestCase):
                     server_name, f"https://example/{server_name}", 1, "0" * 64
                 ),
             },
-            client=ClientRelease("1.4", client_assets),
-            servers={"classic": ServerRelease("1.4", server_name)},
+            client=ClientRelease("9.9", client_assets),
+            servers={"classic": ServerRelease("9.9", server_name)},
             protocol="q4",
         )
         probe_result = ProbeResult(
@@ -2474,10 +2540,10 @@ class TestGuiShutdown(unittest.TestCase):
         app, window = self.make_window()
         window.ip.setCurrentText("192.0.2.1")
         window._set_updating(True)
-        client_name = "BridgeZX-1.4-Windows-x64.zip"
-        server_name = "brzx-1.4.bin"
+        client_name = "BridgeZX-9.9-Windows-x64.zip"
+        server_name = "brzx-9.9.bin"
         window._update_release = gui.Release(
-            "1.4",
+            "9.9",
             {
                 client_name: ReleaseAsset(
                     client_name, f"https://example/{client_name}", 1, "0" * 64
@@ -2487,7 +2553,7 @@ class TestGuiShutdown(unittest.TestCase):
                 ),
             },
             client=ClientRelease(
-                "1.4",
+                "9.9",
                 {
                     "windows-x64": client_name,
                     "linux-x86_64": client_name,
@@ -2495,7 +2561,7 @@ class TestGuiShutdown(unittest.TestCase):
                     "macos-x86_64": client_name,
                 },
             ),
-            servers={"classic": ServerRelease("1.4", server_name)},
+            servers={"classic": ServerRelease("9.9", server_name)},
             protocol="q3",
         )
         probe_result = ProbeResult(
@@ -2520,7 +2586,7 @@ class TestGuiShutdown(unittest.TestCase):
             Path("stage/BridgeZX"),
             Path("stage/BridgeZX/BridgeZX.exe"),
             Path("installed/BridgeZX"),
-            "1.4",
+            "9.9",
             "q3",
             "windows-x64",
         )

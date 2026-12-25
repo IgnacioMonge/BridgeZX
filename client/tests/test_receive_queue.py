@@ -1,19 +1,22 @@
 """Reverse sessions: complete queue first, then truthful per-file receipts."""
+import binascii
 from contextlib import contextmanager
 from pathlib import Path
+import random
 import socket
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bridgezx.crc import crc16_ccitt_bytes
 from bridgezx.protocol import (
-    build_queue_manifest_header, build_queue_manifest_payload, lain_data_header,
+    MASKING_NEXT, build_queue_manifest_header, build_queue_manifest_payload, lain_data_header,
 )
-from bridgezx.transfer import listen_for_files
+from bridgezx.transfer import listen_for_files, send_queue
 
 
 def manifest(entries, global_unique_dirs=0, **metadata):
@@ -99,6 +102,23 @@ class ReceiveQueueTests(unittest.TestCase):
             self.assertEqual(snapshots[-1].percent, 100)
             for name, payload in entries:
                 self.assertEqual((Path(td) / name).read_bytes(), payload)
+
+    def test_large_queue_round_trip_over_tcp(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "BIG.BIN"
+            # The desktop listener only receives RAW. Exercise z2 fallback
+            # with incompressible segments and a one-byte final fragment.
+            source.write_bytes(random.Random(256).randbytes(4096) * 512 + b"!")
+            output = Path(td) / "out"
+            output.mkdir()
+            with self.receiver(output) as (sock, results, snapshots):
+                with patch("bridgezx.transfer._acquire_batch_connection",
+                           return_value=(sock, {"q3", "u32", "z1", "z2"})):
+                    result = send_queue("127.0.0.1", [source], target="classic")
+            self.assertTrue(result.ok, result.message)
+            self.assertTrue(results[0].confirmed)
+            self.assertEqual(snapshots[-1].percent, 100)
+            self.assertEqual((output / source.name).read_bytes(), source.read_bytes())
 
     def test_announced_file_header_may_follow_a_long_spectrum_prepass(self):
         # The Next reads and CRCs each announced file before its header while
@@ -307,6 +327,28 @@ class ReceiveQueueTests(unittest.TestCase):
                 sender.sendall(marked)
                 self.assertEqual(sender.recv(4), b"ER\r\n")
             self.assertEqual(list(Path(td).iterdir()), [])
+
+    def test_masked_files_are_undone_and_checked_as_sent(self):
+        table = [binascii.crc_hqx(bytes([index]), 0) & 0xFF for index in range(256)]
+        first = b"\xff" * 70_001 + bytes(range(256)) * 3
+        wire = bytes(byte ^ table[index % 256] for index, byte in enumerate(first))
+        entries = [("FIRST", first), ("SECOND", b"xx")]
+        with tempfile.TemporaryDirectory() as td:
+            with self.receiver(td) as (sender, results, snapshots):
+                sender.sendall(manifest(entries, op_id=MASKING_NEXT))
+                self.assertEqual(sender.recv(4), b"OX\r\n")
+                self.assertIn("next", [snapshot.sender for snapshot in snapshots])
+                frame = bytearray(data_frame("FIRST", wire, 1, 2, one_pass=True))
+                frame[10:12] = b"FX"
+                for start in range(0, len(frame), 1461):  # never in step with the mask
+                    sender.sendall(frame[start : start + 1461])
+                self.assertEqual(sender.recv(4), b"OK\r\n")
+                bad = bytearray(data_frame("SECOND", b"xx", 2, 2, crc=0, one_pass=True))
+                bad[10:12] = b"FX"
+                sender.sendall(bad)
+                self.assertEqual(sender.recv(4), b"ER\r\n")
+            self.assertEqual([r.ok for r in results], [True, False])
+            self.assertEqual((Path(td) / "FIRST").read_bytes(), first)
 
     def test_cancel_during_receive_queue_never_emits_error_snapshot(self):
         entries = [("WAIT.BIN", b"abc")]

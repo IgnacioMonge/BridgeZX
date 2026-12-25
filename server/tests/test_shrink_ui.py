@@ -50,10 +50,10 @@ class UiCpu(Cpu):
 
 
 class StatusCpu(UiCpu):
-    """Runs the status renderer: DI/EI are no-ops, interrupts are unmodelled."""
+    """Runs the status renderer: DI/EI/HALT are no-ops, interrupts are unmodelled."""
 
     def step(self):
-        if self.mem[self.pc] in (0xF3, 0xFB):
+        if self.mem[self.pc] in (0x76, 0xF3, 0xFB):
             self.pc += 1
             self.steps += 1
         else:
@@ -162,19 +162,16 @@ class TestShrinkUi(unittest.TestCase):
         )
         self.assertEqual(len(font), 96 * 8)
         for target in (False, True):
-            cpu = UiCpu(target)
-            start = cpu.addr("EsxDOS.msg_upd_ren")
-            message = cpu.mem[start : cpu.mem.index(0, start)]
-            dest = cpu.addr("Display.glyph_buf")
-            for char in set(message):
-                with self.subTest(next=target, char=chr(char)):
-                    cpu.r[7] = char
-                    self.run_cpu(cpu, "Display.decompressChar")
-                    self.assertEqual(cpu.pair(1), dest)
-                    offset = (char - 32) * 8
-                    self.assertEqual(
-                        cpu.mem[dest : dest + 8], font[offset : offset + 8]
-                    )
+            cpu = UiCpu(target) if target else UiCpu(False, extra_sections=(4,))
+            message = b"Reload fail - reset"
+            expected = b"".join(font[(c - 32) * 8:(c - 31) * 8] for c in message)
+            dest = cpu.addr("Wifi.restart_blob_src.error_glyphs")
+            cpu.mem[dest - 1:dest + len(expected) + 1] = bytes([0xA5]) * (len(expected) + 2)
+            cpu.pair(1, dest)
+            self.run_cpu(cpu, "EsxDOS.expandReloadMessage", 12)
+            self.assertEqual(cpu.pair(1), dest + len(expected))
+            self.assertEqual(cpu.mem[dest - 1:dest + len(expected) + 1],
+                             bytes([0xA5]) + expected + bytes([0xA5]))
 
     def test_saturated_time_storage_and_completion_preserve_eta_and_stack(self):
         cases = set(range(61)) | {255, 256, 65535, 65536, 0xFFFFFF, 0xFFFFFFFF}
@@ -192,8 +189,13 @@ class TestShrinkUi(unittest.TestCase):
                     cpu.mem[start:start + 8] = seed
                     cpu.pair(2, seconds & 65535)
                     cpu.pair(1, seconds >> 16)
-                    self.run_cpu(cpu, "StoreEtaSeconds32", 8)
-                    self.assertEqual(stats(cpu), seed[:1] + bytes((hour, minute, second)) + seed[4:])
+                    if not target:
+                        self.run_cpu(cpu, "StoreEtaSeconds32", 8)
+                        self.assertEqual(stats(cpu), seed[:1] + bytes((hour, minute, second)) + seed[4:])
+                    else:
+                        self.run_cpu(cpu, "ConvertSeconds32", 8)
+                        self.assertEqual((cpu.r[7], cpu.r[5], cpu.r[3]), (hour, minute, second))
+                        self.assertEqual(stats(cpu), seed)
                     cpu.mem[start:start + 8] = seed
                     cpu.write("session_elapsed_sec", seconds, 4)
                     cpu.write("font64_y", 18)
@@ -206,25 +208,74 @@ class TestShrinkUi(unittest.TestCase):
                     self.assertEqual(cpu.read("font64_col"), 51)
                     self.assertEqual(stats(cpu), seed)
 
-    def test_completion_average_renders_original_rate_and_subone(self):
+    def test_receive_failure_rows_survive_manifest_reuse_and_stop_at_one_screen(self):
+        for target, limit in ((False, 10), (True, 8)):
+            cpu = UiCpu(target)
+            glyphs = capture(cpu)
+            cpu.hook("QueueMarkCurrentDone")
+            if target:
+                cpu.hook("L2.Far", lambda c: c.push(c.pop() + 1))
+            end = cpu.addr("UI.failed_rows") + 32 * limit
+            cpu.mem[end:end + 4] = b"STOP"
+            queue = cpu.addr("queue_buf")
+            for count in (limit, limit + 1, 257, 2):
+                with self.subTest(next=target, failures=count):
+                    self.run_cpu(cpu, "OperationStateInit")
+                    cpu.write("operation_state_active", 1)
+                    cpu.write("operation_state_processed", 254, 2)
+                    for i in range(count):
+                        self.run_cpu(cpu, "QueueResetLocalManifest")
+                        cpu.write("queue_manifest_loaded", 1)
+                        cpu.write("batch_curr", 1)
+                        cpu.mem[queue + 5] = 1
+                        name = b"D/" + b"x" * 115 + f"/F{i:03d}.BIN".encode()
+                        row = b"\x01    1K" + bytes([len(name)]) + name
+                        cpu.mem[queue + 40:queue + 40 + len(row)] = row
+                        self.run_cpu(cpu, "QueueMarkReceiveFail")
+                    self.assertEqual(cpu.read("operation_state_failed", 2), count)
+                    self.assertEqual(cpu.mem[end:end + 4], b"STOP")
+                    glyphs.clear()
+                    cpu.pair(2, count)
+                    self.run_cpu(cpu, "QueueDrawFailures")
+                    status = bytes(cpu.mem[cpu.pair(2):cpu.pair(2) + 32]).split(b"\0")[0]
+                    self.assertEqual(status, f"First {limit} errors - see PC".encode()
+                                     if count > limit else b"Completed with errors")
+                    rows = [[" "] * 64 for _ in range(limit)]
+                    for char, row, col in glyphs:
+                        rows[row - 6][col] = chr(char)
+                    for i, line in enumerate(map("".join, rows)):
+                        if i >= count:
+                            self.assertFalse(line.strip())
+                            continue
+                        self.assertEqual(line[:3], str(255 + i))
+                        self.assertEqual(line[6:30], f"D/xxxxxxxxx...x/F{i:03d}.BIN")
+                        self.assertEqual(line[52:], "    1K  FAIL")
+
+    def test_completion_average_renders_wire_rate_and_subone(self):
         for target in (False, True):
-            for logical, expected in ((0, " 0"), (512, "<1"), (1024, " 1"),
-                                      (16 * 1024, "16"), (100 * 1024, "99")):
-                with self.subTest(next=target, logical=logical):
+            for payload, seconds, expected, stored in (
+                (0, 0, " 0", 0), (512, 0, "--", 0xFF00), (512, 1, "<1", 0xFFFF),
+                (1024, 1, " 1", 1), (16 * 1024, 1, "16", 16),
+                *(((115 * 1024, 1, "115", 115), (300 * 1024, 1, "199", 199)) if target
+                  else ((100 * 1024, 1, "99", 99),)),
+            ):
+                with self.subTest(next=target, payload=payload, seconds=seconds):
                     cpu = UiCpu(target)
                     glyphs = capture(cpu)
-                    info = cpu.addr("UI.QUEUE_INFO_ROW")  # Next: 17, Classic: 18
-                    cpu.write("session_bytes_lo", logical, 4)
-                    cpu.write("operation_state_wire_bytes", logical // 8, 4)
-                    cpu.write("session_elapsed_sec", 1, 4)
+                    info = cpu.addr("UI.QUEUE_INFO_ROW")  
+                    cpu.write("session_bytes_lo", payload if target else payload * 8, 4)
+                    cpu.write("operation_state_wire_bytes", 0 if target else payload, 4)
+                    cpu.write("session_elapsed_sec", seconds, 4)
                     cpu.write("session_elapsed_ticks", 0)
                     if target:
                         cpu.write("stats_tick_hz", 50)
+                    else:
+                        cpu.write("operation_state_rx_ticks", seconds * 50, 4)
                     self.run_cpu(cpu, "QueueDrawCompletionInfo")
                     actual = "".join(chr(char) for char, row, col in glyphs
                                      if row == info and col >= 53)
-                    self.assertEqual(actual, "AVG " + expected + " KB/s")
-                    stored = 0xFFFF if 0 < logical < 1024 else min(99, logical // 1024)
+                    self.assertEqual(actual, f"AVG {expected:3}KB/s")
+                    self.assertLessEqual(max(g[2] for g in glyphs), 63)
                     self.assertEqual(cpu.read("completion_avg_kbs", 2), stored)
 
     def test_next_info_row_inks_labels_values_and_failures(self):
@@ -272,6 +323,36 @@ class TestShrinkUi(unittest.TestCase):
         self.assertEqual("".join(ch for ch, _, ink in glyphs if ink == 0), "--:--:--")
         self.assertEqual("".join(ch for ch, _, ink in glyphs if ink == 1), "09KB/s")
 
+    def test_classic_status_refresh_matches_a_full_status_redraw(self):
+        for prefix in (b"Receiving ", b"  Sending "):
+            cpu = StatusCpu()
+            msg = cpu.addr("UI.msg_status_receiving_file")
+            cpu.mem[msg:msg + len(prefix)] = prefix
+            cpu.write("Display.last_status_ptr", msg, 2)
+            percent = 0
+            for total, current in ((32, 1), (32, 9), (32, 10), (99, 99),
+                                   (100, 99), (100, 100), (999, 101), (999, 999), (9, 1)):
+                with self.subTest(prefix=prefix, total=total, current=current):
+                    prior = (current - 1) // 99 * 99
+                    queue = cpu.addr("queue_buf")
+                    cpu.mem[queue + 28:queue + 30] = prior.to_bytes(2, "little")
+                    cpu.write("Wifi.batch_curr", current - prior)
+                    cpu.write("Wifi.operation_state_global_files", total, 2)
+                    self.run_cpu(cpu, "UI.showStatusReceivingFile")
+                    count = f"{current:02}/{total:02}" if total < 100 else f"{current:02}".rjust(3) + f"/{total}"
+                    for shown in (percent, percent + 1, percent + 11):
+                        cpu.r[7] = shown
+                        self.run_cpu(cpu, "UI.StatusPercent")
+                        want = prefix + count.encode() + b" (%02d%%)\0" % shown
+                        self.assertEqual(cpu.mem[msg:msg + len(want)], want)
+                        partial = cpu.mem[0x4000:0x5B00]
+                        self.run_cpu(cpu, "Display.StatusMeasure")
+                        self.run_cpu(cpu, "Display.StatusWipe")
+                        self.run_cpu(cpu, "Display.StatusDraw")
+                        self.assertEqual(cpu.mem[0x4000:0x5B00], partial)
+                        self.assertEqual(cpu.read("UI.draw64Pattern.scans"), 1)
+                    percent += 11
+
     def test_next_status_percentage_rounds_and_redraws_only_its_message(self):
         cpu = UiCpu(True)
         refreshed = []
@@ -309,8 +390,9 @@ class TestShrinkUi(unittest.TestCase):
         cpu.pair(2, cpu.addr("UI.msg_status_ok"))
         self.run_cpu(cpu, "Display.RefreshStatus")
         self.assertEqual((set(b"".join(lines())), cpu.f & 0x40), ({0}, 0))  # another status: NZ, untouched
-        prefix = cpu.addr("UI.msg_send_prefix")
-        for head, tail in ((b"", b" (50%)"), (b"", b" (51%)"), (bytes(cpu.mem[prefix : prefix + 10]), b" (51%)")):
+        send_cpu = UiCpu(True, mode="send")
+        prefix = send_cpu.addr("UI.msg_send_prefix")
+        for head, tail in ((b"", b" (50%)"), (b"", b" (51%)"), (bytes(send_cpu.mem[prefix : prefix + 10]), b" (51%)")):
             with self.subTest(head=head, tail=tail):
                 if head:  # "  Sending ": the leading blanks are not shown
                     cpu.mem[msg : msg + 10] = head
@@ -329,7 +411,8 @@ class TestShrinkUi(unittest.TestCase):
         for target in (False, True):
             cpu = UiCpu(target)
             glyphs = capture(cpu)
-            for speed, text in ((0, "<1"), (1, "01"), (99, "99"), (100, "99"), (255, "--")):
+            most = "100" if target else "99"
+            for speed, text in ((0, "<1"), (1, "01"), (99, "99"), (100, most), (255, "--")):
                 for hms in ((0, 0, 0), (1, 2, 3), (99, 59, 59), (255, 255, 255)):
                     with self.subTest(next=target, speed=speed, hms=hms):
                         start = cpu.addr("xfer_speed_kbs")
@@ -342,6 +425,71 @@ class TestShrinkUi(unittest.TestCase):
                         self.assertEqual(bytes(g[0] for g in glyphs), (text + "KB/s" + eta).encode())
                         self.assertEqual(stats(cpu), seed)
                         self.assertEqual(cpu.read("font64_y_offset"), 0)
+
+    def test_the_safe_mode_notice_stays_whole_until_the_first_transfer(self):
+        cpu = UiCpu(True)
+        cpu.hook("L2.Far", lambda c: c.push(c.pop() + 1))
+        for name in ("QueueDrawListeningStatus", "showStatusConnecting.neutral", "QueueDrawInfo"):
+            cpu.hook(name)
+
+        def rows():  # screen rows 20 and 21, one line after another
+            return b"".join(bytes(cpu.mem[0x5000 | line << 8 | row << 5:][:32])
+                            for row in (4, 5) for line in range(8))
+
+        cpu.write("safe_mode_notice_pending", 1)
+        self.run_cpu(cpu, "Wifi_UiResetToWaiting")
+        whole = rows()
+        self.assertTrue(any(whole[:256]) and any(whole[256:]))  # it spans both rows
+        for _ in range(3):  # an identity check returns to the waiting screen
+            self.run_cpu(cpu, "Wifi_UiResetToWaiting")
+            self.assertEqual(rows(), whole)
+        self.run_cpu(cpu, "Wifi_UiClearTransferArea")  # no room for the first file
+        self.assertFalse(any(rows()))
+        self.run_cpu(cpu, "Wifi_UiResetToWaiting")
+        self.assertEqual(rows(), whole)
+        self.run_cpu(cpu, "QueueDrawLowerPanel")
+        self.assertFalse(any(rows()))
+        self.run_cpu(cpu, "Wifi_UiResetToWaiting")
+        self.assertFalse(any(rows()))
+
+    def test_cancel_keeps_progress_and_clears_only_the_live_eta(self):
+        for target in (False, True):
+            cpu = UiCpu(target)
+            glyphs = capture(cpu)
+            far = []
+
+            def record(c):
+                back = c.pop()
+                far.append((c.mem[back], c.r[7], c.r[1]))
+                c.push(back + 1)
+
+            if target:
+                cpu.hook("L2.Far", record)
+            row = cpu.addr("UI.QUEUE_FIRST_ROW")
+            bar = 0x5800 + row * 32 + cpu.addr("UI.QUEUE_MINIBAR_COL") // 2
+            colors = bytes(range(1, 10))
+            cpu.mem[bar:bar + len(colors)] = colors
+            self.run_cpu(cpu, "QueueMarkCurrentError")
+            self.assertFalse(glyphs)  # idle screen or a completed summary
+            cpu.write("queue_lower_panel_drawn", 1)
+            cpu.write("qmb_row", row)
+            cpu.write("queue_last_mini_blocks", 128 if target else 4)
+            for active in (1, 0):  # during a file and between two files
+                cpu.write("queue_marker_idx", active)
+                glyphs.clear()
+                far.clear()
+                self.run_cpu(cpu, "QueueMarkCurrentError")
+                eta = cpu.addr("UI.INFO_COL_ETA_DIGITS")
+                self.assertEqual(bytes(ch for ch, y, x in glyphs
+                                       if y == cpu.addr("UI.QUEUE_INFO_ROW") and x >= eta),
+                                 b"--:--:--")
+                self.assertEqual(cpu.read("queue_marker_idx"), 0)
+                if target and active:
+                    self.assertIn((cpu.addr("L2E_FILL"), row, 128), far)
+                elif not target:
+                    self.assertEqual(cpu.mem[bar:bar + len(colors)], colors)
+                if not active:
+                    self.assertFalse(far)
 
     def test_each_cached_statistic_triggers_one_paint_after_copy(self):
         for target in (False, True):
@@ -389,6 +537,46 @@ class TestShrinkUi(unittest.TestCase):
                     self.run_cpu(cpu, "maybePutEsxVersion")
                     self.assertEqual(bytes(g[0] for g in glyphs), text)
 
+    def test_classic_glyph_preserves_neighbour_and_crosses_ula_rows(self):
+        cpu = UiCpu()
+        start = cpu.addr("UI.font64_packed") + 3 * (ord("R") - 32)
+        glyph = [n for b in cpu.mem[start : start + 3] for n in (b >> 4, b & 15)]
+        for col in (62, 63):
+            for row, offset, reduced, scans in (
+                (7, 0, 0, 1),
+                (7, 4, 1, 1),
+                (22, 0, 0, 2),
+            ):
+                with self.subTest(col=col, row=row, offset=offset, scans=scans):
+                    cpu.mem[0x4000:0x5B00] = b"\xa5" * 6912
+                    cpu.write("font64_y", row)
+                    cpu.write("font64_col", col)
+                    cpu.write("font64_y_offset", offset)
+                    cpu.write("font64_reduced", reduced)
+                    cpu.write("UI.draw64Pattern.scans", scans)
+                    cpu.r[7] = ord("R")
+                    self.run_cpu(cpu, "UI.drawChar64")
+
+                    expected = bytearray(b"\xa5" * 192)
+                    rows = glyph[:4] + glyph[5:] if reduced else glyph
+                    for i, nibble in enumerate(rows):
+                        y = row * 8 + 1 + offset + i * scans
+                        value = 0xA0 | nibble if col & 1 else nibble << 4 | 5
+                        expected[y : y + scans] = bytes([value]) * scans
+                    self.assertEqual(
+                        bytes(scanline(cpu, y, 31, 1)[0] for y in range(192)), expected
+                    )
+
+    def test_classic_clear_row_stops_at_low_byte_wrap(self):
+        cpu = UiCpu()
+        cpu.mem[0x4000:0x5B00] = b"\xa5" * 6912
+        expected = cpu.mem[0x4000:0x5B00]
+        cpu.pair(2, 0x50E0)
+        self.run_cpu(cpu, "Display.clearRow")
+        for start in range(0x10E0, 0x1800, 256):
+            expected[start : start + 32] = bytes(32)
+        self.assertEqual(cpu.mem[0x4000:0x5B00], expected)
+
     def test_classic_folder_pixels_and_name_columns(self):
         def pixels(cpu, row, x, width):
             mask = (1 << width) - 1
@@ -419,9 +607,9 @@ class TestShrinkUi(unittest.TestCase):
         # successive 6912-byte ULA snapshots of each renderer.
         goldens = {
             "glyphs": "6a5965c8090103722cbca7ad0131706d3a915fba28dc52eaecba48f2e64cefb6",
-            "pages": "a7fae08cbef0e470e8530c58cadfa7e3fd55ed2626b07252920079c23aaab7a0",
-            "completion": "1027e8ef3f76c25e83ebc35c41a3e09def346c98bdf196c696e2744a053db8d8",
-            "eta": "f91da709b0adf4922f9b76d8c1fd39c7a101b51321b0292eef06214f1321f513",
+            "pages": "e1c55b51326e2a037808589382c7bc0ca6fedc664274106fe760a786ac8465dc",
+            "completion": "1a1dc9cdd6fa681078f317d1eb5d9d9c522087f33572e19015d1791a1296fcde",
+            "eta": "08327dec1026156ae41d3c4042477c8fe865d120117d0f0207788f42177dd2fc",
         }
         # Next draws header, list and info rows in Layer 2, so its ULA pages,
         # completion and ETA differ. Captured from the Layer 2 build after the
@@ -429,7 +617,7 @@ class TestShrinkUi(unittest.TestCase):
         next_goldens = {
             "pages": "38f4fc4963599ba0e4cf20744508112f3f678ae7bb3ebd64e2cbcc36a40fe34f",
             "completion": "61054b82ff093978647d2a7cb0259af2c75e452d74bc4f9aaed816095d51710d",
-            "eta": "1d92350c2b1e6810ac9843eac8fb3bcbcb5f75535da2a577f8c92ae0965398e3",
+            "eta": "a819bbbe94954eac0a13d2436e56ecdd3fb5f60e163bc4b7429b95a628a52109",
         }
         for target in (False, True):
             cpu = UiCpu(target)
@@ -494,7 +682,7 @@ class TestShrinkUi(unittest.TestCase):
             writes.update(cpu.mem.written)
             reads.update(cpu.mem.reads)
             digest = hashlib.sha256()
-            for top in (0, 11):
+            for top in (0, cpu.addr("UI.QUEUE_VISIBLE_FILES") if not target else 11):
                 prepare(0xC3)
                 cpu.write("queue_top_line", top)
                 cpu.mem[cpu.addr("queue_buf") + 40] |= 0x80
@@ -512,6 +700,8 @@ class TestShrinkUi(unittest.TestCase):
                     cpu.write(name, value, size)
                 if target:
                     cpu.write("stats_tick_hz", 50)
+                else:
+                    cpu.write("operation_state_rx_ticks", min(seconds * 50, 0xFFFFFFFF), 4)
                 self.run_cpu(cpu, "QueueDrawCompletionInfo")
                 collect(digest)
             self.assertEqual(digest.hexdigest(), final["completion"], (target, "completion"))
@@ -524,33 +714,67 @@ class TestShrinkUi(unittest.TestCase):
                     cpu.write(name, value, size)
                 if target:
                     cpu.write("stats_tick_hz", 50)
+                else:
+                    cpu.write("rx_ticks", ticks, 4)
                 self.run_cpu(cpu, "ResetTransferStats")
                 cpu.pair(2, ticks & 65535)
-                cpu.r[7] = ticks >> 16
+                cpu.pair(1, ticks >> 16)
                 self.run_cpu(cpu, "UpdateTransferInfoAtTicks")
                 collect(digest)
             self.assertEqual(digest.hexdigest(), final["eta"], (target, "eta"))
-            self.assertEqual(writes, addresses, (target, "unexercised scratch writes"))
-            self.assertEqual(reads, addresses, (target, "unexercised scratch reads"))
+            # Classic keeps the ULA address on the stack, Next uses font64_addr.
+            active = addresses if target else addresses - {cpu.addr("font64_addr"), cpu.addr("font64_addr") + 1}
+            self.assertEqual(writes, active, (target, "unexercised scratch writes"))
+            self.assertEqual(reads, active, (target, "unexercised scratch reads"))
 
-    def test_display_put_c_cr_clamps_at_row_23(self):
+    def test_scroll_glyphs_and_page_tail_bounds(self):
         for target in (False, True):
             cpu = UiCpu(target)
-            for row, expected_row in ((0, 1), (22, 23), (23, 23), (24, 24)):
-                with self.subTest(next=target, row=row):
-                    cpu.write("Display.coords", (row << 8) | 37, 2)
-                    self.run_cpu(cpu, "Display.putC.cr", 8)
-                    self.assertEqual(cpu.read("Display.coords", 2), expected_row << 8)
+            first = cpu.addr("UI.QUEUE_FIRST_ROW")
+            count = cpu.addr("UI.QUEUE_VISIBLE_FILES")
+            base = cpu.addr("UI.SCROLL_BITMAP")
+            start = 4 if target else 2
+            cpu.write("Wifi.batch_total", 32)
+            cpu.write("UI.queue_total_lines", count * 2 + 1)
+            for page in range(3):
+                cpu.write("UI.queue_top_line", page * count)
+                cpu.mem[0x4000:0x5B00] = bytes(6912)
+                expected = bytearray(6912)
+                for i in range(3):
+                    cell = base - 0x4000 + (start + i) * 256
+                    if page < 2:
+                        expected[cell] = (124, 56, 16)[i]
+                    if page:
+                        expected[cell + 31] = (64, 224, 240)[i]
+                        expected[cell + 30] = int(i == 2)
+                self.run_cpu(cpu, "UI.QueueDrawScrollIndicators")
+                self.assertEqual(cpu.mem[0x4000:0x5B00], expected)
+            cleared = []
+            cpu.hook("UI.QueueClearRow", lambda c: cleared.append((c.r[7], c.r[1])))
+            for used in range(count + 1):
+                cleared.clear()
+                cpu.write("UI.entry_row", first + used - 1 if used else 0)
+                self.run_cpu(cpu, "UI.QueueClearUnusedPageRows")
+                rows = range(first + used, first + count) if used else ()
+                self.assertEqual(cleared, [(row, 0x47) for row in rows])
 
-            cpu.mem[0x5800:0x5820] = b"\xa5" * 32
-            cpu.write("font64_y_offset", 0)
-            cpu.write("font64_reduced", 0)
-            cpu.write("Display.coords", (23 << 8) | 63, 2)
-            cpu.mem[0x6000:0x6003] = b"AB\0"
-            cpu.pair(2, 0x6000)
-            self.run_cpu(cpu, "Display.putStr")
-            self.assertEqual(cpu.read("Display.coords", 2), (23 << 8) | 1)
-            self.assertEqual(cpu.mem[0x5800:0x5820], b"\xa5" * 32)
+    def test_next_warning_clamps_at_row_23(self):
+        cpu = UiCpu(True)
+        for row, expected_row in ((0, 1), (22, 23), (23, 23), (24, 24)):
+            with self.subTest(row=row):
+                cpu.write("Display.coords", (row << 8) | 37, 2)
+                self.run_cpu(cpu, "Display.putStr.crLine", 8)
+                self.assertEqual(cpu.read("Display.coords", 2), expected_row << 8)
+
+        cpu.mem[0x5800:0x5820] = b"\xa5" * 32
+        cpu.write("font64_y_offset", 0)
+        cpu.write("font64_reduced", 0)
+        cpu.write("Display.coords", (23 << 8) | 63, 2)
+        cpu.mem[0x6000:0x6003] = b"AB\0"
+        cpu.pair(2, 0x6000)
+        self.run_cpu(cpu, "Display.putStr")
+        self.assertEqual(cpu.read("Display.coords", 2), (23 << 8) | 1)
+        self.assertEqual(cpu.mem[0x5800:0x5820], b"\xa5" * 32)
 
     def test_next_display_put_str_skips_control_and_sanitizes_high_chars(self):
         cpu = UiCpu(True)

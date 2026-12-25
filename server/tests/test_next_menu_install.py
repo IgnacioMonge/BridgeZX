@@ -25,9 +25,12 @@ RECORDS = SEND + b"\r\n" + SELECT + b"\r\n"
 VERSION, OPEN, CLOSE, READ, WRITE, UNLINK, RENAME = (
     0x88, 0x9A, 0x9B, 0x9D, 0x9E, 0xAD, 0xB0
 )
+GETSETDRV = 0x89
 
 
 class MenuCpu(Cpu):
+    default = "D"  # the user's drive need not be the system one
+
     def __init__(self, files=None, *, language="en", supported=True, version=0x0209,
                  failures=(), short_write=False, corrupt_stage=False,
                  close_error_at=None, directory=True, read_chunk=None):
@@ -98,11 +101,18 @@ class MenuCpu(Cpu):
             self.pair(2, ord(self.language[0]) + ord(self.language[1]) * 256)
             self.r[7] = 0
             return
+        if function == GETSETDRV:
+            if self.r[7]:
+                self.default = chr(65 + (self.r[7] >> 3))
+            self.r[7] = ord(self.default) - 65 << 3
+            for pair in range(3):
+                self.pair(pair, 0xBAD)
+            return
         path = self.string(self.ix) if function in (OPEN, UNLINK, RENAME) else self.path
         self.calls.append((function, path))
         if (function, path) in self.failures:
             return self.fail()
-        if function in (OPEN, UNLINK, RENAME):
+        if function in (OPEN, UNLINK):
             assert self.r[7] == ord("$")  # boot drive, never current drive
         if function == OPEN:
             assert self.ix == self.pair(2)
@@ -148,6 +158,9 @@ class MenuCpu(Cpu):
             del self.files[path]
         elif function == RENAME:
             destination = self.string(self.pair(1))
+            # NextZXOS 2.06 renames nothing off the default drive.
+            assert (self.default, self.r[7]) == ("C", ord("*"))
+            assert ":" not in path + destination
             if ((RENAME, path, destination) in self.failures or
                     path not in self.files or destination in self.files):
                 return self.fail()
@@ -161,6 +174,7 @@ class MenuCpu(Cpu):
         before_high = bytes(self.mem[0x3C00:0xF000])
         self.run("start", limit=1000000)
         assert (self.ix, self.iy, self.sp) == (0x1234, 0x5678, 0xFB00)
+        assert self.default == "D"
         assert bytes(self.mem[:0x2000]) == before_low
         assert bytes(self.mem[0x3C00:0xF000]) == before_high
         return bytes(self.printed)

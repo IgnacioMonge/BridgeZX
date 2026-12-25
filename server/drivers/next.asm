@@ -14,12 +14,14 @@
     include "../vendor/UartZX/src/next_esp_reset.inc"
     include "../vendor/UartZX/src/next_tx_idle.inc"
     include "../vendor/UartZX/src/next_flush_budget.inc"
+    include "../vendor/UartZX/src/next_read_near_full.inc"
     ENDIF
     include "../vendor/UartZX/src/next_vars.inc"
 
 NEXTREG_CPU_SPEED  = #07
 NEXTREG_CORE_VER   = #01
 NEXTREG_CORE_SUB   = #0E
+NEXTREG_BOARD      = #0F
 NEXT_TIMING_COUNT  = 8
 
 _rx_errors    = uart_rx_errors
@@ -272,6 +274,9 @@ espResetPulse:
 
 ; Select baud table for the active video timing, then clear old-baud errors.
 setBaud115200:
+    ld bc, UART_FRAME
+    ld a, UART_FRAME_8N1
+    out (c), a                  ; -send may have turned on flow control
     ld hl, uart_baud_115200
     jr setBaudFromTable
 
@@ -350,12 +355,11 @@ waitTxIdle:
     ret
 
 ; =============================================================================
-; FORMATBAUD2000000 - Write 4 ASCII kHz digits for active NextReg 0x11 into (DE).
+; FORMATBAUD2000000 - Use the same timing as uart_set_baud for the ESP command.
 ; =============================================================================
 formatBaud2000000:
     push de
-    ld a, NEXTREG_VIDEO_TIMING
-    call readNextReg
+    ld a, (uart_timing_cache)
     and 7
     add a, a
     ld e, a
@@ -367,11 +371,11 @@ formatBaud2000000:
     ld h, (hl)
     ld l, a
     pop de
-    ld bc, 1000
+    ld bc, -1000
     call .digit
-    ld bc, 100
+    ld bc, -100
     call .digit
-    ld bc, 10
+    ld c, -10
     call .digit
     ld a, l
     add a, '0'
@@ -379,12 +383,11 @@ formatBaud2000000:
     ret
 .digit:
     ld a, '0' - 1
-    or a
 .sub:
     inc a
-    sbc hl, bc
-    jr nc, .sub
     add hl, bc
+    jr c, .sub
+    sbc hl, bc
     ld (de), a
     inc de
     ret

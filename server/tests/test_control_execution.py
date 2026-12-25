@@ -69,23 +69,28 @@ class TestControlExecution(unittest.TestCase):
             cpu.hook(label, lambda c, label=label: step(c, label))
         cpu.hook("L2.Free", lambda c: self.fail("no driver page was parked"))
         leave = "RelaunchLoader.leave"
+        cpu.iy = 0x1234
         self.assertEqual(cpu.run("RelaunchLoader", (leave,)), leave)
-        self.assertEqual(order, ["EsxDOS.promoteLoader", "L2.Check", "Uart.capDisarm"])
+        self.assertEqual(cpu.iy, 0x5C3A)
+        self.assertEqual(cpu.mem[cpu.addr(leave) - 1], 0xFB)  # EI before RST #20
+        # No ticket in the stock image: never consume an abandoned .LDR.
+        self.assertEqual(order, ["L2.Check", "Uart.capDisarm"])
         base = cpu.addr("queue_buf")
-        self.assertEqual((cpu.sp, cpu.pair(2)), (base, base))
+        self.assertEqual((cpu.sp, cpu.pair(2)), (cpu.addr("stack_top"), base))
         self.assertEqual(bytes(cpu.mem[base:base + 2]), b"\xdd\x21")  # LD IX,command
         self.assertEqual(bytes(cpu.mem[base + 4:base + 6]), b"\xcf\x8f")  # M_EXECCMD
         self.assertEqual(bytes(cpu.mem[base + 6:base + 10]), b"\xed\x91\x02\x01")  # soft reset
         command = cpu.mem[base + 2] | cpu.mem[base + 3] << 8
-        option = {"FAST": b"-fast ", "SAFE": b"-safe "}.get(preference, b"")
+        option = {"SAFE": b"-safe "}.get(preference, b"")
         expected = b"BRZXN " + option + b"65535\0"
         self.assertEqual(bytes(cpu.mem[command:command + len(expected)]), expected)
 
     def test_warm_reload_preserves_port_and_next_baud_preference(self):
         for target, preference in (("Classic", None), ("Next", "AUTO"),
-                                   ("Next", "FAST"), ("Next", "SAFE")):
+                                   ("Next", "SAFE")):
             with self.subTest(target=target, preference=preference):
-                cpu = SenderCpu(target == "Next", embedded=True)
+                extra = () if target == "Next" else (4,)  # SEC_UPD loaded at #C000 on Classic
+                cpu = SenderCpu(target == "Next", embedded=True, mode="recv", extra_sections=extra)
                 # F_READ replaces the whole running payload, including its old options.
                 server_dir = Path(__file__).resolve().parents[1]
                 binary = server_dir / ("build/next/brzxn.bin" if target == "Next" else "build/brzx.bin")
@@ -96,7 +101,6 @@ class TestControlExecution(unittest.TestCase):
                     cpu.write("baud_preference", mode)
                 port = cpu.addr("Wifi.server_port_text")
                 cpu.mem[port:port + 6] = b"65535\0"
-                cpu.hook("Display.decompressChar")
                 freed = []
                 if target == "Next":
                     cpu.write("L2.PAGE_PARK", 42)
@@ -109,8 +113,10 @@ class TestControlExecution(unittest.TestCase):
                     cpu.hook("L2.Bank", fake_bank)
                 # Next never continues under the previous image's resident loader.
                 entry = "RelaunchLoader" if target == "Next" else "Display.clrscr"
-                self.assertEqual(cpu.run("Wifi.RestartInstalledPayload", (entry,)), entry)
-                self.assertEqual(cpu.esx_pos, len(cpu.esx_file))
+                self.assertEqual(
+                    cpu.run("Wifi.RestartInstalledPayload", (entry,), limit=2000000),
+                    entry,
+                )
                 self.assertEqual(cpu.esx_closed, [3])
                 if target == "Next":
                     self.assertEqual(freed, [(42, 3)])
@@ -136,10 +142,11 @@ class TestControlExecution(unittest.TestCase):
             ("INFO_COL_SIZE", "msg_footer_size"),
             ("INFO_COL_VEL_LABEL", "msg_speed_label"),
             ("INFO_COL_ETA_LABEL", "msg_eta_label"),
+            ("INFO_COL_ETA_DIGITS", "msg_eta_unknown"),
         )
         for cpu in self.cpus():
             call = b"\xcd" + cpu.addr("DrawInfoLabel").to_bytes(2, "little")
-            sites = [i for i in range(0x8000, cpu.addr("payload_end"))
+            sites = [i for i in range(0x8000, cpu.addr("rcv_end"))
                      if cpu.mem[i:i + 3] == call]
             self.assertEqual(len(sites), len(labels))
             for site, (column, text) in zip(sites, labels):
@@ -333,6 +340,64 @@ class TestControlExecution(unittest.TestCase):
         cpu.pair(0, len(frame))
         return cpu.run("consumeChunk", stops)
 
+    def test_receivers_advertise_large_file_support(self):
+        for cpu in self.cpus():
+            reply = bytes(cpu.mem[cpu.addr("probe_payload"):cpu.addr("probe_payload_end")])
+            self.assertIn(b"u32", reply.strip().split()[-1].split(b","))
+
+    def test_large_queued_headers_use_the_whole_manifest_budget(self):
+        stops = ("OpenHierarchicalFile", "Wifi_ProtoAbort", "Wifi_EnvelopeAbort")
+        for next_uart in (False, True):
+            for size in (0x200000, 0x200001, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF):
+                with self.subTest(next=next_uart, size=size):
+                    cpu = self.waiting_cpu(next_uart, 0)
+                    cpu.write("queue_manifest_loaded", 1)
+                    cpu.write("batch_total", 1)
+                    cpu.write("done_lo", 0xDEADBEEF, 4)
+                    queue = cpu.addr("queue_buf")
+                    cpu.mem[queue + 6 : queue + 10] = size.to_bytes(4, "little")
+                    for name in (
+                        "UI.QueueDrawCurrentFile",
+                        "UI.showStatusReceivingFile",
+                    ):
+                        cpu.hook(name)
+                    frame = lain_data_header(size, 0x1234, 1, 1, "BIG.BIN", classic_z1=not next_uart)
+                    self.assertIsNone(self.consume_frame(cpu, frame[:11], stops))
+                    self.assertEqual(
+                        self.consume_frame(cpu, frame[11:], stops),
+                        "OpenHierarchicalFile",
+                    )
+                    self.assertEqual(cpu.read("xfer_rem_lo", 4), size)
+                    self.assertEqual(cpu.read("total_size_lo", 4), size)
+                    self.assertEqual(cpu.read("done_lo", 4), 0)
+                    self.assertEqual(cpu.read("probe_mode"), 0)
+                    if not next_uart:
+                        self.assertEqual(cpu.read("compressed_mode"), 0)
+                    cpu.write("session_bytes_lo", 1, 4)
+                    cpu.run("ValidateManifestBudget")
+                    self.assertTrue(cpu.f & 1)
+
+    def test_large_file_marker_is_classic_only_and_requires_bit_31(self):
+        for next_uart, size in ((False, 1), (True, 1 << 31)):
+            cpu = self.waiting_cpu(next_uart, 0)
+            cpu.write("queue_manifest_loaded", 1)
+            frame = lain_data_header(size, 0, 1, 1, "BIG.BIN")
+            self.assertEqual(
+                self.consume_frame(cpu, frame[:10] + b"FL", ("Wifi_EnvelopeAbort",)),
+                "Wifi_EnvelopeAbort",
+            )
+
+    def test_foreign_drain_stays_bounded(self):
+        for cpu in self.cpus():
+            for size in (0x1FFFFF, 0x200000, 0x200001, 0xFFFFFFFF):
+                cpu.write("discard_mode", 0)
+                cpu.write("xfer_rem_lo", size, 4)
+                stop = cpu.run("StartDiscardUnrelated", ("DropUnrelatedSocket",))
+                self.assertEqual(
+                    stop, "DropUnrelatedSocket" if size > 0x200000 else None
+                )
+                self.assertEqual(cpu.read("discard_mode"), 0 if stop else 4)
+
     def test_waiting_operation_requires_attribution_before_abort(self):
         header = lain_data_header(100, 0, 0, 1, "BRXQUEUE")
         malformed = [b"FAIL" + header[4:10], header[:10] + b"XX"]
@@ -380,6 +445,70 @@ class TestControlExecution(unittest.TestCase):
                         if event != "recv_no_ui.closedConfirmed":
                             self.assertEqual(commands, [b"AT+CIPCLOSE=1"])
 
+    def test_local_socket_state_excludes_the_operation_lease(self):
+        for nxt in (False, True):
+            cpu = Cpu(nxt)
+            cpu.write("operation_state_active", 1)
+            for name in (
+                "manifest_mode",
+                "file_opened",
+                "hdr_phase",
+                "hdr_pos",
+                "queue_manifest_loaded",
+            ):
+                cpu.write(name, 1)
+                cpu.run("TransferSocketStateActive")
+                self.assertFalse(cpu.f & 0x40, name)
+                cpu.write(name, 0)
+            cpu.run("TransferSocketStateActive")
+            self.assertTrue(cpu.f & 0x40)
+            cpu.run("TransferStateActive")
+            self.assertFalse(cpu.f & 0x40)
+
+    def test_cancel_ready_requires_successful_restore(self):
+        for nxt in (False, True):
+            for failures in (0, 1, 2):
+                with self.subTest(next=nxt, failures=failures):
+                    cpu = Cpu(nxt)
+                    events = []
+
+                    def restore(c):
+                        events.append("restore")
+                        c.f = int(events.count("restore") <= failures)
+
+                    if nxt:
+                        cpu.hook("L2.Far", lambda c: c.push(c.pop() + 1))
+                        cpu.hook("OverlapAbort")
+                        cpu.hook("Wifi_StartupListen", restore)
+                        cpu.hook("RestoreSessionBaud", lambda c: events.append("baud"))
+                    cpu.hook("UI.QueueMarkCurrentError")
+                    cpu.hook("BeepError")
+                    cpu.hook("Display.showStatus", lambda c: events.append(c.pair(2)))
+                    cpu.hook(
+                        "UI.QueueDrawTopStatus",
+                        lambda c: events.append(
+                            bytes(c.mem[c.pair(2) : c.pair(2) + 32]).split(b"\0", 1)[0]
+                        ),
+                    )
+                    cpu.hook("Wifi_RestoreListen", restore)
+                    cpu.hook(
+                        "UI.QueueDrawReadyStatus", lambda c: events.append("ready")
+                    )
+                    stop = cpu.run(
+                        "Wifi_ClosedAbort", ("WaitNetworkOrRecv", "UI.WaitKey")
+                    )
+                    expected = [cpu.addr("msg_status_cancel"), b"Reconnecting..."]
+                    expected += ["restore"] * min(2, failures + 1)
+                    if failures == 2:
+                        self.assertEqual(stop, "UI.WaitKey")
+                        expected += [b"Press any key", cpu.addr("Wifi.init.err_msg")]
+                    else:
+                        self.assertEqual(stop, "WaitNetworkOrRecv")
+                        if nxt:
+                            expected.append("baud")
+                        expected.append("ready")
+                    self.assertEqual(events, expected)
+
     def test_cancel_sends_one_reply_and_keeps_delivery_barrier(self):
         for next_uart, legacy in ((False, 0), (True, 0), (True, 1)):
             for kind in ("network", "break", "foreign", "bad_crc"):
@@ -396,7 +525,15 @@ class TestControlExecution(unittest.TestCase):
                             events.append("SEND OK")
                             c.f = int(not send_ok)
 
+                        def duplex_write(c):
+                            start, count = c.pair(2), c.r[0]
+                            wire.extend(c.mem[start:start + count])
+                            c.pair(2, start + count)
+                            c.r[0] = c.f = 0
+
                         cpu.hook("Uart.write", write)
+                        if not next_uart:
+                            cpu.hook("Uart.duplexSend", duplex_write)
                         self.feed(cpu, b">>", reader="readByteDeadline")
                         cpu.hook("flushUartQuick", lambda c: events.append("flush"))
                         # Next waits for silence: a reply asked for ahead may still be arriving.
@@ -594,14 +731,16 @@ class TestControlExecution(unittest.TestCase):
                 cpu.mem[queue + 6:queue + 10] = (1000 if last else 3000).to_bytes(4, "little")
                 cpu.mem[queue + 30:queue + 32] = b"\1\0"
                 cpu.write("session_elapsed_sec", 999, 4)
-                for name in ("QueueRememberCurrentFail", "QueueMarkCurrentDone", "Display.showStatus",
+                cpu.mem[queue + 5] = 1 if last else 2
+                cpu.mem[queue + 40:queue + 53] = b"\x01    1K\x05A.BIN"
+                for name in ("QueueMarkCurrentDone", "Display.showStatus",
                              "BeepError", "maybeQueryAndRefreshDiskUsageBar"):
                     cpu.hook(name)
                 def tick(c):
                     c.pair(2, 50)
-                    c.r[7] = 0
-                cpu.hook("ReadIm2Ticks24", tick)
-                cpu.hook("ReadXferElapsedTicks24", tick)
+                    c.pair(1, 0)
+                cpu.hook("ReadIm2Ticks32", tick)
+                cpu.hook("ReadXferElapsedTicks32", tick)
                 credits = []
                 if next_uart:
                     cpu.hook("SendLegacyFlowCredit", lambda c: (credits.append(True), setattr(c, "f", 0)))
@@ -615,7 +754,7 @@ class TestControlExecution(unittest.TestCase):
                     c.f = int(not send_ok)
                 cpu.hook("sendNak", reply)
                 stops = ("recv_keep_ui", "recv_no_ui.local_manifest_complete",
-                         "recv_no_ui.batch_complete_failed", "Wifi_ProtoAbort")
+                         "recv_no_ui.batch_complete", "Wifi_ProtoAbort")
                 cpu.write("chunk_work", 400, 2)
                 self.assertIsNone(cpu.run("consumeChunk.payload", stops))
                 self.assertEqual(cpu.read("xfer_rem_lo", 4), 600)
@@ -623,9 +762,11 @@ class TestControlExecution(unittest.TestCase):
                 cpu.write("chunk_work", 600, 2)
                 stop = cpu.run("consumeChunk.payload", stops)
                 expected = ("Wifi_ProtoAbort" if not send_ok else "recv_keep_ui" if not last else
-                            "recv_no_ui.batch_complete_failed" if final else "recv_no_ui.local_manifest_complete")
+                            "recv_no_ui.batch_complete" if final else "recv_no_ui.local_manifest_complete")
                 self.assertEqual(stop, expected)
                 self.assertEqual(replies, [(1, 1000)])
+                saved = cpu.addr("UI.failed_rows")
+                self.assertEqual(cpu.mem[saved:saved + 14], b"\x01\x00    1KA.BIN\x00")
                 self.assertEqual(cpu.read("operation_state_failed", 2), 1)
                 self.assertEqual(cpu.read("file_opened"), 0)
                 self.assertEqual(cpu.read("session_elapsed_sec", 4), 1)
@@ -747,34 +888,41 @@ class TestControlExecution(unittest.TestCase):
                     cpu.write("operation_state_total_bytes", done + remaining, 4)
                     cpu.write("queue_manifest_loaded", int(manifest))
                     cpu.hook("QueuePaintSpeedEta")
+                    if not next_uart:
+                        cpu.write("rx_ticks", ticks, 4)
                     cpu.pair(2, ticks & 65535)
-                    cpu.r[7] = ticks >> 16
+                    cpu.pair(1, ticks >> 16)
                     cpu.run("UpdateTransferInfoAtTicks")
                     expected = min(remaining * ticks // (done * hz), 359999)
                     actual = (cpu.read("xfer_eta_hour") * 3600 + cpu.read("xfer_eta_min") * 60
                               + cpu.read("xfer_eta_sec"))
                     self.assertEqual(actual, expected, (next_uart, hz, done, ticks, remaining))
-                    speed = 0 if done * hz < ticks * 1024 else min(99, (done * hz + ticks * 512) // (ticks * 1024))
+                    speed = 0 if done * hz < ticks * 1024 else min(
+                        199 if next_uart else 99, (done * hz + ticks * 512) // (ticks * 1024))
+                    if not next_uart and ticks < 5:
+                        speed = 255  # no speed yet
                     self.assertEqual(cpu.read("xfer_speed_kbs"), speed)
 
-    def test_eta_24_bit_product_boundaries(self):
-        for cpu in self.cpus():
-            for ticks in (1, 255, 256, 65535, 65536, 0x7FFFFF, 0xFFFFFF):
-                for remaining in (0, 1, 255, 256, 65535, 65536, 0xFFFFFFFF):
-                    for denominator in (25, 30, (2 << 20) * 30):
-                        cpu.write("eta_product", ticks, 4)
-                        cpu.write("operation_state_rate_bytes", denominator, 4)
-                        cpu.pair(2, remaining & 65535)
-                        cpu.pair(1, remaining >> 16)
-                        initial_sp = cpu.sp
-                        cpu.run("CalculateEtaSeconds")
-                        quotient = remaining * ticks // denominator
-                        expected = 0xFFFFFFFF if quotient > 0xFFFFFFFF else quotient // 2
-                        self.assertEqual(cpu.pair(2) | cpu.pair(1) << 16, expected,
-                                         (ticks, remaining, denominator))
-                        self.assertEqual(cpu.sp, initial_sp)
+    def test_eta_32_bit_product_boundaries(self):
+        # Next runs L2CalcEta inside the Layer 2 driver page; its matching
+        # 64/40 boundary cases live in TestNextL2Driver.
+        cpu = Cpu(False)
+        for ticks in (1, 255, 256, 65535, 65536, 0x7FFFFF, 0xFFFFFF, 0x1000000, 0xFFFFFFFF):
+            for remaining in (0, 1, 255, 256, 65535, 65536, 0xFFFFFFFF):
+                for denominator in (25, 30, (2 << 20) * 30):
+                    cpu.write("eta_product", ticks, 4)
+                    cpu.write("operation_state_rate_bytes", denominator, 4)
+                    cpu.pair(2, remaining & 65535)
+                    cpu.pair(1, remaining >> 16)
+                    initial_sp = cpu.sp
+                    cpu.run("CalculateEtaSeconds")
+                    quotient = remaining * ticks // denominator
+                    expected = 0xFFFFFFFF if quotient > 0xFFFFFFFF else quotient // 2
+                    self.assertEqual(cpu.pair(2) | cpu.pair(1) << 16, expected,
+                                     (ticks, remaining, denominator))
+                    self.assertEqual(cpu.sp, initial_sp)
 
-    def test_classic_compressed_speed_and_eta_use_original_bytes(self):
+    def test_classic_compressed_speed_uses_wire_bytes_and_eta_uses_original_bytes(self):
         cpu = Cpu(False)
         logical_done = 256 * 1024
         wire_done = 8512
@@ -785,47 +933,120 @@ class TestControlExecution(unittest.TestCase):
         cpu.write("xfer_rem_lo", remaining, 4)
         cpu.write("queue_manifest_loaded", 0)
         cpu.hook("QueuePaintSpeedEta")
-        cpu.pair(2, ticks)
-        cpu.r[7] = 0
-        cpu.run("UpdateTransferInfoAtTicks")
-        self.assertEqual(cpu.read("xfer_speed_kbs"), 16)
-        self.assertEqual(cpu.read("xfer_eta_min"), 0)
-        self.assertEqual(cpu.read("xfer_eta_sec"), 16)
+        # 8512 bytes took 45 of those 800 ticks on the UART: 9 KB/s, not <1.
+        for active, speed in ((4, 255), (45, 9), (ticks, 0)):
+            cpu.write("rx_ticks", active, 4)
+            cpu.pair(2, ticks)
+            cpu.pair(1, 0)
+            cpu.run("UpdateTransferInfoAtTicks")
+            self.assertEqual(cpu.read("xfer_speed_kbs"), speed)
+            self.assertEqual(cpu.read("xfer_eta_min"), 0)
+            self.assertEqual(cpu.read("xfer_eta_sec"), 16)
 
-    def test_completion_average_uses_original_bytes_on_both_targets(self):
+    def test_classic_receive_clock_spans_file_and_manifest_gaps(self):
+        cpu = Cpu()
+        cpu.hook("Display.showStatus")
+        cpu.write("xfer_rem_lo", 48, 4)
+        cpu.write("IM2_TICKS", 0xFFFFFFF0, 4)
+        cpu.run("StartQueueManifest")
+        cpu.write("operation_state_active", 1)
+        cpu.write("IM2_TICKS", 62, 4)
+        cpu.run("StartQueueManifest")
+        cpu.run("StartFileTimer")
+        cpu.write("IM2_TICKS", 87, 4)
+        cpu.run("FinishReceiveTimer")
+        self.assertEqual(cpu.read("session_elapsed_sec", 4), 2)
+        self.assertEqual(cpu.read("session_elapsed_ticks"), 3)
+        # TIME spans the gaps; AVG counts the time on the UART.
+        for size, ticks, rate in ((4096, 4, 0xFF00), (4096, 22, 9), (1023, 5, 9),
+                                  (186896, 971, 9), (4096, 5000, 0xFFFF)):
+            cpu.write("operation_state_wire_bytes", size, 4)
+            cpu.write("operation_state_rx_ticks", ticks, 4)
+            cpu.run("QueuePrepareCompletionStats")
+            self.assertEqual(cpu.read("completion_avg_kbs", 2), rate)
+        self.assertEqual(cpu.read("session_elapsed_sec", 4), 2)
+
+    def test_classic_average_adds_the_uart_time_of_each_file(self):
+        cpu = Cpu(False)
+        cpu.write("operation_state_rx_ticks", 0xA5A5A5A5, 4)
+        cpu.run("OperationStateInit")
+        wire_total = active_total = 0
+        for wire, active in ((8512, 45), (4096, 21), (70000, 0x10003)):
+            cpu.write("rx_ticks", 0xA5A5A5A5, 4)
+            cpu.run("StartFileTimer")
+            self.assertEqual(cpu.read("rx_ticks", 4), 0)
+            cpu.write("rx_ticks", active, 4)
+            cpu.write("done_lo", wire, 4)
+            cpu.run("AddSessionBytes")
+            wire_total += wire
+            active_total += active
+            self.assertEqual(cpu.read("operation_state_wire_bytes", 4), wire_total)
+            self.assertEqual(cpu.read("operation_state_rx_ticks", 4), active_total)
+
+    def test_success_tone_precedes_ack_only_at_operation_end(self):
+        for next_uart in (False, True):
+            for current, final in ((1, 0), (1, 1), (2, 0), (2, 1)):
+                with self.subTest(next=next_uart, current=current, final=final):
+                    cpu = Cpu(next_uart)
+                    cpu.write("batch_curr", current)
+                    cpu.write("batch_total", 2)
+                    cpu.write("operation_state_final_manifest", final)
+                    events = []
+                    cpu.hook("BeepSuccess", lambda c: events.append("tone"))
+                    cpu.hook("Display.showStatus")
+                    cpu.hook("maybeQueryAndRefreshDiskUsageBar")
+                    cpu.hook("sendAck", lambda c: (events.append("OK"), setattr(c, "f", 0)))
+                    stop = cpu.run("recv_no_ui.finalize_not_upd", ("QueueMarkCurrentOk",))
+                    self.assertEqual(stop, "QueueMarkCurrentOk")
+                    tone = bool(current == 2 and final)
+                    self.assertEqual(events, ["tone", "OK"] if tone else ["OK"])
+
+    def test_multiday_file_duration_includes_the_high_tick_byte(self):
+        for cpu in self.cpus():
+            ticks = (1 << 24) + 77
+            cpu.write("IM2_TICKS", 0xFFFFFFF0, 4)
+            cpu.run("StartFileTimer")
+            cpu.write("IM2_TICKS", ticks - 16, 4)
+            cpu.run("AddSessionBytes")
+            self.assertEqual(cpu.read("session_elapsed_sec", 4), ticks // 50)
+            self.assertEqual(cpu.read("session_elapsed_ticks"), ticks % 50)
+
+    def test_completion_average_uses_framed_classic_or_raw_next_bytes(self):
         for next_uart in (False, True):
             cpu = Cpu(next_uart)
             cpu.write("session_bytes_lo", 256 * 1024, 4)
             cpu.write("operation_state_wire_bytes", 8512, 4)
             cpu.write("session_elapsed_sec", 16, 4)
             cpu.write("session_elapsed_ticks", 0)
-            cpu.write("stats_tick_hz", 50) if next_uart else None
+            cpu.write("stats_tick_hz", 50) if next_uart else cpu.write("operation_state_rx_ticks", 45, 4)
             cpu.run("QueuePrepareCompletionStats")
-            self.assertEqual(cpu.read("completion_avg_kbs", 2), 16)
+            self.assertEqual(cpu.read("completion_avg_kbs", 2), 16 if next_uart else 9)
 
-    def test_live_speed_gate_uses_original_bytes_across_tick_wraps(self):
+    def test_live_speed_gate_uses_wire_bytes_across_tick_wraps(self):
         for next_uart, hz in ((False, 50), (True, 50), (True, 60)):
             samples = [(7168, 7168, 1)]
             if not next_uart:
-                samples.append((256 * 1024, 8512, 16))
+                samples.extend([(256 * 1024, 8512, 16), (512 * 1024, 96 * 1024, 32)])
             for logical, wire, seconds in samples:
-                for start in (0, 0xFFFE, 0xFFFFFE):
+                for start in (0, 0xFFFE, 0xFFFFFE, 0xFFFFFFFE):
                     with self.subTest(next=next_uart, hz=hz, logical=logical, start=start):
                         cpu = Cpu(next_uart)
                         if next_uart:
                             cpu.write("stats_tick_hz", hz)
-                        now = (start + seconds * hz) & 0xFFFFFF
-                        cpu.write("xfer_start_frames", start, 3)
-                        cpu.write("IM2_TICKS", now, 3)
+                        now = (start + seconds * hz) & 0xFFFFFFFF
+                        cpu.write("xfer_start_frames", start, 4)
+                        cpu.write("IM2_TICKS", now, 4)
                         cpu.write("last_info_ticks", (now - hz) & 0xFFFF, 2)
                         cpu.write("total_size_lo", 1 << 20, 4)
                         cpu.write("xfer_rem_lo", (1 << 20) - logical, 4)
                         cpu.write("done_lo", wire, 4)
+                        if not next_uart:
+                            cpu.write("rx_ticks", seconds * hz, 4)
                         cpu.hook("QueuePaintSpeedEta")
                         stack = cpu.sp
                         cpu.run("MaybeUpdateTransferInfo")
                         self.assertEqual(cpu.read("xfer_speed_kbs"),
-                                         logical // (seconds * 1024))
+                                         wire // (seconds * 1024))
                         self.assertEqual(cpu.read("done_lo", 4), wire)
                         self.assertEqual(cpu.read("last_info_ticks", 2), now & 0xFFFF)
                         eta = (cpu.read("xfer_eta_hour") * 3600 +
@@ -875,32 +1096,34 @@ class TestControlExecution(unittest.TestCase):
         self.assertFalse(reads)
 
     def test_classic_short_polls_read_ready_byte_and_keep_idle_checks(self):
-        for empty in (0, 1, 7, 8, 9, 15, 16, 2055, 2056):
+        for empty in (0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 2055, 2056):
             cpu = Cpu()
-            cpu.pair(0, 0xFD3B)
+            cpu.pair(2, 1)  # Enter through readChunk to initialize both register banks.
             cpu.write("xfer_poll_divider", 1)
             reads, checks = [], []
             def status(port):
                 self.assertEqual(port, 0xFD3B)
                 reads.append(port)
+                if len(reads) == empty + 2:
+                    return 0xA5
                 return 0x80 if len(reads) > empty else 0
             cpu.input = status
             cpu.hook("UI.CheckBreak", lambda c: (checks.append(len(reads)), setattr(c, "f", 0)))
             cpu.hook("CheckDiscardLease", lambda c: None)
             cpu.hook("XferTimeoutPending", lambda c: setattr(c, "f", 1))
-            self.assertEqual(cpu.run("recv_no_ui.fast_recv_poll", ("recv_no_ui.fast_recv_got_byte",)),
-                             "recv_no_ui.fast_recv_got_byte")
-            self.assertEqual(len(reads), empty + 1)
+            self.assertEqual(cpu.run("recv_no_ui.readChunk", ("recv_no_ui.fast_recv_store_byte",)),
+                             "recv_no_ui.fast_recv_store_byte")
+            self.assertEqual((len(reads), cpu.r[7], cpu.pair(0)), (empty + 2, 0xA5, 0xFC3B))
             self.assertEqual(checks, [n for n in (8, 2056) if n <= empty])
         for cancelled, expected in ((True, "Wifi_UserCancel"),
                                     (False, "Wifi_PayloadTimeoutAbort")):
             cpu = Cpu()
-            cpu.pair(0, 0xFD3B)
+            cpu.pair(2, 1)
             cpu.write("xfer_poll_divider", 1)
             cpu.hook("UI.CheckBreak", lambda c: setattr(c, "f", 64 if cancelled else 0))
             cpu.hook("CheckDiscardLease", lambda c: None)
             cpu.hook("XferTimeoutPending", lambda c: setattr(c, "f", 0))
-            self.assertEqual(cpu.run("recv_no_ui.fast_recv_poll", (expected,)), expected)
+            self.assertEqual(cpu.run("recv_no_ui.readChunk", (expected,)), expected)
 
     def test_next_inline_rx_error_reaches_recovery(self):
         cpu = Cpu(True)
@@ -942,9 +1165,20 @@ class TestControlExecution(unittest.TestCase):
             cpu.pair(2, 2)
             cpu.input = lambda port: status
             # An idle line re-arms the timeout without revisiting the capture.
-            stops = ("recv_no_ui.gen_recv_hw_byte", "recv_no_ui.gen_recv_rearm", "Wifi_ProtoAbort")
-            expected = "Wifi_ProtoAbort" if status & 0x44 else (
-                "recv_no_ui.gen_recv_hw_byte" if status & 1 else "recv_no_ui.gen_recv_rearm"
+            stops = (
+                "recv_no_ui.gen_recv_hw_byte",
+                "recv_no_ui.gen_recv_near_full",
+                "recv_no_ui.gen_recv_rearm",
+                "Wifi_ProtoAbort",
+            )
+            expected = (
+                "Wifi_ProtoAbort"
+                if status & 0x44
+                else "recv_no_ui.gen_recv_near_full"
+                if (status & 0x09) == 0x09
+                else "recv_no_ui.gen_recv_hw_byte"
+                if status & 1
+                else "recv_no_ui.gen_recv_rearm"
             )
             self.assertEqual(cpu.run("recv_no_ui.gen_recv_got_byte", stops), expected, status)
             self.assertEqual(cpu.read("Uart._rx_errors"), status & 0x44)
@@ -1040,11 +1274,16 @@ class TestControlExecution(unittest.TestCase):
             cpu = Cpu(next_uart)
             self.feed(cpu, b"Recvd\r\nHello\r\n>", "readByteDeadline")
             written = []
-            cpu.hook("espSendZ", lambda c: (written.append(c.pair(2)), setattr(c, "f", 0)))
+            def capture(c):
+                written.append(c.pair(2))
+                c.f = 0
+            cpu.hook("espSendZ", capture)
+            if not next_uart:
+                cpu.hook("espSendReply", capture)
             cpu.write("socket_id", ord("0"))
             cpu.run("sendAck")
             self.assertFalse(cpu.f & 1)
-            self.assertEqual(len(written), 2)
+            self.assertEqual(written, [cpu.addr("ack_cipsend"), cpu.addr("ack_payload")])
 
             for err in (b"ERROR\r\n", b"FAIL\r\n", b"link is not valid\r\n"):
                 cpu = Cpu(next_uart)
@@ -1056,13 +1295,17 @@ class TestControlExecution(unittest.TestCase):
 
     def test_rejected_update_and_size_abort_clean_ui_state(self):
         for next_uart in (False, True):
+            # Case A: keypress after Bad BRZX returns to Waiting and clears the rejected file row.
             cpu = Cpu(next_uart)
             cpu.write("update_mode", 1)
-            cpu.write("last_bar_blocks", 7)
+            cpu.write("last_progress", 7)
             cpu.write("UI.queue_lower_panel_drawn", 1)
+            cpu.write("operation_state_wire_bytes", (100 << 32) | 22000, 8)
             calls = []
-            for sym in ("UI.QueueClearLowerPanel", "UI.QueueDrawListeningStatus", "QueueResetLocalManifest", "ResetActiveSocket"):
+            for sym in ("UI.QueueMarkCurrentError", "UI.QueueClearLowerPanel", "UI.showPressKey",
+                        "ResetActiveSocket", "UI.QueueDrawShell", "UI.ResetTransferStats"):
                 cpu.hook(sym, lambda c, s=sym: calls.append(s))
+            cpu.hook("UI.WaitKeyOrNetwork", lambda c: setattr(c, "f", c.f & ~1))  # keypress (CF=0)
             if next_uart:
                 far_calls = []
 
@@ -1072,19 +1315,53 @@ class TestControlExecution(unittest.TestCase):
                     c.push(ret + 1)
 
                 cpu.hook("L2.Far", mock_far)
-            self.assertEqual(cpu.run("CleanupRejectedUpdate", ("recv_keep_ui",)), "recv_keep_ui")
+            self.assertEqual(cpu.run("CleanupRejectedUpdate", ("recv",)), "recv")
             self.assertEqual(cpu.read("update_mode"), 0)
-            self.assertEqual(cpu.read("last_bar_blocks"), 0)
-            self.assertEqual(calls, ["UI.QueueClearLowerPanel", "UI.QueueDrawListeningStatus", "QueueResetLocalManifest", "ResetActiveSocket"])
+            self.assertEqual(cpu.read("last_progress"), 0)
+            self.assertEqual(calls, [
+                "UI.QueueMarkCurrentError", "UI.QueueClearLowerPanel", "UI.showPressKey",
+                "ResetActiveSocket", "UI.QueueDrawShell", "UI.ResetTransferStats",
+            ])
             if next_uart:
                 self.assertEqual(far_calls, [cpu.addr("L2E_DONE")])
 
-            # .err_size_limit -> .diskAbortSynced marks current row error cleanly.
+            # Case B: incoming network probe while waiting keeps listening and drops rejected bytes.
+            cpu = Cpu(next_uart)
+            cpu.write("update_mode", 1)
+            cpu.write("last_progress", 7)
+            cpu.write("UI.queue_lower_panel_drawn", 1)
+            cpu.write("operation_state_wire_bytes", (100 << 32) | 22000, 8)
+            calls = []
+            for sym in ("UI.QueueMarkCurrentError", "UI.QueueClearLowerPanel", "UI.showPressKey",
+                        "ResetActiveSocket", "UI.QueueDrawListeningStatus"):
+                cpu.hook(sym, lambda c, s=sym: calls.append(s))
+            cpu.hook("UI.WaitKeyOrNetwork", lambda c: setattr(c, "f", c.f | 1))  # network wake (CF=1)
+            if next_uart:
+                far_calls = []
+
+                def mock_far_net(c):
+                    ret = c.pop()
+                    far_calls.append(c.mem[ret])
+                    c.push(ret + 1)
+
+                cpu.hook("L2.Far", mock_far_net)
+            self.assertEqual(cpu.run("CleanupRejectedUpdate", ("recv_keep_ui",)), "recv_keep_ui")
+            self.assertEqual(cpu.read("update_mode"), 0)
+            self.assertEqual(cpu.read("last_progress"), 0)
+            self.assertEqual(calls, [
+                "UI.QueueMarkCurrentError", "UI.QueueClearLowerPanel", "UI.showPressKey",
+                "ResetActiveSocket", "UI.QueueDrawListeningStatus",
+            ])
+            self.assertEqual(cpu.read("operation_state_wire_bytes", 8), 0)
+            if next_uart:
+                self.assertEqual(far_calls, [cpu.addr("L2E_DONE")])
+
+            # An oversized update still clears the active row and resets the socket.
             cpu = Cpu(next_uart)
             cpu.write("UI.queue_lower_panel_drawn", 1)
             abort_calls = []
             cpu.hook("Wifi_FlushSilence", lambda c: setattr(c, "f", 0))
-            for sym in ("UI.QueueMarkCurrentError", "UI.Wifi_UiClearTransferArea", "Display.showStatus", "BeepError", "UI.inkWhite", "ResetActiveSocket"):
+            for sym in ("UI.QueueMarkCurrentError", "UI.Wifi_UiClearTransferArea", "Display.showStatus", "BeepError", "ResetActiveSocket"):
                 cpu.hook(sym, lambda c, s=sym: abort_calls.append(s))
             if next_uart:
                 abort_far = []
@@ -1095,7 +1372,9 @@ class TestControlExecution(unittest.TestCase):
                     c.push(ret + 1)
 
                 cpu.hook("L2.Far", mock_far2)
-            self.assertEqual(cpu.run("consumeChunk.err_size_limit", ("WaitNetworkResetToRecv", "Wifi_FullRestoreWait")), "Wifi_FullRestoreWait")
+            cpu.write("update_mode", 1)
+            cpu.write("xfer_rem_lo", 0x200001, 4)
+            self.assertEqual(cpu.run("consumeChunk.space_ok", ("WaitNetworkResetToRecv", "Wifi_FullRestoreWait")), "Wifi_FullRestoreWait")
             self.assertIn("UI.QueueMarkCurrentError", abort_calls)
             if next_uart:
                 self.assertEqual(abort_far, [cpu.addr("L2E_DONE")])
@@ -1123,6 +1402,246 @@ class TestControlExecution(unittest.TestCase):
             entry = "Wifi.ExitToNextZXOS" if next_uart else "Wifi.ExitToBasic"
             self.assertEqual(cpu.run(entry, (stop,)), stop)
             self.assertEqual(probed, [])
+
+    def test_next_near_full_burst_drains_256_bytes_with_exact_crc(self):
+        from binascii import crc_hqx
+        from collections import deque
+
+        for length in (2048, 642):
+            with self.subTest(length=length):
+                cpu = Cpu(True)
+                cpu.run("CrcInitTable")
+                payload = bytes((i * 7 + (i >> 8) * 13) & 0xFF for i in range(length))
+                fifo = deque(payload)
+                status_reads = 0
+                data_reads = 0
+
+                def read(port):
+                    nonlocal status_reads, data_reads
+                    if port == 0x133B:
+                        status_reads += 1
+                        if len(fifo) >= 384:
+                            return 0x09
+                        return 0x01 if fifo else 0x00
+                    if port == 0x143B:
+                        data_reads += 1
+                        return fifo.popleft()
+                    return 0xFF
+
+                cpu.write("crc_cur", 0xFFFF, 2)
+                cpu.pair(2, length)
+                cpu.input = read
+                stop = cpu.run("recv_no_ui.readChunk", ("recv_no_ui.fast_recv_done",))
+                self.assertEqual(stop, "recv_no_ui.fast_recv_done")
+                start = cpu.addr("buffer")
+                self.assertEqual(bytes(cpu.mem[start : start + length]), payload)
+                self.assertEqual(cpu.pair(2), 0)
+                self.assertEqual(cpu.alt[2] * 256 + cpu.alt[3], crc_hqx(payload, 0xFFFF))
+                self.assertEqual(cpu.read("Uart._rx_errors"), 0)
+                self.assertEqual(len(fifo), 0)
+                self.assertEqual(data_reads, length)
+                self.assertLess(status_reads, length // 2)
+
+    def test_next_near_full_final_burst_checks_sticky_error(self):
+        cpu = Cpu(True)
+        cpu.run("CrcInitTable")
+        payload = bytes((i * 3) & 0xFF for i in range(257))
+        idx = 0
+
+        def read(port):
+            nonlocal idx
+            if port == 0x133B:
+                if idx == 0:
+                    return 0x01  # uartRead byte 0
+                if idx < len(payload):
+                    return 0x09  # .gen_recv_status + uart_read_near_full entry
+                return 0x04      # sticky UART_RX_OVERFLOW after final burst
+            if port == 0x143B:
+                val = payload[idx]
+                idx += 1
+                return val
+            return 0xFF
+
+        cpu.write("crc_cur", 0xFFFF, 2)
+        cpu.pair(2, len(payload))
+        cpu.input = read
+        stop = cpu.run("recv_no_ui.readChunk", ("recv_no_ui.fast_recv_done", "Wifi_ProtoAbort"))
+        self.assertEqual(stop, "Wifi_ProtoAbort")
+        self.assertEqual(idx, len(payload))
+        self.assertEqual(cpu.read("Uart._rx_errors"), 0x04)
+
+    def test_next_near_full_clean_refusal_resumes_without_losing_bytes(self):
+        from binascii import crc_hqx
+
+        cpu = Cpu(True)
+        cpu.run("CrcInitTable")
+        payload = bytes((i * 11 + 5) & 0xFF for i in range(16))
+        idx = 0
+        near_full_once = False
+
+        def read(port):
+            nonlocal idx, near_full_once
+            if port == 0x133B:
+                if idx == 1 and not near_full_once:
+                    near_full_once = True
+                    return 0x09  # enters .gen_recv_near_full; entry check then sees 0x01 (<384 B)
+                return 0x01 if idx < len(payload) else 0x00
+            if port == 0x143B:
+                val = payload[idx]
+                idx += 1
+                return val
+            return 0xFF
+
+        cpu.write("crc_cur", 0xFFFF, 2)
+        cpu.pair(2, len(payload))
+        cpu.input = read
+        stop = cpu.run("recv_no_ui.readChunk", ("recv_no_ui.fast_recv_done", "Wifi_ProtoAbort"))
+        self.assertEqual(stop, "recv_no_ui.fast_recv_done")
+        start = cpu.addr("buffer")
+        self.assertEqual(bytes(cpu.mem[start : start + len(payload)]), payload)
+        self.assertEqual(cpu.pair(2), 0)
+        self.assertEqual(cpu.alt[2] * 256 + cpu.alt[3], crc_hqx(payload, 0xFFFF))
+        self.assertEqual(cpu.read("Uart._rx_errors"), 0)
+
+    def test_next_near_full_entry_error_aborts_and_latches(self):
+        cpu = Cpu(True)
+        cpu.run("CrcInitTable")
+        payload = bytes(range(16))
+        idx = 0
+        seen_09 = False
+
+        def read(port):
+            nonlocal idx, seen_09
+            if port == 0x133B:
+                if idx == 0:
+                    return 0x01
+                if not seen_09:
+                    seen_09 = True
+                    return 0x09  # .gen_recv_status dispatches to .gen_recv_near_full
+                return 0x40      # framing error sampled on uart_read_near_full entry
+            if port == 0x143B:
+                val = payload[idx]
+                idx += 1
+                return val
+            return 0xFF
+
+        cpu.write("crc_cur", 0xFFFF, 2)
+        cpu.pair(2, len(payload))
+        cpu.input = read
+        stop = cpu.run("recv_no_ui.readChunk", ("recv_no_ui.fast_recv_done", "Wifi_ProtoAbort"))
+        self.assertEqual(stop, "Wifi_ProtoAbort")
+        self.assertEqual(idx, 1)
+        self.assertEqual(cpu.read("Uart._rx_errors"), 0x40)
+
+    def test_next_restore_session_baud_paths(self):
+        cases = (
+            # fast_baud_active, baud_preference, enable2m_result (A, CF, active), expected calls
+            (2, 0, None, []),
+            (0, 0, (2, 0, 2), ["Enable2000000"]),
+            (0, 0, (0, 0, 0), ["Enable2000000", "Enable230400"]),
+            (0, 0, (0, 1, 0), ["Enable2000000"]),
+            (0, 1, None, ["Enable230400"]),
+        )
+        for active, pref, outcome, expected in cases:
+            with self.subTest(active=active, pref=pref, outcome=outcome):
+                cpu = Cpu(True)
+                calls = []
+                cpu.write("fast_baud_active", active)
+                cpu.write("baud_preference", pref)
+
+                def on_2m(c):
+                    calls.append("Enable2000000")
+                    a, carry, new_active = outcome
+                    c.r[7] = a
+                    c.f = (c.f & ~0x41) | carry | (0 if a else 0x40)
+                    c.write("fast_baud_active", new_active)
+
+                cpu.hook("Enable2000000", on_2m)
+                cpu.hook("Enable230400", lambda c: calls.append("Enable230400"))
+                cpu.run("RestoreSessionBaud")
+                self.assertEqual(calls, expected)
+
+    def test_next_read_byte_deadline_returns_cleanly_on_rx_error_without_proto_abort(self):
+        # Z80-01: direct readByteDeadline returns CF=0 on latched RX error.
+        cpu = Cpu(True)
+        cpu.write("Uart._rx_errors", 0x40)
+        cpu.hook("Wifi_ProtoAbort", lambda c: self.fail("readByteDeadline must not ProtoAbort"))
+        cpu.run("StartAtTimeout")
+        cpu.run("readByteDeadline")
+        self.assertFalse(cpu.f & 1)
+
+        # Enable2000000 hitting a framing error in .verify must fall back via Wifi_ResetInheritedEsp.
+        cpu2 = Cpu(True)
+        recovered = []
+        cpu2.hook("Wifi_ProtoAbort", lambda c: self.fail("Enable2000000 must not ProtoAbort"))
+        cpu2.hook("Wifi_FlushSilence", lambda c: setattr(c, "f", 0))
+        cpu2.hook("espSendAtCmdZ", lambda c: setattr(c, "f", 0))
+        cpu2.hook("Uart.formatBaud2000000")
+        cpu2.hook("Uart.waitTxIdle")
+        cpu2.hook("WaitTwoFrames")
+        cpu2.hook("Uart.setBaud2000000", lambda c: c.write("Uart._rx_errors", 0x40))
+        cpu2.hook("Wifi_ResetInheritedEsp", lambda c: (recovered.append(1), setattr(c, "f", 0)))
+        cpu2.run("Enable2000000")
+        self.assertEqual(recovered, [1])
+        self.assertEqual(cpu2.r[7], 0)
+
+        # ExitToNextZXOS hitting a framing error must fall back to Wifi_HardReset115200, not Wifi.recv.
+        cpu3 = Cpu(True)
+        hard_resets = []
+        cpu3.write("Uart.initialized", 1)
+        cpu3.write("fast_baud_active", 2)
+        cpu3.write("Uart._rx_errors", 0x40)
+        cpu3.hook("Wifi_ProtoAbort", lambda c: self.fail("ExitToNextZXOS must not ProtoAbort"))
+        cpu3.hook("Uart.capDisarmSafe")
+        cpu3.hook("Display.showStatus")
+        cpu3.hook("Wifi_FlushSilence", lambda c: setattr(c, "f", 0))
+        cpu3.hook("espSendAtCmdZ", lambda c: setattr(c, "f", 0))
+        cpu3.hook("Uart.waitTxIdle")
+        cpu3.hook("WaitTwoFrames")
+        cpu3.hook("Uart.setBaud115200")  # leave _rx_errors set as if framing error struck during VerifyAt115200
+        cpu3.hook(
+            "Wifi_HardReset115200",
+            lambda c: (hard_resets.append(1), c.write("Uart._rx_errors", 0), setattr(c, "f", 0)),
+        )
+        cpu3.hook("Wifi_EnsureCommandMode", lambda c: setattr(c, "f", 0))
+        cpu3.hook("closeAllConnections")
+        cpu3.hook("ExitToNextZXOS.set_exit_mode", lambda c: setattr(c, "f", 0))
+        stop = "ExitToNextZXOS.release_break"
+        self.assertEqual(cpu3.run("ExitToNextZXOS", (stop,)), stop)
+        self.assertEqual(hard_resets, [1])
+
+    def test_wait_key_release_timeout_clears_carry_on_both_targets(self):
+        # Z80-04: holding a key past 250 frames in WaitKeyStart (WAIT_EXITS) must return CF=0.
+        for next_uart in (False, True):
+            with self.subTest(next_uart=next_uart):
+                cpu = Cpu(next_uart)
+                cpu.hook("UI.WaitKeyStart.wk_frame", lambda c: setattr(c, "f", 0))
+                cpu.hook("UI.AnyKeyDown", lambda c: setattr(c, "f", 1))  # key held -> CF=1
+                cpu.r[3] = 3  # WAIT_NETWORK | WAIT_EXITS
+                cpu.run("UI.WaitKeyStart")
+                self.assertFalse(cpu.f & 1)
+
+    def test_wait_next_isolates_probe_ack_failure_and_foreign_legacy_credits(self):
+        # Z80-05 part 1: sendProbeAck failure during WAIT_NEXT drops only the probe socket.
+        for next_uart in (False, True):
+            with self.subTest(part="probe_ack", next_uart=next_uart):
+                cpu = Cpu(next_uart)
+                cpu.write("operation_state_active", 1)
+                cpu.write("queue_manifest_loaded", 0)
+                cpu.hook("sendProbeAck", lambda c: setattr(c, "f", 1))
+                stop = cpu.run(
+                    "consumeChunk.p3_probe_ack",
+                    ("DropUnrelatedSocket", "generic_abort"),
+                )
+                self.assertEqual(stop, "DropUnrelatedSocket")
+
+        # Z80-05 part 2: Next q3f1k must never send flow credits while draining discard_mode == 4.
+        cpu = Cpu(True)
+        cpu.write("legacy_flow_mode", 1)
+        cpu.write("discard_mode", 4)
+        cpu.hook("MaybeLegacyFlowAck", lambda c: self.fail("must not credit foreign discard socket"))
+        cpu.hook("PayloadRemaining", lambda c: setattr(c, "f", 0))  # NZ -> return
+        self.assertIsNone(cpu.run("consumeChunk.skip_progress"))
 
 
 if __name__ == "__main__":
